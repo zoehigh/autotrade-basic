@@ -10,6 +10,7 @@
   4) 정합성 — 매도 합계 = 보유량, 매수 가격 중복 없음, 주문 수 일치
 """
 import json
+import math
 import os
 import re
 import sys
@@ -43,23 +44,134 @@ def ok(msg):
     print(f"  [OK ] {msg}")
 
 
-def _load_settlement_evidence(symbol, run_id):
-    """
-    **검증 대상 실행의** 정산 근거 파일을 읽습니다 (없으면 None).
+# 정산 근거 파일명: settlement-{symbol}-{UTC초}[-N].json
+# (src/pipeline.py `_write_settlement_evidence` / `_unique_evidence_path` — 같은 초면 -2, -3 …)
+_EVIDENCE_NAME_RE = re.compile(
+    r"^settlement-(?P<symbol>.+?)-(?P<stamp>\d{8}T\d{6}Z)(?:-(?P<index>\d+))?\.json$"
+)
+# 확정 근거 scope — src/pipeline.py `_is_authoritative_evidence` 와 같아야 합니다.
+_AUTHORITATIVE_SCOPES = ("", "settlement_summary")
 
-    가장 최신 파일을 쓰면 다른 실행(예: 이후 DRY)의 근거로 잘못 검증할 수 있으므로,
-    실행 식별자(run_id)로 정확히 일치하는 파일만 사용합니다.
+
+def _evidence_entry(path):
+    """근거 파일 1개를 읽어 선택에 필요한 정보를 돌려줍니다.
+
+    읽기 실패·손상 파일도 **항목으로 남깁니다** — 목록에서 빼면 최신 파일이 손상됐을 때
+    이전 파일이 조용히 최신으로 취급됩니다. 파일명 순서(`order`)는 문자열 정렬이 아니라
+    (기록 시각, 순번)입니다: 문자열 정렬은 `…Z-2.json` 을 `…Z.json` 앞에 둡니다.
+    """
+    match = _EVIDENCE_NAME_RE.match(path.name)
+    entry = {
+        "path": path,
+        "name_symbol": match.group("symbol").upper() if match else "",
+        "symbol": "",
+        "order": (
+            (match.group("stamp"), int(match.group("index") or 1)) if match else None
+        ),
+        "data": None,
+        "error": "",
+    }
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        entry["error"] = f"파싱 실패 — {error}"
+        return entry
+    if not isinstance(data, dict):
+        entry["error"] = "정산 근거 형식 오류 (dict 아님)"
+        return entry
+    entry["data"] = data
+    symbol = str(data.get("symbol") or "").upper()
+    if not symbol:
+        entry["error"] = "정산 근거에 symbol 필드가 없습니다"
+    elif entry["name_symbol"] and symbol != entry["name_symbol"]:
+        entry["error"] = (
+            f"파일명 종목({entry['name_symbol']})과 근거 symbol({symbol}) 불일치"
+        )
+    else:
+        entry["symbol"] = symbol
+    return entry
+
+
+def _latest_evidence_entry(entries):
+    """같은 종목의 근거 중 **가장 나중에 기록된** 항목을 돌려줍니다.
+
+    Returns:
+        tuple: (entry 또는 None, 식별 불가 사유)
+    """
+    if len(entries) == 1:
+        return entries[0], ""
+    unordered = sorted(e["path"].name for e in entries if e["order"] is None)
+    if unordered:
+        return None, "파일명으로 기록 순서를 알 수 없습니다: " + ", ".join(unordered)
+    newest = max(e["order"] for e in entries)
+    latest = [e for e in entries if e["order"] == newest]
+    if len(latest) != 1:
+        names = ", ".join(sorted(e["path"].name for e in latest))
+        return None, f"최신 순번이 겹칩니다: {names}"
+    return latest[0], ""
+
+
+def _evidence_authority_problems(evidence, mode):
+    """선택된 최신 근거가 정산 **확정** 근거인지 검사합니다."""
+    found = []
+    scope = str(evidence.get("scope") or "").strip()
+    if scope not in _AUTHORITATIVE_SCOPES:
+        found.append(
+            f"최신 근거가 확정 요약 근거가 아닙니다 (scope={scope}) — "
+            "이전 근거로 대체하지 않습니다"
+        )
+    # DRY 는 state 를 저장하지 않으므로 committed 가 False 인 것이 정상입니다.
+    if str(mode or "").upper() == "LIVE" and evidence.get("committed") is not True:
+        found.append(
+            "최신 근거가 확정(committed)되지 않았습니다 — 이전 근거로 대체하지 않습니다"
+        )
+    return found
+
+
+def _load_settlement_evidence(symbol, run_id, *, mode="LIVE"):
+    """
+    **검증 대상 실행의** 최신 확정 정산 근거를 읽습니다 (없으면 None).
+
+    가장 최신 파일을 무조건 쓰면 다른 실행(예: 이후 DRY)의 근거로 잘못 검증할 수 있으므로
+    실행 식별자(run_id)가 정확히 일치하는 파일 중에서 고릅니다. 그 최신 파일이 확정
+    근거가 아니거나, 그보다 나중에(또는 순서를 알 수 없게) 기록된 식별 불가 파일이
+    있으면 이전 근거로 물러서지 않고 사유를 기록한 뒤 None 을 돌려줍니다.
     """
     if not run_id:
         return None
-    for path in sorted(Path(".").glob(f"settlement-{symbol}-*.json")):
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if str(data.get("run_id") or "") == run_id:
-            return data
-    return None
+    entries = [
+        _evidence_entry(path)
+        for path in Path(".").glob(f"settlement-{symbol}-*.json")
+    ]
+    own, unidentified = [], []
+    for entry in entries:
+        entry_run_id = str((entry["data"] or {}).get("run_id") or "")
+        if entry["error"] or not entry_run_id:
+            unidentified.append(entry)
+        elif entry_run_id == run_id:
+            own.append(entry)
+
+    latest, reason = _latest_evidence_entry(own) if own else (None, "")
+    if latest is not None:
+        suspects = sorted(
+            e["path"].name
+            for e in unidentified
+            if e["order"] is None
+            or latest["order"] is None
+            or e["order"] >= latest["order"]
+        )
+        if suspects:
+            reason = "더 최신일 수 있는 손상·식별 불가 근거가 있습니다: " + ", ".join(suspects)
+        else:
+            reason = " / ".join(_evidence_authority_problems(latest["data"], mode))
+    elif unidentified:
+        reason = "손상·식별 불가 근거만 있습니다: " + ", ".join(
+            sorted(e["path"].name for e in unidentified)
+        )
+    if reason:
+        problem(f"{symbol} 정산 근거를 사용할 수 없습니다 — {reason}")
+        return None
+    return latest["data"] if latest else None
 
 
 def _classify_sell_ratio(ratio: float) -> float:
@@ -2674,6 +2786,16 @@ def verify_evidence_file(
     return not deduped, deduped
 
 
+def _is_valid_seed(value):
+    """저장된 effective_seed 로 인정할 수 있는 값 (0 이상의 유한한 숫자)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
 def write_final_snapshot(
     path,
     state_file,
@@ -2712,6 +2834,9 @@ def write_final_snapshot(
             "last_updated": data.get("last_updated", ""),
             "cycle_start_date": data.get("cycle_start_date", ""),
             "position_qty": data.get("position_qty"),
+            # 저장된 값을 **그대로** 옮깁니다. 없으면 null — 0 을 합성하면 저장 누락이
+            # 정상값처럼 보이므로 검증기가 구분할 수 있어야 합니다.
+            "effective_seed": data.get("effective_seed"),
         }
 
     if symbols is None:
@@ -2789,20 +2914,17 @@ def verify_evidence_dir(
                     f"스냅샷 {key} 불일치: 스냅샷={got or '(없음)'}, 기대={expected}"
                 )
 
-    evidence_symbols = set()
-    # 재시도로 같은 종목 evidence 가 여러 개면 **가장 최근 파일**만 최종값과 대조합니다.
-    # (이전 회차 파일은 그 시점의 중간 상태라 최종 스냅샷과 다를 수 있음)
-    evidence_by_symbol = {}
+    # 재시도·내부/외부 근거로 같은 종목 파일이 여러 개면 **가장 나중에 기록된 확정 근거**만
+    # 최종값과 대조합니다 (이전 파일은 그 시점의 중간 상태라 최종 스냅샷과 다를 수 있음).
+    entries_by_symbol = {}
     for path in files:
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError) as error:
-            problems.append(f"{path.name}: 파싱 실패 — {error}")
-            continue
-        symbol = str(data.get("symbol") or "").upper()
+        entry = _evidence_entry(path)
+        if entry["error"]:
+            problems.append(f"{path.name}: {entry['error']}")
+        symbol = entry["symbol"] or entry["name_symbol"]
         if symbol:
-            evidence_symbols.add(symbol)
-            evidence_by_symbol[symbol] = (path, data)
+            entries_by_symbol.setdefault(symbol, []).append(entry)
+    evidence_symbols = set(entries_by_symbol)
 
     if snapshot is not None:
         expected_symbols = {
@@ -2818,12 +2940,32 @@ def verify_evidence_dir(
     live_snapshot = snapshot is not None and str(
         snapshot.get("trade_mode") or ""
     ).upper() == "LIVE"
-    for symbol, (path, _data) in evidence_by_symbol.items():
+    for symbol, entries in sorted(entries_by_symbol.items()):
+        latest, reason = _latest_evidence_entry(entries)
+        if latest is None:
+            problems.append(f"{symbol}: 최신 정산 근거를 식별할 수 없습니다 — {reason}")
+            continue
+        path = latest["path"]
+        if latest["error"]:
+            problems.append(
+                f"{symbol}: 최신 정산 근거({path.name})를 사용할 수 없습니다 — "
+                "이전 근거로 대체하지 않습니다"
+            )
+            continue
+        problems.extend(
+            f"{path.name}: {p}"
+            for p in _evidence_authority_problems(latest["data"], mode)
+        )
         final_state = None
         if live_snapshot and snapshot is not None:
             final_state = (snapshot.get("states") or {}).get(symbol)
             if final_state is None:
                 problems.append(f"스냅샷에 {symbol} 최종 상태가 없습니다")
+            elif not _is_valid_seed(final_state.get("effective_seed")):
+                problems.append(
+                    f"스냅샷의 {symbol} 최종 상태에 effective_seed 가 없거나 "
+                    "유효한 숫자가 아닙니다 (검증 불가)"
+                )
         ok_file, file_problems = verify_evidence_file(
             path,
             broker,
@@ -2908,7 +3050,7 @@ def main():
         live.sort(key=lambda r: r.get("_order_price") or 0)
         # 브로커 주문번호는 공개 로그(Actions 콘솔)에 원문으로 남기지 않습니다.
         # 같은 실행의 Evidence(암호화 artifact)에 log_salt 가 있으므로 가명 식별자로 대조할 수 있습니다.
-        evidence = _load_settlement_evidence(sym, run_id)
+        evidence = _load_settlement_evidence(sym, run_id, mode=mode)
         odno_mask = _evidence_salt_hex(evidence) or os.urandom(16).hex()
         for r in live:
             print(
@@ -2952,7 +3094,8 @@ def main():
         # evidence 는 위(브로커 주문 출력)에서 run_id 로 이미 읽었습니다 — 같은 파일을 재사용합니다.
         if evidence is None:
             problem(
-                f"{sym} 정산 근거 파일 없음 (run_id={run_id or '없음'}) — T 검산 불가"
+                f"{sym} 사용할 수 있는 정산 근거 파일 없음 "
+                f"(run_id={run_id or '없음'}) — T 검산 불가"
             )
         else:
             for msg in _verify_evidence(evidence):

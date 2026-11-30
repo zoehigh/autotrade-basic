@@ -412,6 +412,129 @@ class TestSettle:
         assert '"run_id": "run-test"' in evidence
 
 
+class TestProducerSnapshotVerifierChain:
+    """파이프라인이 만든 근거 + 실제 save_state 결과를 정산 검증 job 처럼 통과시킵니다."""
+
+    @staticmethod
+    def _cycle_end_inputs(seed):
+        def fill(odno, day, side, amount, price):
+            return {
+                "odno": odno,
+                "ord_dt": f"202610{day}",
+                "ord_tmd": "040000",
+                "ord_datetime_utc": f"2026-10-{day}T00:00:00+00:00",
+                "sll_buy_dvsn_cd_name": side,
+                "ft_ccld_qty": "10",
+                "ft_ccld_amt3": amount,
+                "ft_ccld_unpr3": price,
+                "nccs_qty": "0",
+                "prcs_stat_name": "체결",
+            }
+
+        def meta(side, processed, amount):
+            return {
+                "side": side,
+                "total_qty": 10,
+                "t_target": 1.0,
+                "processed_filled_qty": processed,
+                "processed_filled_amount": amount,
+            }
+
+        state = _base_state(
+            T=2.0,
+            net_invested=500.0,
+            position_qty=10,
+            effective_seed=seed,
+            cycle_start_date="2026-10-01",
+            orders_meta={
+                "B1": meta("BUY", 10, 500.0),
+                "S1": meta("SELL", 0, 0.0),
+            },
+        )
+        history = [
+            fill("B1", "10", "매수", "500", "50"),
+            fill("S1", "21", "매도", "600", "60"),
+        ]
+        return state, history, 0, _symbol_config()
+
+    @pytest.mark.parametrize(
+        "scenario, seed",
+        [("plain", 1234.0), ("plain", 0.0), ("max_t", 1234.0), ("cycle_end", 1234.0)],
+    )
+    def test_live_settle_passes_independent_dir_verification(
+        self, io, monkeypatch, tmp_path, scenario, seed
+    ):
+        import state as state_module
+
+        monkeypatch.setenv("RETRY_NUM", "0")
+        monkeypatch.setenv("CODE_VERSION", "abc123")
+        monkeypatch.setattr(trading_bot, "save_state", state_module.save_state)
+
+        class _Clock(_FixedDateTime):
+            @classmethod
+            def now(cls, tz=None):
+                # tz 없는 호출은 실제 datetime 처럼 naive 를 돌려줘야 합니다.
+                fixed = super().now(tz)
+                return fixed if tz else fixed.replace(tzinfo=None)
+
+        monkeypatch.setattr(trading_bot, "datetime", _Clock)
+        if scenario == "cycle_end":
+            state, history, balance, config = self._cycle_end_inputs(seed)
+        else:
+            state, buyer = TestSettle()._processed_state()
+            state["effective_seed"] = seed
+            history, balance, config = [buyer], 10, _symbol_config()
+            if scenario == "max_t":
+                config["max_t"] = 1.0
+        io["load"]("TQQQ", deepcopy(state))
+
+        settled = pipeline.settle_positions(
+            ReadOnlyBroker(_make_broker(balance_qty=balance, history=history)),
+            config,
+            now=_fixed_now(),
+        )
+        assert settled.halt_reason is None, settled.halt_reason
+
+        ops = pipeline._load_verify_run_module()
+        summary = json.loads(
+            Path(pipeline.evidence_file_for_run("TQQQ", "run-test")).read_text(
+                encoding="utf-8"
+            )
+        )
+        steps = [step["step"] for step in summary["post_processing"]["steps"]]
+        assert steps == ([] if scenario == "plain" else [scenario])
+        identity = {
+            key: summary.get(key)
+            for key in ("retry_num", "code_version", "broker_mode")
+        }
+        snapshot_path = tmp_path / "final-settlement-run-test.json"
+        snapshot = ops.write_final_snapshot(
+            snapshot_path,
+            state_module._STATE_FILE,
+            broker=summary["broker"],
+            trade_mode="LIVE",
+            run_id="run-test",
+            symbols=["TQQQ:NAS"],
+            **identity,
+        )
+        saved = json.loads(Path(state_module._STATE_FILE).read_text())["TQQQ"]
+        assert snapshot["states"]["TQQQ"]["effective_seed"] == saved["effective_seed"]
+        assert saved["effective_seed"] == pytest.approx(
+            summary["post_processing"]["final_candidate"]["effective_seed"]
+        )
+        assert len(list(tmp_path.glob("settlement-TQQQ-*.json"))) == 2
+
+        ok, problems = ops.verify_evidence_dir(
+            tmp_path,
+            summary["broker"],
+            "LIVE",
+            run_id="run-test",
+            snapshot_path=snapshot_path,
+            **identity,
+        )
+        assert ok is True, problems
+
+
 # ── PREVIEW / ReadOnlyBroker ──────────────────────────────────────
 
 
