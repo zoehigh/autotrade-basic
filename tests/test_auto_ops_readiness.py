@@ -483,11 +483,13 @@ def test_verify_evidence_dir_uses_latest_retry_file_per_symbol(tmp_path):
     )
     _write(
         evidence_dir,
-        _evidence(T_after=0.0),
+        _evidence(T_after=0.0, committed=True),
         name="settlement-TQQQ-20260102T000000Z.json",
     )
     state_file = tmp_path / ".state.json"
-    state_file.write_text(json.dumps({"TQQQ": {"T": 0.0, "net_invested": 0.0}}))
+    state_file.write_text(json.dumps(
+        {"TQQQ": {"T": 0.0, "net_invested": 0.0, "effective_seed": 0.0}}
+    ))
     verify_run.write_final_snapshot(
         evidence_dir / "final-settlement-run-1.json",
         state_file, broker="meritz", broker_mode="real", trade_mode="LIVE",
