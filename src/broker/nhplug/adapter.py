@@ -86,32 +86,41 @@ _SECRET_QUERY_RE = re.compile(
     r"refresh[_-]?token|client[_-]?secret|token|secret|key)=)[^&\s]+"
 )
 _BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
-# Cookie 헤더는 첫 key=value 만 지우면 `; b=TWO` 가 남으므로 헤더 값 전체를 제거합니다.
-_COOKIE_HEADER_RE = re.compile(
+# 민감 헤더는 값 내부를 해석하지 않고 헤더 값 전체를 [redacted] 로 폐기합니다.
+# 값이 따옴표로 감싸여 있으면 이스케이프를 인식해 닫는 따옴표까지 통째로 소비하므로
+# `Cookie: "a=ONE; b=O'LEAK"` 처럼 반대 종류의 따옴표가 섞여도 잔존물이 없습니다.
+# 따옴표가 없으면 다음 필드 구분자(` | `)·줄바꿈 전까지 전부 지웁니다.
+_SECRET_HEADER_RE = re.compile(
     r"""(?ix)
     (?P<kq>["']?)
-    \b(?P<key>set-cookie|cookie)\b
+    \b(?P<key>set-cookie|cookie|proxy-authorization|authorization)\b
     (?P=kq)
     \s*[:=]\s*
     (?:
-        ["'][^"']*["']
+        "(?:[^"\\]|\\.)*"
+        |
+        '(?:[^'\\]|\\.)*'
         |
         [^\r\n|]*
     )
     """
 )
 # JSON(`{"appkey": "SECRET"}`)처럼 키/값에 따옴표·공백이 있어도 키 이름으로 제거합니다.
+# 값은 따옴표 종류와 이스케이프(`\"`)를 인식해 끝까지 소비하므로, 따옴표 안의
+# 이스케이프된 인용부호에서 조기 종료해 나머지(`LEAK"}`)가 새지 않습니다.
 _SECRET_KEY_VALUE_RE = re.compile(
     r"""(?ix)
     (?P<kq>["']?)
     \b(?P<key>app[_-]?key|app[_-]?secret(?:key)?|access[_-]?token|refresh[_-]?token|
-        client[_-]?secret|x-client-secret|x-client-id|authorization|
+        client[_-]?secret|x-client-secret|x-client-id|
         token|secret)\b
     (?P=kq)
     \s*[:=]\s*
     (?:bearer\s+)?
     (?:
-        (?P<vq>["']).*?(?P=vq)
+        "(?:[^"\\]|\\.)*"
+        |
+        '(?:[^'\\]|\\.)*'
         |
         [^\s,;&|}]+
     )
@@ -131,7 +140,7 @@ def _safe_error_text(value) -> str:
 
 def _mask_sensitive_error_text(text: str) -> str:
     """계좌번호·토큰/키·Bearer·쿼리 파라미터·헤더/쿠키·URL 전체를 공개 로그에서 가립니다."""
-    text = _COOKIE_HEADER_RE.sub(lambda match: match.group("key") + "=***", text)
+    text = _SECRET_HEADER_RE.sub(lambda match: match.group("key") + "=[redacted]", text)
     text = _BEARER_RE.sub(lambda match: match.group(1) + " ***", text)
     text = _SECRET_KEY_VALUE_RE.sub(lambda match: match.group("key") + "=***", text)
     text = _SECRET_QUERY_RE.sub(lambda match: match.group(1) + "***", text)

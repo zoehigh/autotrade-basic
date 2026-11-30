@@ -260,6 +260,66 @@ def test_json_style_secret_keys_with_quotes_and_spaces_are_masked():
     assert "access_token=***" in text
 
 
+def _masking_error(payload):
+    return _request_error(_HTTPResp({
+        "message": {"msg_code": "E", "usr_msg": payload},
+    }, status=400))
+
+
+def _formatted_traceback(error):
+    return "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+
+
+def test_cookie_header_value_with_mixed_quote_is_fully_redacted():
+    # 회귀: 작은따옴표를 닫는 따옴표로 오인해 `LEAK"` 가 남던 우회.
+    error = _masking_error("Cookie: \"a=ONE; b=O'LEAK\"")
+
+    text = str(error)
+    assert "Cookie=[redacted]" in text
+    assert "ONE" not in text
+    assert "LEAK" not in text
+    assert "LEAK" not in _formatted_traceback(error)
+
+
+def test_set_cookie_header_value_with_mixed_quote_is_fully_redacted():
+    error = _masking_error("Set-Cookie: \"sid=ONE; x=O'LEAK\"")
+
+    assert "Set-Cookie=[redacted]" in str(error)
+    assert "ONE" not in str(error)
+    assert "LEAK" not in str(error)
+
+
+def test_json_secret_with_escaped_quote_does_not_leave_remainder():
+    # 회귀: 이스케이프된 따옴표(`\"`)에서 조기 종료해 `LEAK"}` 가 남던 우회.
+    error = _masking_error('{"access_token":"FIRST\\"LEAK"}')
+
+    text = str(error)
+    assert "access_token=***" in text
+    assert "FIRST" not in text
+    assert "LEAK" not in text
+    assert "LEAK" not in _formatted_traceback(error)
+
+
+def test_authorization_header_value_is_fully_redacted():
+    error = _masking_error("Authorization: Basic dXNlcjpwYXNz")
+
+    assert "Authorization=[redacted]" in str(error)
+    assert "dXNlcjpwYXNz" not in str(error)
+
+
+def test_escaped_quote_secret_in_error_code_is_sanitized():
+    # 코드 속성도 같은 정제 헬퍼를 공유해 잔존물이 없어야 합니다.
+    error = _request_error(_HTTPResp({
+        "error": {"code": '{"access_token":"FIRST\\"LEAK"}', "message": "권한 없음"},
+    }, status=401))
+
+    assert "LEAK" not in error.code
+    assert "FIRST" not in error.code
+    assert "LEAK" not in str(error)
+
+
 def test_http_error_code_attribute_is_sanitized_and_bounded():
     error = _request_error(_HTTPResp({
         "error": {"code": "appkey=CODESECRET" + "x" * 200, "message": "권한 없음"},
