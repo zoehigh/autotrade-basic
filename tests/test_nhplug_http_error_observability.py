@@ -13,6 +13,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
+import traceback
 from unittest.mock import MagicMock
 
 import pytest
@@ -191,14 +192,39 @@ def test_overlong_message_is_truncated():
     assert "가" * 1000 not in text
 
 
+def test_http_200_message_error_full_text_is_capped():
+    broker = _broker([_success({
+        "message": {"msg_code": "E200", "usr_msg": "가" * 600, "dvlp_msg": "나" * 600},
+    })])
+
+    with pytest.raises(BrokerError) as excinfo:
+        broker._request_with_rate_retry("/x", {}, "t")
+
+    text = str(excinfo.value)
+    assert len(text) <= adapter_mod._HTTP_ERROR_TEXT_LIMIT == 500
+    assert "E200" in text
+
+
+def test_http_200_rsp_error_full_text_is_capped():
+    broker = _broker([_success({"rsp_cd": "14580", "rsp_msg": "다" * 2000})])
+
+    with pytest.raises(BrokerError) as excinfo:
+        broker._request_with_rate_retry("/x", {}, "t")
+
+    text = str(excinfo.value)
+    assert len(text) <= adapter_mod._HTTP_ERROR_TEXT_LIMIT == 500
+    assert "14580" in text
+
+
 def test_account_and_token_inside_user_message_are_masked():
+    # 각 필드는 ` | ` 로 구분합니다 (Cookie 헤더 값이 다음 필드까지 먹지 않도록).
     usr_msg = (
-        "acct 12345678-01 / 12345678901 "
-        "appkey=APPKEY123 appsecret: SECRET456 "
-        "Authorization: Bearer BEARER789 "
-        "access_token=TOKEN000 "
-        "Cookie: session=COOKIE111 "
-        "https://api.example/x?token=QUERY222&foo=bar"
+        "acct 12345678-01 / 12345678901 | "
+        "appkey=APPKEY123 appsecret: SECRET456 | "
+        "Authorization: Bearer BEARER789 | "
+        "access_token=TOKEN000 | "
+        "Cookie: session=COOKIE111; b=TWO | "
+        "https://api.example/secret/path?token=QUERY222&foo=bar"
     )
     error = _request_error(_HTTPResp({
         "message": {"msg_code": "AUTH", "usr_msg": usr_msg},
@@ -207,10 +233,41 @@ def test_account_and_token_inside_user_message_are_masked():
     text = str(error)
     for secret in (
         "12345678-01", "12345678901", "APPKEY123", "SECRET456",
-        "BEARER789", "TOKEN000", "COOKIE111", "QUERY222",
+        "BEARER789", "TOKEN000",
+        "COOKIE111", "TWO",                 # Cookie 두 번째 key=value 도 제거
+        "QUERY222", "foo=bar",              # URL 은 쿼리 값뿐 아니라 전체 제거
+        "api.example", "secret/path",
     ):
         assert secret not in text, secret
+    assert "[url]" in text                  # URL 전체가 치환됨
     assert "***" in text
+
+
+def test_json_style_secret_keys_with_quotes_and_spaces_are_masked():
+    usr_msg = (
+        '{"appkey": "JSONSECRET", '
+        '"access_token" : "JSONTOKEN", '
+        '"x-client-secret":"JSONCSECRET"}'
+    )
+    error = _request_error(_HTTPResp({
+        "message": {"msg_code": "E", "usr_msg": usr_msg},
+    }, status=400))
+
+    text = str(error)
+    for secret in ("JSONSECRET", "JSONTOKEN", "JSONCSECRET"):
+        assert secret not in text, secret
+    assert "appkey=***" in text
+    assert "access_token=***" in text
+
+
+def test_http_error_code_attribute_is_sanitized_and_bounded():
+    error = _request_error(_HTTPResp({
+        "error": {"code": "appkey=CODESECRET" + "x" * 200, "message": "권한 없음"},
+    }, status=401))
+
+    assert "CODESECRET" not in error.code
+    assert len(error.code) <= 64
+    assert "appkey=***" == error.code
 
 
 def test_nested_exception_and_traceback_do_not_leak():
@@ -226,6 +283,46 @@ def test_nested_exception_and_traceback_do_not_leak():
     assert "RAW_BODY_SECRET" not in text
     assert "LEAKED_QUERY" not in text
     assert "Traceback" not in text
+
+
+def _format_traceback(error: BaseException) -> str:
+    return "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+
+
+def test_order_wrapped_traceback_does_not_leak_secret():
+    broker = _broker([_HTTPResp({
+        "message": {
+            "msg_code": "appkey=CODESECRET",
+            "usr_msg": "https://api.example/secret?token=TRACESECRET",
+        },
+    }, status=500)])
+
+    with pytest.raises(OrderError) as excinfo:
+        broker.place_order("TQQQ", "200", "BUY", 1, 50.0, "LIMIT")
+
+    formatted = _format_traceback(excinfo.value)
+    for secret in ("CODESECRET", "TRACESECRET", "api.example", "secret?token"):
+        assert secret not in formatted, secret
+
+
+def test_history_wrapped_traceback_does_not_leak_secret(monkeypatch):
+    fixed = datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(adapter_mod, "get_kst_now", lambda: fixed)
+    broker = _broker([_HTTPResp({
+        "message": {
+            "msg_code": "appkey=CODESECRET",
+            "usr_msg": "acct 12345678901 https://api.example/x?token=TRACESECRET",
+        },
+    }, status=401)])
+
+    with pytest.raises(NHPlugPagingError) as excinfo:
+        broker.get_order_history("SOXL", "AMS", days=0)
+
+    formatted = _format_traceback(excinfo.value)
+    for secret in ("CODESECRET", "TRACESECRET", "api.example", "12345678901"):
+        assert secret not in formatted, secret
 
 
 # ── 기존 rate-limit 계약 유지 ───────────────────────────────────────────
@@ -249,6 +346,17 @@ def test_http_error_rate_limit_code_still_retries_instead_of_raising():
 
     assert data["Output_0"] == []
     assert len(broker._session.calls) == 2
+
+
+def test_http_429_exhausts_four_calls_then_raises_broker_error():
+    # 정책 변경 금지 회귀 가드: 429 는 4회(MAX_RETRIES+1) 호출 후 재시도 초과로 실패합니다.
+    broker = _broker([_HTTPResp(status=429) for _ in range(4)])
+
+    with pytest.raises(BrokerError) as excinfo:
+        broker._request_with_rate_retry("/x", {}, "t")
+
+    assert len(broker._session.calls) == 4
+    assert "재시도 초과" in str(excinfo.value)
 
 
 # ── 주문 경로: HTTP 오류는 기존처럼 '접수 불확실'(OrderError) ─────────────
@@ -363,6 +471,7 @@ def pipeline_io(monkeypatch, tmp_path):
     monkeypatch.setattr(trading_bot, "BROKER", "nhplug")
     return {
         "pipeline": pipeline,
+        "trading_bot": trading_bot,
         "saved": saved,
         "notifications": notifications,
         "load": lambda symbol, state: loaded.__setitem__(symbol, state),
@@ -404,3 +513,41 @@ def test_history_unavailable_from_nhplug_http_error_yields_zero_orders(
     assert broker.place_order.call_count == 0
     assert "[보류]" in out
     assert "status=401" in out and "AUTH401" in out
+
+
+def test_history_unavailable_hold_propagates_to_execution_entrypoint(
+    monkeypatch, pipeline_io, capsys
+):
+    """EXECUTE 진입(통합 실행 경로)에서도 history_unavailable 보류가 주문 0건으로 전파됩니다."""
+    fixed = datetime(2026, 10, 24, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(adapter_mod, "get_kst_now", lambda: fixed)
+    # run_one_symbol 은 now 를 넘기지 않으므로, 정산 세션을 고정한 파이프라인 경로로 위임합니다.
+    monkeypatch.setattr(
+        pipeline_io["trading_bot"],
+        "settle_positions",
+        lambda b, c: pipeline_io["pipeline"].settle_positions(b, c, now=fixed),
+    )
+
+    nhplug = _broker([_HTTPResp({
+        "message": {"msg_code": "AUTH401", "usr_msg": "인증 실패"},
+    }, status=401)])
+
+    broker = MagicMock()
+    broker.name = "nhplug"
+    broker.is_trading_day.return_value = True
+    broker.get_order_history.side_effect = lambda *a, **k: nhplug.get_order_history(*a, **k)
+    broker.get_balance.return_value = Balance(quantity=10, avg_price=50.0)
+    broker.get_purchase_amount.return_value = PurchaseAmount(orderable_cash=10000.0)
+    broker.exchange_code.return_value = "200"
+    broker.supports_open_orders_query = False
+
+    pipeline_io["load"]("TQQQ", _base_state())
+
+    result = pipeline_io["trading_bot"].run_one_symbol(broker, _symbol_config())
+
+    out = capsys.readouterr().out
+    assert result is None
+    assert pipeline_io["saved"] == []
+    assert broker.place_order.call_count == 0
+    assert "정산 보류" in out and "history_unavailable" in out
+    assert "주문 성공" not in out

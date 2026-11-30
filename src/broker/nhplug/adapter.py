@@ -79,15 +79,43 @@ _CONTINUE_CODES = {"XA109", "00165", "00218"}
 _HTTP_ERROR_TEXT_LIMIT = 500
 
 # 비밀값/계좌번호 마스킹 — 메시지 필드 안에 섞여 있어도 공개 로그로 새지 않게 합니다.
+# URL 은 쿼리 값만 지우면 host/path 가 남으므로 URL **전체**를 [url] 로 치환합니다.
+_URL_RE = re.compile(r"(?i)\b(?:https?|ftp)://[^\s|<>\"'`]+")
 _SECRET_QUERY_RE = re.compile(
     r"(?i)([?&](?:app[_-]?key|app[_-]?secret|appsecretkey|access[_-]?token|"
     r"refresh[_-]?token|client[_-]?secret|token|secret|key)=)[^&\s]+"
 )
 _BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
+# Cookie 헤더는 첫 key=value 만 지우면 `; b=TWO` 가 남으므로 헤더 값 전체를 제거합니다.
+_COOKIE_HEADER_RE = re.compile(
+    r"""(?ix)
+    (?P<kq>["']?)
+    \b(?P<key>set-cookie|cookie)\b
+    (?P=kq)
+    \s*[:=]\s*
+    (?:
+        ["'][^"']*["']
+        |
+        [^\r\n|]*
+    )
+    """
+)
+# JSON(`{"appkey": "SECRET"}`)처럼 키/값에 따옴표·공백이 있어도 키 이름으로 제거합니다.
 _SECRET_KEY_VALUE_RE = re.compile(
-    r"(?i)\b(app[_-]?key|app[_-]?secret(?:key)?|access[_-]?token|refresh[_-]?token|"
-    r"client[_-]?secret|x-client-secret|x-client-id|authorization|cookie|set-cookie|"
-    r"token|secret)\b\s*[:=]\s*(?:bearer\s+)?[^\s,;&]+"
+    r"""(?ix)
+    (?P<kq>["']?)
+    \b(?P<key>app[_-]?key|app[_-]?secret(?:key)?|access[_-]?token|refresh[_-]?token|
+        client[_-]?secret|x-client-secret|x-client-id|authorization|
+        token|secret)\b
+    (?P=kq)
+    \s*[:=]\s*
+    (?:bearer\s+)?
+    (?:
+        (?P<vq>["']).*?(?P=vq)
+        |
+        [^\s,;&|}]+
+    )
+    """
 )
 _ACCOUNT_CANDIDATE_RE = re.compile(r"\b\d[\d-]{7,}\d\b")
 
@@ -102,10 +130,12 @@ def _safe_error_text(value) -> str:
 
 
 def _mask_sensitive_error_text(text: str) -> str:
-    """계좌번호·토큰/키·Bearer·쿼리 파라미터·헤더/쿠키 값을 공개 로그에서 가립니다."""
-    text = _SECRET_QUERY_RE.sub(lambda match: match.group(1) + "***", text)
+    """계좌번호·토큰/키·Bearer·쿼리 파라미터·헤더/쿠키·URL 전체를 공개 로그에서 가립니다."""
+    text = _COOKIE_HEADER_RE.sub(lambda match: match.group("key") + "=***", text)
     text = _BEARER_RE.sub(lambda match: match.group(1) + " ***", text)
-    text = _SECRET_KEY_VALUE_RE.sub(lambda match: match.group(1) + "=***", text)
+    text = _SECRET_KEY_VALUE_RE.sub(lambda match: match.group("key") + "=***", text)
+    text = _SECRET_QUERY_RE.sub(lambda match: match.group(1) + "***", text)
+    text = _URL_RE.sub("[url]", text)
 
     def _mask_account(match):
         digits = re.sub(r"\D", "", match.group(0))
@@ -183,7 +213,8 @@ class NHPlugHTTPError(BrokerError):
     def __init__(self, message, *, status=None, code: str = "", source: str = "http"):
         super().__init__(message)
         self.status = status
-        self.code = code
+        # 표시용 문구와 같은 정제·길이 제한을 속성에도 적용합니다 (원문 비밀값 보존 금지).
+        self.code = _sanitize_error_text(code, limit=64)
         self.source = source
 
 
@@ -437,7 +468,7 @@ class NHPlugBroker(Broker):
                         raise BrokerError(
                             f"NHPLUG 응답 파싱 실패 (status={resp.status_code}) "
                             "— 원문 응답은 공개 로그에 남기지 않습니다"
-                        )
+                        ) from None
 
                     # HTTP 200 + 에러 봉투 처리 (NHPLUG 공통 에러 형식)
                     # 1) message 봉투: msg_code가 비어있거나 "00000"이거나 usr_msg에 "완료" 포함이면 성공 (공식 SDK 안전망)
@@ -461,9 +492,11 @@ class NHPlugBroker(Broker):
                         safe_dvlp = _sanitize_error_text(dvlp_msg)
                         detail = f" [{safe_dvlp}]" if safe_dvlp else ""
                         raise BrokerError(
-                            f"NHPLUG API 오류 (status={resp.status_code}) "
-                            f"[{_sanitize_error_text(msg_code, limit=64)}]: "
-                            f"{_sanitize_error_text(usr_msg)}{detail}"
+                            (
+                                f"NHPLUG API 오류 (status={resp.status_code}) "
+                                f"[{_sanitize_error_text(msg_code, limit=64)}]: "
+                                f"{_sanitize_error_text(usr_msg)}{detail}"
+                            )[:_HTTP_ERROR_TEXT_LIMIT]
                         )
 
                     # 2) rsp_cd/rsp_msg 봉투: 성공 코드(00000/00166/00221/13578/XA102/00048)가
@@ -476,9 +509,11 @@ class NHPlugBroker(Broker):
                             time.sleep(self._rate_limit_wait)
                             continue
                         raise BrokerError(
-                            f"NHPLUG API 오류 (status={resp.status_code}) "
-                            f"[{_sanitize_error_text(rsp_cd, limit=64)}]: "
-                            f"{_sanitize_error_text(rsp_msg)}"
+                            (
+                                f"NHPLUG API 오류 (status={resp.status_code}) "
+                                f"[{_sanitize_error_text(rsp_cd, limit=64)}]: "
+                                f"{_sanitize_error_text(rsp_msg)}"
+                            )[:_HTTP_ERROR_TEXT_LIMIT]
                         )
 
                     return data
