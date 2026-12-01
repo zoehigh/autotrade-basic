@@ -273,6 +273,7 @@ jobs:
           BROKER: ${{ inputs.broker }}
           BROKER_MODE: demo
           TRADE_MODE: REPAIR
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
           REPAIR_ACTION: ${{ inputs.action }}
           REPAIR_REWIND_TARGET_LAST_UPDATED: ${{ inputs.target_last_updated }}
           REPAIR_REWIND_SYMBOL: ${{ inputs.symbol }}
@@ -580,6 +581,7 @@ jobs:
           BROKER: ${{ inputs.broker }}
           BROKER_MODE: demo
           TRADE_MODE: REPAIR
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
           REPAIR_ACTION: ${{ inputs.action }}
           REPAIR_REWIND_TARGET_LAST_UPDATED: ${{ inputs.target_last_updated }}
           REPAIR_REWIND_SYMBOL: ${{ inputs.symbol }}

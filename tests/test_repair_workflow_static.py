@@ -1118,3 +1118,27 @@ def test_통합_정상_state_최소_입력_BACKUP_전체_흐름(tmp_path):
             assert not str(step.get("uses", "")).startswith("actions/cache/save"), f"{name}: 캐시 저장 금지"
             assert "trading_bot.py" not in step.get("run", ""), f"{name}/{step.get('name')}: 봇 실행 금지"
             assert "REPAIR_REWIND_APPLY" not in json.dumps(step, ensure_ascii=False), f"{name}: 복구 적용 금지"
+
+
+# ── 봇 실행 단계는 검증 단계와 같은 epoch 를 직접 바인딩한다 ──────────────────────────────
+# 최상위 workflow env 는 job Environment 문맥 **밖**에서 평가되므로, Environment 수준
+# vars.NHPLUG_STATE_EPOCH 가 설정돼 있어도 봇 단계가 상속만 받으면 빈 epoch 로 실행될 수
+# 있습니다. 검증 단계와 같은 값을 봇 실행 단계 env 에 직접 바인딩해 이 간극을 막습니다.
+
+def test_봇_실행_단계는_검증_단계와_같은_epoch_를_직접_바인딩한다():
+    epoch_expr = "${{ vars.NHPLUG_STATE_EPOCH }}"
+    for job, bot_id in (("preview", "dryrun"), ("apply", "repair")):
+        steps = _wf()["jobs"][job]["steps"]
+        check = _step_named(job, "NHPlug Demo state epoch 검증")
+        bot = _step(job, bot_id)
+        # 검증 단계는 NHPlug Demo 에서만 돌지만, 봇 단계는 브로커와 무관하게 같은 값을 바인딩한다
+        # (다른 브로커는 config 가 epoch 를 해석하지 않으므로 동작 불변).
+        assert check["if"] == "${{ inputs.broker == 'nhplug' }}", job
+        assert check["env"]["NHPLUG_STATE_EPOCH"] == epoch_expr, job
+        assert bot["env"]["NHPLUG_STATE_EPOCH"] == epoch_expr, f"{job}/{bot_id}: 최상위 env 상속 금지"
+        # 미설정/빈 값/형식 오류는 검증 단계가 캐시 복원·봇 실행 전에 fail-closed 로 중단하도록
+        # 검증 단계가 봇 단계보다 **앞**에 있어야 합니다.
+        names = [s.get("name", "") for s in steps]
+        check_idx = names.index("NHPlug Demo state epoch 검증")
+        bot_idx = next(i for i, s in enumerate(steps) if s.get("id") == bot_id)
+        assert check_idx < bot_idx, f"{job}: epoch 검증이 봇 실행보다 먼저여야 합니다"
