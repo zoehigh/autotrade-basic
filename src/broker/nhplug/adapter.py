@@ -16,6 +16,7 @@ NH투자증권 나무 Open API (REST)를 통해 미국 주식 자동매매를 �
 DRY 모드는 DryBroker 래퍼로 처리 — NHPlugBroker 자체는 항상 LIVE로 동작.
 """
 import random
+import re
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -73,6 +74,157 @@ _SUCCESS_RSP_CODES = {"00000", "00166", "00221", "13578", "XA102", "00048"}
 # "다음 페이지 있음"을 응답 코드로 알리는 코드 (공식 SDK CONTINUE_CODES, XA109=모의투자).
 # 주문이력 조회(meta 를 넘긴 호출)에서만 오류가 아닌 "계속 신호"로 받아 완전성 판정에 씁니다. 그 외 호출은 기존대로 오류입니다.
 _CONTINUE_CODES = {"XA109", "00165", "00218"}
+
+# HTTP 오류 본문에서 공개 로그로 내보내는 값의 상한 (원문 body·URL·헤더는 절대 내보내지 않습니다).
+_HTTP_ERROR_TEXT_LIMIT = 500
+
+# 비밀값/계좌번호 마스킹 — 메시지 필드 안에 섞여 있어도 공개 로그로 새지 않게 합니다.
+# URL 은 쿼리 값만 지우면 host/path 가 남으므로 URL **전체**를 [url] 로 치환합니다.
+_URL_RE = re.compile(r"(?i)\b(?:https?|ftp)://[^\s|<>\"'`]+")
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:app[_-]?key|app[_-]?secret|appsecretkey|access[_-]?token|"
+    r"refresh[_-]?token|client[_-]?secret|token|secret|key)=)[^&\s]+"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
+# 민감 헤더는 값 내부를 해석하지 않고 헤더 값 전체를 [redacted] 로 폐기합니다.
+# 값이 따옴표로 감싸여 있으면 이스케이프를 인식해 닫는 따옴표까지 통째로 소비하므로
+# `Cookie: "a=ONE; b=O'LEAK"` 처럼 반대 종류의 따옴표가 섞여도 잔존물이 없습니다.
+# 따옴표가 없으면 다음 필드 구분자(` | `)·줄바꿈 전까지 전부 지웁니다.
+_SECRET_HEADER_RE = re.compile(
+    r"""(?ix)
+    (?P<kq>["']?)
+    \b(?P<key>set-cookie|cookie|proxy-authorization|authorization)\b
+    (?P=kq)
+    \s*[:=]\s*
+    (?:
+        "(?:[^"\\]|\\.)*"
+        |
+        '(?:[^'\\]|\\.)*'
+        |
+        [^\r\n|]*
+    )
+    """
+)
+# JSON(`{"appkey": "SECRET"}`)처럼 키/값에 따옴표·공백이 있어도 키 이름으로 제거합니다.
+# 값은 따옴표 종류와 이스케이프(`\"`)를 인식해 끝까지 소비하므로, 따옴표 안의
+# 이스케이프된 인용부호에서 조기 종료해 나머지(`LEAK"}`)가 새지 않습니다.
+_SECRET_KEY_VALUE_RE = re.compile(
+    r"""(?ix)
+    (?P<kq>["']?)
+    \b(?P<key>app[_-]?key|app[_-]?secret(?:key)?|access[_-]?token|refresh[_-]?token|
+        client[_-]?secret|x-client-secret|x-client-id|
+        token|secret)\b
+    (?P=kq)
+    \s*[:=]\s*
+    (?:bearer\s+)?
+    (?:
+        "(?:[^"\\]|\\.)*"
+        |
+        '(?:[^'\\]|\\.)*'
+        |
+        [^\s,;&|}]+
+    )
+    """
+)
+_ACCOUNT_CANDIDATE_RE = re.compile(r"\b\d[\d-]{7,}\d\b")
+
+
+def _safe_error_text(value) -> str:
+    """오류 봉투 필드에서 문자열/숫자만 안전하게 꺼냅니다 (dict/list/None 은 무시)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def _mask_sensitive_error_text(text: str) -> str:
+    """계좌번호·토큰/키·Bearer·쿼리 파라미터·헤더/쿠키·URL 전체를 공개 로그에서 가립니다."""
+    text = _SECRET_HEADER_RE.sub(lambda match: match.group("key") + "=[redacted]", text)
+    text = _BEARER_RE.sub(lambda match: match.group(1) + " ***", text)
+    text = _SECRET_KEY_VALUE_RE.sub(lambda match: match.group("key") + "=***", text)
+    text = _SECRET_QUERY_RE.sub(lambda match: match.group(1) + "***", text)
+    text = _URL_RE.sub("[url]", text)
+
+    def _mask_account(match):
+        digits = re.sub(r"\D", "", match.group(0))
+        return "***" if len(digits) >= 9 else match.group(0)
+
+    return _ACCOUNT_CANDIDATE_RE.sub(_mask_account, text)
+
+
+def _sanitize_error_text(value, limit: int = _HTTP_ERROR_TEXT_LIMIT) -> str:
+    """허용 필드 값을 마스킹하고 상한(기본 500자)으로 자릅니다."""
+    text = _safe_error_text(value)
+    if not text:
+        return ""
+    return _mask_sensitive_error_text(text)[:limit]
+
+
+def _http_error_allowlist(data):
+    """HTTP 오류 응답에서 공개 가능한 필드만 뽑습니다 → (source, code, [(필드명, 값)]).
+
+    message 봉투(openapi 정본) → error 봉투 → rsp_cd/rsp_msg 순서로 확인합니다.
+    비-dict 봉투·비-문자열 필드는 조용히 무시합니다 (원문 body 를 대신 찍지 않습니다).
+    """
+    if not isinstance(data, dict):
+        return "http", "", []
+
+    message_block = data.get("message")
+    if isinstance(message_block, dict):
+        code = _safe_error_text(message_block.get("msg_code"))
+        fields = []
+        for key in ("msg", "usr_msg", "dvlp_msg"):
+            value = _safe_error_text(message_block.get(key))
+            if value:
+                fields.append((key, value))
+        if code or fields:
+            return "message", code, fields
+
+    error_block = data.get("error")
+    if isinstance(error_block, dict):
+        code = _safe_error_text(error_block.get("code"))
+        message = _safe_error_text(error_block.get("message"))
+        fields = [("message", message)] if message else []
+        if code or fields:
+            return "error", code, fields
+
+    code = _safe_error_text(data.get("rsp_cd"))
+    message = _safe_error_text(data.get("rsp_msg"))
+    fields = [("rsp_msg", message)] if message else []
+    if code or fields:
+        return "rsp_cd", code, fields
+
+    return "http", "", []
+
+
+def _format_http_error(resp, source: str, code: str, fields) -> str:
+    """HTTP 상태·출처·오류코드·정제된 메시지만으로 오류 문구를 만듭니다."""
+    status = getattr(resp, "status_code", None)
+    status_text = str(status) if status is not None else "unknown"
+    text = f"NHPLUG HTTP 오류 (status={status_text}, source={source})"
+    safe_code = _sanitize_error_text(code, limit=64)
+    if safe_code:
+        text += f" [{safe_code}]"
+    details = [
+        f"{name}={_sanitize_error_text(value)}"
+        for name, value in fields
+        if _sanitize_error_text(value)
+    ]
+    if details:
+        text += ": " + " | ".join(details)
+    return text[:_HTTP_ERROR_TEXT_LIMIT]
+
+
+class NHPlugHTTPError(BrokerError):
+    """HTTP 오류 응답을 정제해 보존하는 BrokerError (status/code/source 는 비밀이 아닌 관측 정보)."""
+
+    def __init__(self, message, *, status=None, code: str = "", source: str = "http"):
+        super().__init__(message)
+        self.status = status
+        # 표시용 문구와 같은 정제·길이 제한을 속성에도 적용합니다 (원문 비밀값 보존 금지).
+        self.code = _sanitize_error_text(code, limit=64)
+        self.source = source
 
 
 class NHPlugPagingError(BrokerError):
@@ -287,7 +439,8 @@ class NHPlugBroker(Broker):
                     try:
                         resp.raise_for_status()
                     except requests.exceptions.HTTPError:
-                        # HTTP 오류 응답에 rate-limit 코드가 있는지 확인
+                        data = None
+                        # HTTP 오류 응답에 rate-limit 코드가 있는지 확인 (기존 판정식 유지)
                         try:
                             data = resp.json()
                             message_block = data.get("message") or {}
@@ -302,20 +455,29 @@ class NHPlugBroker(Broker):
                                 code = str(data.get("rsp_cd", "") or "")
                                 message = str(data.get("rsp_msg", "") or "")
                         except Exception:
+                            data = None
                             code = ""
                             message = ""
                         if self._is_rate_limit_error(code, message):
                             time.sleep(self._rate_limit_wait)
                             continue
-                        raise
+                        # 원문 body/URL/헤더 대신 상태·오류코드·정제된 메시지만 보존합니다.
+                        source, detail_code, fields = _http_error_allowlist(data)
+                        raise NHPlugHTTPError(
+                            _format_http_error(resp, source, detail_code, fields),
+                            status=getattr(resp, "status_code", None),
+                            code=detail_code,
+                            source=source,
+                        ) from None
 
                     # JSON 파싱
                     try:
                         data = resp.json()
                     except ValueError:
                         raise BrokerError(
-                            f"NHPLUG 응답 파싱 실패: {resp.text[:200]}"
-                        )
+                            f"NHPLUG 응답 파싱 실패 (status={resp.status_code}) "
+                            "— 원문 응답은 공개 로그에 남기지 않습니다"
+                        ) from None
 
                     # HTTP 200 + 에러 봉투 처리 (NHPLUG 공통 에러 형식)
                     # 1) message 봉투: msg_code가 비어있거나 "00000"이거나 usr_msg에 "완료" 포함이면 성공 (공식 SDK 안전망)
@@ -333,12 +495,17 @@ class NHPlugBroker(Broker):
                     if msg_code and msg_code != "00000" and "완료" not in usr_msg and msg_code != cont_code:
                         dvlp_msg = str(message_block.get("dvlp_msg", ""))
                         if self._is_rate_limit_error(msg_code, usr_msg):
-                            print(f"⏳ NHPLUG rate-limit 감지 ({msg_code}), 재시도...")
+                            print("⏳ NHPLUG rate-limit 감지, 재시도...")
                             time.sleep(self._rate_limit_wait)
                             continue
-                        detail = f" [{dvlp_msg}]" if dvlp_msg else ""
+                        safe_dvlp = _sanitize_error_text(dvlp_msg)
+                        detail = f" [{safe_dvlp}]" if safe_dvlp else ""
                         raise BrokerError(
-                            f"NHPLUG API 오류 [{msg_code}]: {usr_msg}{detail}"
+                            (
+                                f"NHPLUG API 오류 (status={resp.status_code}) "
+                                f"[{_sanitize_error_text(msg_code, limit=64)}]: "
+                                f"{_sanitize_error_text(usr_msg)}{detail}"
+                            )[:_HTTP_ERROR_TEXT_LIMIT]
                         )
 
                     # 2) rsp_cd/rsp_msg 봉투: 성공 코드(00000/00166/00221/13578/XA102/00048)가
@@ -347,10 +514,16 @@ class NHPlugBroker(Broker):
                     rsp_msg = str(data.get("rsp_msg", "알 수 없는 오류"))
                     if rsp_cd and rsp_cd not in _SUCCESS_RSP_CODES and "완료" not in rsp_msg and rsp_cd != cont_code:
                         if self._is_rate_limit_error(rsp_cd, rsp_msg):
-                            print(f"⏳ NHPLUG rate-limit 감지 ({rsp_cd}), 재시도...")
+                            print("⏳ NHPLUG rate-limit 감지, 재시도...")
                             time.sleep(self._rate_limit_wait)
                             continue
-                        raise BrokerError(f"NHPLUG API 오류 [{rsp_cd}]: {rsp_msg}")
+                        raise BrokerError(
+                            (
+                                f"NHPLUG API 오류 (status={resp.status_code}) "
+                                f"[{_sanitize_error_text(rsp_cd, limit=64)}]: "
+                                f"{_sanitize_error_text(rsp_msg)}"
+                            )[:_HTTP_ERROR_TEXT_LIMIT]
+                        )
 
                     return data
 
@@ -1162,6 +1335,9 @@ class NHPlugBroker(Broker):
                 is_reservation=False,
             )
 
+        except NHPlugHTTPError as e:
+            # HTTP 오류 응답은 주문 접수 여부가 불확실할 수 있으므로 기존처럼 OrderError(fence 유지)로 래핑합니다.
+            raise OrderError(f"주문 실행 실패: {str(e)}") from e
         except BrokerError as e:
             # error envelope 거부 응답 또는 rate-limit 재시도 초과 → 주문 미접수가 확정
             raise OrderNotAcceptedError(str(e)) from e
