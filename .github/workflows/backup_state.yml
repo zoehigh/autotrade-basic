@@ -17,8 +17,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: nhplug-soxl-repair-before
-            key: state-nhplug-demo-42287486160
+          # 2026-12-01 임시 백업: 마지막 정상 + 최신 실패 NHPlug Demo 캐시 (P0-D 승인)
+          # 구 키(state-nhplug-demo-42287486160)는 보존기간 만료로 제거
+          - label: nhplug-demo-last-healthy
+            key: state-nhplug-demo-45693992908
+          - label: nhplug-demo-latest-failed
+            key: state-nhplug-demo-46505009869
 
     steps:
       - name: Restore the exact snapshot
