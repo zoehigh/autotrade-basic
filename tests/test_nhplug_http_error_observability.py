@@ -148,11 +148,12 @@ def test_malformed_json_does_not_leak_raw_body_or_url():
     error = _request_error(_HTTPResp(
         status=400,
         text="acct=12345678-01 token=RAW_BODY_SECRET",
-        json_error=ValueError("not json"),
+        json_error=ValueError("JSONCAUSE_SECRET not json"),
     ))
 
     text = str(error)
     assert "status=400" in text
+    assert "JSONCAUSE_SECRET" not in _formatted_traceback(error)
     assert "RAW_BODY_SECRET" not in text
     assert "12345678-01" not in text
     assert "LEAKED_QUERY" not in text
@@ -439,7 +440,7 @@ def test_place_order_http_error_stays_order_error_not_order_not_accepted():
 def test_http_200_message_rate_limit_stdout_masks_secret_code(capsys):
     broker = _broker([
         _success({
-            "message": {"msg_code": "RATE_LIMIT token=MSG_SECRET", "usr_msg": "초당 호출 제한"},
+            "message": {"msg_code": "RATE_appkey=SECRET", "usr_msg": "초당 호출 제한"},
         }),
         _success({"Output_0": ["ok"]}),
     ])
@@ -449,13 +450,13 @@ def test_http_200_message_rate_limit_stdout_masks_secret_code(capsys):
     out = capsys.readouterr().out
     assert data["Output_0"] == ["ok"]
     assert "rate-limit 감지" in out
-    assert "MSG_SECRET" not in out
+    assert "SECRET" not in out
 
 
 def test_http_200_rsp_rate_limit_stdout_masks_secret_code(capsys):
     broker = _broker([
         _success({
-            "rsp_cd": "RATE_LIMIT access_token=RSP_SECRET", "rsp_msg": "초당 호출 제한",
+            "rsp_cd": "RATE_appkey=SECRET", "rsp_msg": "초당 호출 제한",
         }),
         _success({"Output_0": ["ok"]}),
     ])
@@ -465,14 +466,27 @@ def test_http_200_rsp_rate_limit_stdout_masks_secret_code(capsys):
     out = capsys.readouterr().out
     assert data["Output_0"] == ["ok"]
     assert "rate-limit 감지" in out
-    assert "RSP_SECRET" not in out
+    assert "SECRET" not in out
+
+
+def test_http_error_code_secret_not_leaked_in_str_attr_or_traceback():
+    # (a)와 같은 `appkey=SECRET` 반례가 rate-limit이 아닌 HTTP 오류로 올 때도
+    # str / NHPlugHTTPError.code / formatted traceback 3곳 모두 원문이 남지 않아야 합니다.
+    error = _request_error(_HTTPResp({
+        "error": {"code": "appkey=SECRET", "message": "권한 없음"},
+    }, status=401))
+
+    assert isinstance(error, NHPlugHTTPError)
+    assert "SECRET" not in str(error)
+    assert "SECRET" not in error.code
+    assert "SECRET" not in _formatted_traceback(error)
 
 
 def test_http_200_non_json_parse_failure_traceback_does_not_leak_body_or_url():
     resp = _HTTPResp(
         status=200,
         text="acct=12345678-01 token=RAW_BODY_SECRET",
-        json_error=ValueError("not json"),
+        json_error=ValueError("JSONCAUSE_SECRET not json"),
     )
     broker = _broker([resp])
 
@@ -481,6 +495,7 @@ def test_http_200_non_json_parse_failure_traceback_does_not_leak_body_or_url():
 
     formatted = _formatted_traceback(excinfo.value)
     assert "status=200" in str(excinfo.value)
+    assert "JSONCAUSE_SECRET" not in formatted
     assert "RAW_BODY_SECRET" not in formatted
     assert "12345678-01" not in formatted
     assert "LEAKED_QUERY" not in formatted
