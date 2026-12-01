@@ -495,7 +495,10 @@ class NHPlugBroker(Broker):
                     if msg_code and msg_code != "00000" and "완료" not in usr_msg and msg_code != cont_code:
                         dvlp_msg = str(message_block.get("dvlp_msg", ""))
                         if self._is_rate_limit_error(msg_code, usr_msg):
-                            print(f"⏳ NHPLUG rate-limit 감지 ({msg_code}), 재시도...")
+                            print(
+                                "⏳ NHPLUG rate-limit 감지 "
+                                f"({_sanitize_error_text(msg_code, limit=64)}), 재시도..."
+                            )
                             time.sleep(self._rate_limit_wait)
                             continue
                         safe_dvlp = _sanitize_error_text(dvlp_msg)
@@ -514,7 +517,10 @@ class NHPlugBroker(Broker):
                     rsp_msg = str(data.get("rsp_msg", "알 수 없는 오류"))
                     if rsp_cd and rsp_cd not in _SUCCESS_RSP_CODES and "완료" not in rsp_msg and rsp_cd != cont_code:
                         if self._is_rate_limit_error(rsp_cd, rsp_msg):
-                            print(f"⏳ NHPLUG rate-limit 감지 ({rsp_cd}), 재시도...")
+                            print(
+                                "⏳ NHPLUG rate-limit 감지 "
+                                f"({_sanitize_error_text(rsp_cd, limit=64)}), 재시도..."
+                            )
                             time.sleep(self._rate_limit_wait)
                             continue
                         raise BrokerError(

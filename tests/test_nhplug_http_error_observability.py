@@ -434,6 +434,58 @@ def test_place_order_http_error_stays_order_error_not_order_not_accepted():
     assert "IGW50000" in str(excinfo.value)
 
 
+# ── HTTP 200 rate-limit 재시도 로그도 원문 코드를 노출하지 않음 ─────────────
+
+def test_http_200_message_rate_limit_stdout_masks_secret_code(capsys):
+    broker = _broker([
+        _success({
+            "message": {"msg_code": "RATE_LIMIT token=MSG_SECRET", "usr_msg": "초당 호출 제한"},
+        }),
+        _success({"Output_0": ["ok"]}),
+    ])
+
+    data = broker._request_with_rate_retry("/x", {}, "t")
+
+    out = capsys.readouterr().out
+    assert data["Output_0"] == ["ok"]
+    assert "rate-limit 감지" in out
+    assert "MSG_SECRET" not in out
+
+
+def test_http_200_rsp_rate_limit_stdout_masks_secret_code(capsys):
+    broker = _broker([
+        _success({
+            "rsp_cd": "RATE_LIMIT access_token=RSP_SECRET", "rsp_msg": "초당 호출 제한",
+        }),
+        _success({"Output_0": ["ok"]}),
+    ])
+
+    data = broker._request_with_rate_retry("/x", {}, "t")
+
+    out = capsys.readouterr().out
+    assert data["Output_0"] == ["ok"]
+    assert "rate-limit 감지" in out
+    assert "RSP_SECRET" not in out
+
+
+def test_http_200_non_json_parse_failure_traceback_does_not_leak_body_or_url():
+    resp = _HTTPResp(
+        status=200,
+        text="acct=12345678-01 token=RAW_BODY_SECRET",
+        json_error=ValueError("not json"),
+    )
+    broker = _broker([resp])
+
+    with pytest.raises(BrokerError) as excinfo:
+        broker._request_with_rate_retry("/x", {}, "t")
+
+    formatted = _formatted_traceback(excinfo.value)
+    assert "status=200" in str(excinfo.value)
+    assert "RAW_BODY_SECRET" not in formatted
+    assert "12345678-01" not in formatted
+    assert "LEAKED_QUERY" not in formatted
+
+
 # ── 이력 경로: Fail-Closed + symbol/dt/status/code 보존 ───────────────────
 
 def test_history_error_wrap_includes_day_symbol_status_and_code(monkeypatch):
