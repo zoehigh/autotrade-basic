@@ -170,7 +170,10 @@ def _run_workflow_step(tmp_path, step, **env):
     return result.returncode, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("epoch", [None, "", " ", "0", "00", "01", "1.0", "100", "-2", "2x", "abc"])
+@pytest.mark.parametrize(
+    "epoch",
+    [None, "", " ", "0", "00", "01", "1.0", "100", "-2", "2x", "abc", " 2", "2 ", "\t2", "2\n"],
+)
 def test_workflow_epoch_validation_blocks_unset_or_invalid(tmp_path, epoch):
     doc = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "trade_base.yml").read_text(encoding="utf-8")
@@ -199,14 +202,18 @@ def test_workflow_epoch_validation_accepts_valid_values(tmp_path, epoch):
 
 
 def test_config_epoch_validation_rejects_unset_empty_and_malformed():
-    for raw in (None, "", " ", "0", "00", "01", "1.0", "100", "-2", "2x", "abc"):
+    # 경계/내부 공백은 셸 정규식(^[1-9][0-9]?$)과 동일하게 **거부**합니다 (조용한 strip 금지).
+    for raw in (
+        None, "", " ", "0", "00", "01", "1.0", "100", "-2", "2x", "abc",
+        " 2", "2 ", "\t2", "2\t", "2\n", " 2 ", "\n2\n",
+    ):
         with pytest.raises(ValueError, match="NHPLUG_STATE_EPOCH"):
             config.parse_nhplug_state_epoch(raw)
     for raw in ("1", "2", "3", "9", "10", "99"):
         assert config.parse_nhplug_state_epoch(raw) == raw
 
 
-@pytest.mark.parametrize("epoch", [None, "", "0", "01", "100", "abc"])
+@pytest.mark.parametrize("epoch", [None, "", "0", "01", "100", "abc", " 2", "2 "])
 def test_config_load_blocks_incomplete_nhplug_demo_before_any_api(tmp_path, epoch):
     """BROKER=nhplug/BROKER_MODE=demo 에서 epoch 미설정/형식오류면 config 로드가 중단된다.
 
@@ -634,6 +641,7 @@ def _validate_step(tmp_path, **env):
         "IN_T": "",
         "IN_TARGET_UPDATED": "",
         "IN_EVIDENCE_RUN": "",
+        "NHPLUG_STATE_EPOCH": "2",
     }
     result = subprocess.run(
         ["bash", "-c", step["run"]],
@@ -655,26 +663,113 @@ def test_repair_workflow_refuses_old_namespace(tmp_path):
     text = (
         ROOT / ".github" / "workflows" / "repair_reverse_ledger_rewind.yml"
     ).read_text(encoding="utf-8")
-    assert 'cache_prefix="state-v2-nhplug-demo-"' in text
-    assert "format('state-v2-nhplug-demo-{0}', github.run_id)" in text
+    # epoch 리터럴(v2 등)을 하드코딩하지 않고 설정값(vars)에서 파생합니다.
+    assert 'cache_prefix="state-v${NHPLUG_STATE_EPOCH}-nhplug-demo-"' in text
+    assert "format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id)" in text
+    assert "state-v2-nhplug-demo" not in text
+    assert "NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}" in text
+
+
+@pytest.mark.parametrize(
+    "epoch,allowed,blocked",
+    [
+        ("2", "state-v2-nhplug-demo-1", "state-v3-nhplug-demo-1"),
+        ("3", "state-v3-nhplug-demo-1", "state-v2-nhplug-demo-1"),
+    ],
+)
+def test_repair_workflow_targets_only_configured_epoch(tmp_path, epoch, allowed, blocked):
+    """epoch 2/3 REPAIR 대상이 서로 분리된다 — 설정 epoch 의 캐시만 복원 대상으로 인정한다."""
+    assert _validate_step(
+        tmp_path, NHPLUG_STATE_EPOCH=epoch, IN_RESTORE_KEY=allowed
+    )[0] == 0
+    rc, out = _validate_step(
+        tmp_path, NHPLUG_STATE_EPOCH=epoch, IN_RESTORE_KEY=blocked
+    )
+    assert rc != 0 and "restore_key 형식" in out
+    # 옛 네임스페이스는 epoch 와 무관하게 거부.
+    assert _validate_step(
+        tmp_path, NHPLUG_STATE_EPOCH=epoch, IN_RESTORE_KEY="state-nhplug-demo-1"
+    )[0] != 0
+
+
+@pytest.mark.parametrize("epoch", [None, "", " ", "0", "01", "100", "2x", " 2", "2 "])
+def test_repair_workflow_epoch_validation_is_fail_closed(tmp_path, epoch):
+    doc = _repair_workflow()
+    step = next(
+        s for s in doc["jobs"]["preview"]["steps"]
+        if s.get("name") == "NHPlug Demo state epoch 검증"
+    )
+    env = {} if epoch is None else {"NHPLUG_STATE_EPOCH": epoch}
+    rc, out = _run_workflow_step(tmp_path, step, **env)
+    assert rc != 0, (epoch, out)
+    assert "NHPLUG_STATE_EPOCH" in out
+    assert _run_workflow_step(tmp_path, step, NHPLUG_STATE_EPOCH="2")[0] == 0
+
+
+def test_repair_workflow_epoch_validation_precedes_cache_access():
+    """epoch 미설정/형식 오류는 캐시 목록 조회·복원 **전에** 중단된다 (preview/apply)."""
+    doc = _repair_workflow()
+    preview = doc["jobs"]["preview"]["steps"]
+    names = [s.get("name", "") for s in preview]
+    epoch_idx = names.index("NHPlug Demo state epoch 검증")
+    latest_idx = next(i for i, n in enumerate(names) if "최신 캐시인지 확인" in n)
+    restore_idx = next(
+        i for i, s in enumerate(preview)
+        if str(s.get("uses", "")).startswith("actions/cache/restore")
+    )
+    assert epoch_idx < latest_idx < restore_idx
+
+    apply_names = [s.get("name", "") for s in doc["jobs"]["apply"]["steps"]]
+    apply_epoch = apply_names.index("NHPlug Demo state epoch 검증")
+    apply_latest = next(i for i, n in enumerate(apply_names) if "최신 캐시인지" in n)
+    assert apply_epoch < apply_latest
+
+
+def test_repair_workflow_non_nhplug_path_unchanged(tmp_path):
+    """타 브로커(demo)·Real 은 epoch 검증/파생의 영향을 받지 않는다 (기존 키 형식 유지)."""
+    doc = _repair_workflow()
+    epoch_steps = [
+        s for job in doc["jobs"].values() for s in job["steps"]
+        if s.get("name") == "NHPlug Demo state epoch 검증"
+    ]
+    assert epoch_steps and all(
+        s.get("if") == "${{ inputs.broker == 'nhplug' }}" for s in epoch_steps
+    )
+    text = (
+        ROOT / ".github" / "workflows" / "repair_reverse_ledger_rewind.yml"
+    ).read_text(encoding="utf-8")
+    # 비-NHPlug 저장 키는 기존 형식 그대로 (epoch 미사용).
+    assert "format('state-{0}-demo-{1}', inputs.broker, github.run_id)" in text
+    # epoch 환경변수가 없어도 타 브로커 복원 키는 통과한다.
+    step = next(
+        s for s in doc["jobs"]["preview"]["steps"] if s.get("name") == "입력 형식 검증"
+    )
+    rc, out = _run_workflow_step(
+        tmp_path, step, IN_BROKER="kis", IN_RESTORE_KEY="state-kis-demo-1", MODE="backup",
+        IN_FILE_SHA="", IN_EVIDENCE_RUN="",
+    )
+    assert rc == 0, out
 
 
 def test_backup_workflow_accepts_epoch_namespace_and_rejects_legacy(tmp_path):
-    doc = yaml.safe_load(
-        (ROOT / ".github" / "workflows" / "backup_state.yml").read_text(encoding="utf-8")
-    )
+    text = (ROOT / ".github" / "workflows" / "backup_state.yml").read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
     step = next(
         s for s in doc["jobs"]["backup"]["steps"]
         if s.get("name") == "Refuse legacy cache namespace"
     )
-    assert _run_workflow_step(
-        tmp_path, step, CACHE_KEY="state-v3-nhplug-demo-123"
-    )[0] == 0
+    for epoch in ("2", "3", "99"):
+        assert _run_workflow_step(
+            tmp_path, step, CACHE_KEY=f"state-v{epoch}-nhplug-demo-123"
+        )[0] == 0
     rc, out = _run_workflow_step(
         tmp_path, step, CACHE_KEY="state-nhplug-demo-123"
     )
     assert rc != 0
     assert "옛 캐시 네임스페이스" in out
+    # epoch 리터럴을 하드코딩하지 않고 임의 epoch 네임스페이스를 일반형으로 검사합니다.
+    assert "state-v2-nhplug-demo" not in text
+    assert "state-v[1-9]-nhplug-demo-[0-9]*" in text
 
 
 # ── P2-a. REPAIR 경로(미리보기/적용)도 같은 계좌 지문 가드로 검증 ───────

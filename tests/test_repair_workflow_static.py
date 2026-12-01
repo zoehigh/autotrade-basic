@@ -339,6 +339,7 @@ def _apply_summary(tmp_path, repair, verify, save, confirm="success", *, with_be
         "IN_RESTORE_KEY": "state-v2-nhplug-demo-1", "IN_FILE_SHA": input_sha, "IN_HASH": "b" * 64,
         "IN_GUARD_SYMBOL": "TQQQ", "IN_GUARD_HASH": "c" * 64, "IN_EVIDENCE_RUN": "42287486160",
         "AUDIT_HASH_OUTCOME": "success" if audit is not None else "failure",
+        "NHPLUG_STATE_EPOCH": "2",
     })
     assert r.returncode == 0, r.stderr
     return summary.read_text()
@@ -413,7 +414,7 @@ _VALID_INPUT = {
     "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-v2-nhplug-demo-123", "IN_FILE_SHA": "a" * 64,
     "IN_HASH": "b" * 64, "IN_GUARD_HASH": "c" * 64, "IN_SYMBOL": "SOXL", "IN_GUARD_SYMBOL": "TQQQ",
     "IN_T": "14.4375", "IN_ACTION": "REVERSE_LEDGER_REWIND", "IN_TARGET_UPDATED": "", "IN_EVIDENCE_RUN": "",
-    "MODE": "preview",
+    "MODE": "preview", "NHPLUG_STATE_EPOCH": "2",
 }
 
 
@@ -497,7 +498,7 @@ def _fake_gh(tmp_path, listing, exit_code=0):
 def _confirm(tmp_path, listing, exit_code=0):
     script = _step("apply", "confirm_saved")["run"]
     env = {**_fake_gh(tmp_path, listing, exit_code), "IN_BROKER": "nhplug", "GITHUB_RUN_ID": "777",
-           "GITHUB_REPOSITORY": "o/r", "CONFIRM_TRIES": "2", "CONFIRM_SLEEP": "0"}
+           "GITHUB_REPOSITORY": "o/r", "CONFIRM_TRIES": "2", "CONFIRM_SLEEP": "0", "NHPLUG_STATE_EPOCH": "2"}
     return _sh(script, tmp_path, env)
 
 
@@ -852,7 +853,7 @@ def _validate_mode(tmp_path, mode, **over):
     empty = {k: "" for k in ("IN_FILE_SHA", "IN_HASH", "IN_GUARD_HASH", "IN_SYMBOL", "IN_GUARD_SYMBOL", "IN_T",
                               "IN_TARGET_UPDATED", "IN_EVIDENCE_RUN")}
     env = {**empty, "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-v2-nhplug-demo-123",
-           "IN_ACTION": "REVERSE_LEDGER_REWIND", "MODE": mode, **over}
+           "IN_ACTION": "REVERSE_LEDGER_REWIND", "MODE": mode, "NHPLUG_STATE_EPOCH": "2", **over}
     r = _sh(script, tmp_path, env)
     return r.returncode, r.stdout + r.stderr
 

@@ -38,7 +38,9 @@ def parse_nhplug_state_epoch(raw) -> str:
     미설정·빈 값·형식 오류는 **조용히 기본값으로 대체하지 않고** ValueError 로
     중단합니다 (NHPlug Demo fail-closed).
     """
-    text = str(raw or "").strip()
+    # 셸/GitHub Actions 정규식(`^[1-9][0-9]?$`)과 **허용 집합을 동일하게** 유지합니다:
+    # 앞뒤/내부 공백이 있으면 strip 으로 조용히 정규화하지 않고 형식 오류로 거부합니다.
+    text = "" if raw is None else str(raw)
     if not text:
         raise ValueError(
             "NHPLUG_STATE_EPOCH 가 설정되지 않았습니다 — NHPlug Demo 는 명시적 "
