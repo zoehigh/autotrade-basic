@@ -351,17 +351,21 @@ jobs:
       - name: state 캐시 복원
         # 이전 실행에서 저장한 .state.json을 불러옵니다.
         # T값, 사이클 시작일, 복리 시드 등 API로 복구할 수 없는 정보가 담겨 있습니다.
-        # 캐시 키: state-{broker}-{mode}-{run_id}
+        # 캐시 키:
+        #   - NHPlug Demo: state-v2-nhplug-demo-{run_id}  ← 네임스페이스가 브로커보다 **앞**
+        #   - 그 외:       state-{broker}-{mode}-{run_id} (기존 형식 그대로)
+        # NHPlug Demo 는 restore-keys 에서 옛 state-nhplug-demo- 접두사를 **넣지 않습니다**.
+        # 뒤에 덧붙이면 옛 접두사가 그대로 매칭되어 계좌가 섞이므로 "브로커 앞"에 둡니다.
+        # (Environment/secrets 분리만으로는 캐시 매칭을 막을 수 없습니다.)
         # 하위호환: KIS 브로커에 한해 기존 state-{mode}-* 캐시도 복원 (KIS 단일 브로커 시절)
-        # 주의: 비-KIS 브로커는 KIS state를 물려받지 않도록 KIS 전용 폴백 사용
         id: state-cache-restore
         uses: actions/cache/restore@v4
         with:
           path: .state.json
-          key: state-${{ inputs.broker }}-${{ inputs.broker_mode }}-${{ github.run_id }}
+          key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v2-nhplug-demo-{0}', github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
           restore-keys: |
-            state-${{ inputs.broker }}-${{ inputs.broker_mode }}-
-            ${{ inputs.broker == 'kis' && format('state-{0}-', inputs.broker_mode) || '_no-legacy_' }}
+            ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && 'state-v2-nhplug-demo-' || format('state-{0}-{1}-', inputs.broker, inputs.broker_mode) }}
+            ${{ (inputs.broker == 'kis') && format('state-{0}-', inputs.broker_mode) || '_no-legacy_' }}
 
       # 외부 입력(trade_mode / vars.TRADE_MODE / broker_mode / broker / symbols)은 dispatch payload 등 외부에서 올 수
       # 있으므로 셸 스크립트에 `${{ }}` 로 직접 끼워 넣지 않고 env 로만 전달합니다 (셸 주입·출력 주입 방지).
@@ -1133,7 +1137,8 @@ jobs:
         if: ${{ always() && (steps.resolve.outputs.trade_mode == 'LIVE' || steps.resolve.outputs.trade_mode == 'REPAIR') }}
         with:
           path: .state.json
-          key: state-${{ inputs.broker }}-${{ inputs.broker_mode }}-${{ github.run_id }}
+          # 복원과 같은 네임스페이스 규칙 — NHPlug Demo 는 state-v2-nhplug-demo-*.
+          key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v2-nhplug-demo-{0}', github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
 
       - name: state 캐시 저장 생략 안내
         if: ${{ always() && !(steps.resolve.outputs.trade_mode == 'LIVE' || steps.resolve.outputs.trade_mode == 'REPAIR') }}

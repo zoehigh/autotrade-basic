@@ -173,7 +173,14 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          [[ "$IN_RESTORE_KEY" =~ ^state-${IN_BROKER}-demo-[0-9]+$ ]] || fail "restore_key 형식이 올바르지 않습니다 (state-<broker>-demo-<숫자>)"
+          # NHPlug Demo 는 새 네임스페이스(state-v2-nhplug-demo-*)만 허용합니다.
+          # 옛 state-nhplug-demo-* 캐시는 계좌/네임스페이스 가드가 없으므로 **명시적으로 거부**합니다.
+          if [[ "$IN_BROKER" == "nhplug" ]]; then
+            [[ "$IN_RESTORE_KEY" =~ ^state-nhplug-demo- ]] && fail "옛 캐시 네임스페이스(state-nhplug-demo-*)는 사용할 수 없습니다 — state-v2-nhplug-demo-<숫자> 를 입력하세요"
+            [[ "$IN_RESTORE_KEY" =~ ^state-v2-nhplug-demo-[0-9]+$ ]] || fail "restore_key 형식이 올바르지 않습니다 (state-v2-nhplug-demo-<숫자>)"
+          else
+            [[ "$IN_RESTORE_KEY" =~ ^state-${IN_BROKER}-demo-[0-9]+$ ]] || fail "restore_key 형식이 올바르지 않습니다 (state-<broker>-demo-<숫자>)"
+          fi
           if [[ "$MODE" == "backup" ]]; then
             # BACKUP: 복구 대상·T·hash 는 쓰지 않으므로 요구하지 않습니다. 파일 SHA-256 은 생략할 수 있지만,
             # 입력했다면 형식이 맞아야 하고 이후 반드시 복원본과 대조합니다.
@@ -206,7 +213,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          latest="$(gh cache list -R "$GITHUB_REPOSITORY" --key "state-${IN_BROKER}-demo-" --ref refs/heads/main --sort created_at --order desc --limit 1 --json key --jq '.[0].key')"
+          cache_prefix="state-${IN_BROKER}-demo-"
+          if [[ "$IN_BROKER" == "nhplug" ]]; then cache_prefix="state-v2-nhplug-demo-"; fi
+          latest="$(gh cache list -R "$GITHUB_REPOSITORY" --key "$cache_prefix" --ref refs/heads/main --sort created_at --order desc --limit 1 --json key --jq '.[0].key')"
           if [[ "$latest" != "$IN_RESTORE_KEY" ]]; then
             echo "::error::restore_key 가 최신 캐시가 아닙니다 (최신: $latest). 오래된 상태로 덮어쓸 수 있어 중단합니다."
             exit 1
@@ -502,7 +511,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          latest="$(gh cache list -R "$GITHUB_REPOSITORY" --key "state-${IN_BROKER}-demo-" --ref refs/heads/main --sort created_at --order desc --limit 1 --json key --jq '.[0].key')"
+          cache_prefix="state-${IN_BROKER}-demo-"
+          if [[ "$IN_BROKER" == "nhplug" ]]; then cache_prefix="state-v2-nhplug-demo-"; fi
+          latest="$(gh cache list -R "$GITHUB_REPOSITORY" --key "$cache_prefix" --ref refs/heads/main --sort created_at --order desc --limit 1 --json key --jq '.[0].key')"
           if [[ "$latest" != "$IN_RESTORE_KEY" ]]; then
             echo "::error::승인 대기 중 더 새로운 캐시가 생겼습니다 (최신: $latest). 중단합니다 — 처음부터 다시 실행하세요."
             exit 1
@@ -560,7 +571,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .state.json
-          key: state-${{ inputs.broker }}-demo-${{ github.run_id }}
+          key: ${{ (inputs.broker == 'nhplug') && format('state-v2-nhplug-demo-{0}', github.run_id) || format('state-{0}-demo-{1}', inputs.broker, github.run_id) }}
 
       # actions/cache/save 는 캐시 서비스 장애·예약 충돌 때도 경고만 남기고 성공으로 끝날 수 있습니다.
       # 그래서 step outcome 만으로 "저장 성공"이라고 하지 않고, 새 키가 실제로 존재하는지 확인합니다.
@@ -570,7 +581,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          key="state-${IN_BROKER}-demo-${GITHUB_RUN_ID}"
+          if [[ "$IN_BROKER" == "nhplug" ]]; then
+            key="state-v2-nhplug-demo-${GITHUB_RUN_ID}"
+          else
+            key="state-${IN_BROKER}-demo-${GITHUB_RUN_ID}"
+          fi
           tries="${CONFIRM_TRIES:-6}"
           wait_s="${CONFIRM_SLEEP:-5}"
           for ((i = 1; i <= tries; i++)); do
@@ -587,7 +602,11 @@ jobs:
 
       - name: 저장 결과 안내
         run: |
-          echo "새 캐시 저장 확인: state-${IN_BROKER}-demo-${GITHUB_RUN_ID}"
+          if [[ "$IN_BROKER" == "nhplug" ]]; then
+            echo "새 캐시 저장 확인: state-v2-nhplug-demo-${GITHUB_RUN_ID}"
+          else
+            echo "새 캐시 저장 확인: state-${IN_BROKER}-demo-${GITHUB_RUN_ID}"
+          fi
           echo "다음 단계: DRY 1건으로 재정산 결과(T, net_invested, day_count)를 확인하세요."
 
       # 감사용 해시(복구 전후 canonical hash·파일 SHA)는 복구·독립 검증과 별개의 기록입니다.
@@ -680,14 +699,18 @@ jobs:
           save = env.get("SAVE_OUTCOME") or "미실행"
           confirm = env.get("CONFIRM_OUTCOME") or "미실행"
           run_id = env.get("GITHUB_RUN_ID", "")
+          if env.get("IN_BROKER", "") == "nhplug":
+              cache_key = f"state-v2-nhplug-demo-{run_id}"
+          else:
+              cache_key = f"state-{env.get('IN_BROKER', '')}-demo-{run_id}"
           if save == "success" and confirm == "success":
-              verdict = f"✅ 독립 검증 통과 + 새 캐시 저장 확인: `state-{env.get('IN_BROKER', '')}-demo-{run_id}`"
+              verdict = f"✅ 독립 검증 통과 + 새 캐시 저장 확인: `{cache_key}`"
           elif save == "success":
               verdict = ("⚠️ 독립 검증은 통과했고 저장 단계는 끝났지만 **새 캐시가 존재하는지 확인하지 못했습니다**. "
                          "복구가 운영 캐시에 반영되지 않았을 수 있으니 캐시 목록을 확인하세요.")
           elif verify == "success":
               verdict = ("⚠️ 독립 검증은 통과했지만 **캐시 저장 단계가 실패**했습니다. 저장 완료를 확인하지 못했으므로 "
-                         f"캐시 목록에서 `state-{env.get('IN_BROKER', '')}-demo-{run_id}` 가 있는지 확인하세요.")
+                         f"캐시 목록에서 `{cache_key}` 가 있는지 확인하세요.")
           else:
               verdict = "❌ 복구 또는 독립 검증이 통과하지 못해 캐시 저장을 시도하지 않았습니다. 운영 캐시는 복구 전 그대로입니다."
           watermark_changed = "예" if before.get("last_processed_ordno") != after.get("last_processed_ordno") else "아니오"

@@ -1,0 +1,332 @@
+"""NHPlug Demo 계좌 네임스페이스 분리 — mock/fixture E2E (외부 네트워크 없음).
+
+검증 항목:
+  1. 새 캐시 네임스페이스에서 옛 `state-nhplug-demo-` 접두사가 선택되지 않는다.
+  2. 계좌 가드가 없는 레거시 state 는 T/워터마크를 조용히 채택하지 않는다.
+  3. 다른 계좌의 state 파일에는 저장을 거부한다.
+  4. 옛 Evidence/승인은 계좌 가드 대조에서 거부된다.
+  5. 정산 리포트는 네임스페이스가 바뀌면 이전 발송 이력에 억제되지 않는다.
+  6. 복구 워크플로는 옛 네임스페이스를 선택할 수 없다.
+
+`RUN_BROKER_API_TESTS` 는 설정하지 않으며, conftest 의 소켓/HTTP 차단이 그대로 적용됩니다.
+"""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+yaml = pytest.importorskip("yaml")
+
+ROOT = Path(__file__).resolve().parents[1]
+for _path in (ROOT, ROOT / "src", ROOT / "ops"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+import account_namespace  # noqa: E402
+import config  # noqa: E402
+import pipeline  # noqa: E402
+import settlement_report  # noqa: E402
+import state  # noqa: E402
+import verify_run  # noqa: E402
+
+
+def _fingerprint(account):
+    return pipeline._account_fingerprint(account)
+
+
+def _guard(account):
+    return account_namespace.make_guard("nhplug", "demo", _fingerprint(account))
+
+
+def _activate(monkeypatch, account="acct-A"):
+    """config/identity 를 NHPlug Demo 로 고정합니다 (실제 HMAC 로직 재사용)."""
+    fp = _fingerprint(account)
+    monkeypatch.setattr(config, "BROKER", "nhplug")
+    monkeypatch.setattr(config, "BROKER_MODE", "demo")
+    monkeypatch.setattr(
+        pipeline,
+        "_broker_identity",
+        lambda: {
+            "broker": "nhplug",
+            "broker_mode": "demo",
+            "account_id": fp,
+            "account_display": "****A",
+        },
+    )
+    return fp
+
+
+def _write_state_file(path, records):
+    path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+
+
+# ── 1. 캐시 키 네임스페이스 ─────────────────────────────────────────
+def test_cache_key_puts_namespace_before_broker_and_drops_old_restore_prefix():
+    assert account_namespace.cache_key_for("nhplug", "demo", "123") == (
+        "state-v2-nhplug-demo-123"
+    )
+    prefixes = account_namespace.restore_key_prefixes("nhplug", "demo")
+    assert prefixes == ["state-v2-nhplug-demo-"]
+    # 옛 접두사로는 새 키를 만들 수 없고, 복원 후보에도 없다.
+    assert not any(p.startswith("state-nhplug-demo-") for p in prefixes)
+    assert not account_namespace.cache_key_for("nhplug", "demo", "123").startswith(
+        "state-nhplug-demo-"
+    )
+    # 다른 브로커/real 동작은 그대로.
+    assert account_namespace.cache_key_for("kis", "demo", "9") == "state-kis-demo-9"
+    assert account_namespace.restore_key_prefixes("kis", "demo") == [
+        "state-kis-demo-",
+        "state-demo-",
+    ]
+    assert account_namespace.cache_key_for("nhplug", "real", "9") == (
+        "state-nhplug-real-9"
+    )
+
+
+def test_workflow_cache_key_uses_new_namespace_and_no_legacy_restore_key():
+    doc = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "trade_base.yml").read_text(encoding="utf-8")
+    )
+    steps = doc["jobs"]["run-trade"]["steps"]
+    restore = next(s for s in steps if s.get("name") == "state 캐시 복원")
+    save = next(s for s in steps if s.get("name") == "state 캐시 저장")
+    for step in (restore, save):
+        key = step["with"]["key"]
+        assert "state-v2-nhplug-demo-" in key
+        assert "inputs.broker == 'nhplug' && inputs.broker_mode == 'demo'" in key
+        assert "format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode" in key
+    restore_keys = restore["with"]["restore-keys"]
+    assert "'state-v2-nhplug-demo-'" in restore_keys
+    assert "state-nhplug-demo-" not in restore_keys
+    # 브로커 단순 치환(state-<broker>-<mode>-)이 NHPlug Demo 에 되살아나지 않는다.
+    restore["with"]["key"] == "state-v2-nhplug-demo-1"
+
+
+# ── 2. 레거시 state(가드 없음) 는 T 를 조용히 채택하지 않는다 ─────────
+def test_legacy_state_without_account_guard_is_rejected(monkeypatch, tmp_path):
+    _activate(monkeypatch)
+    state_file = Path(state._STATE_FILE)
+    _write_state_file(
+        state_file,
+        {
+            "SOXL": {
+                "T": 7.0,
+                "last_updated": "2026-01-01T00:00:00+00:00",
+                "last_processed_ordno": "111",
+                "orders_meta": {"111": {"side": "BUY"}},
+            }
+        },
+    )
+    with pytest.raises(RuntimeError, match="account_guard|계좌 가드|계좌 분리"):
+        state.load_state("SOXL")
+
+
+def test_state_with_matching_guard_loads_normally(monkeypatch):
+    fp = _activate(monkeypatch)
+    state.save_state("SOXL", {"T": 3.0})
+    saved = json.loads(Path(state._STATE_FILE).read_text())
+    assert saved["SOXL"]["account_guard"]["account_id"] == fp
+    loaded = state.load_state("SOXL")
+    assert loaded["T"] == 3.0
+    assert loaded["account_guard"]["namespace"] == "nhplug-demo"
+
+
+# ── 3. 다른 계좌 state 파일에는 저장 거부 ───────────────────────────
+def test_save_refuses_cross_account_state_file(monkeypatch, tmp_path):
+    _activate(monkeypatch, "acct-A")
+    state.save_state("SOXL", {"T": 5.0})
+    before = Path(state._STATE_FILE).read_bytes()
+
+    _activate(monkeypatch, "acct-B")
+    with pytest.raises(RuntimeError, match="다른 계좌/네임스페이스"):
+        state.save_state("SOXL", {"T": 1.0})
+    assert Path(state._STATE_FILE).read_bytes() == before
+
+
+# ── 4a. 옛 Evidence 는 계좌 가드 대조에서 거부 ───────────────────────
+def _evidence(**overrides):
+    ev = {
+        "symbol": "TQQQ",
+        "run_id": "run-1",
+        "mode": "LIVE",
+        "broker": "nhplug",
+        "broker_mode": "demo",
+        "committed": True,
+        "scope": "settlement_summary",
+        "evidence_version": 2,
+    }
+    ev.update(overrides)
+    return ev
+
+
+def test_old_evidence_without_guard_is_not_selected(monkeypatch, tmp_path):
+    fp = _activate(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "settlement-TQQQ-20260101T000000Z.json"
+    path.write_text(json.dumps(_evidence()), encoding="utf-8")
+
+    assert pipeline.evidence_file_for_run("TQQQ", "run-1") == ""
+    assert pipeline.latest_evidence_run_id("TQQQ") == ""
+    ok, problems = verify_run.verify_evidence_file(
+        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo"
+    )
+    assert any("account_guard" in p for p in problems), problems
+
+    path.write_text(
+        json.dumps(_evidence(account_guard=_guard("acct-A"))), encoding="utf-8"
+    )
+    assert Path(pipeline.evidence_file_for_run("TQQQ", "run-1")).resolve() == path.resolve()
+    ok, problems = verify_run.verify_evidence_file(
+        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo"
+    )
+    assert not any("account_guard" in p for p in problems), problems
+    assert fp  # identity was used to build the guard
+
+
+# ── 4b. 옛 승인/계획은 계좌 가드 대조에서 거부 ───────────────────────
+def _make_plan(monkeypatch, now):
+    from datetime import datetime, timezone
+
+    plan = pipeline.OrderPlan(
+        plan_id="",
+        symbol="TQQQ",
+        exchange="NAS",
+        session="",
+        orders=[{"side": "BUY", "qty": 1, "price": 10.0, "symbol": "TQQQ"}],
+        state_hash="",
+        plan_hash="",
+        settlement_run_id="run-1",
+        created_at_utc="",
+        expires_at_utc="",
+    )
+    pipeline._prepare_plan_identity(plan, now=now)
+    return plan
+
+
+def test_old_approval_without_guard_is_rejected(monkeypatch):
+    _activate(monkeypatch, "acct-A")
+    now = pipeline._tb().datetime(2026, 1, 5, 12, 0, tzinfo=pipeline.timezone.utc)
+    plan = _make_plan(monkeypatch, now)
+    approval = plan.to_approval()
+    assert approval["account_guard"]["namespace"] == "nhplug-demo"
+
+    legacy = dict(approval)
+    legacy.pop("account_guard")
+    problems = pipeline.verify_approval(legacy, {"execution_session": plan.session})
+    assert any("account_guard" in p for p in problems), problems
+
+
+def test_approval_from_other_account_is_rejected(monkeypatch):
+    _activate(monkeypatch, "acct-A")
+    now = pipeline._tb().datetime(2026, 1, 5, 12, 0, tzinfo=pipeline.timezone.utc)
+    plan = _make_plan(monkeypatch, now)
+    approval = plan.to_approval()
+
+    _activate(monkeypatch, "acct-B")
+    problems = pipeline.verify_approval(approval, {"execution_session": plan.session})
+    assert any("계좌 지문 불일치" in p for p in problems), problems
+
+
+# ── 5. 네임스페이스가 바뀌면 정산 리포트가 억제되지 않는다 ───────────
+def test_settlement_report_not_suppressed_across_namespace(monkeypatch):
+    fp = _fingerprint("acct-A")
+    old_id = settlement_report.report_id("nhplug", fp, "SOXL", "2026-01-02")
+    new_id = settlement_report.report_id(
+        "nhplug", fp, "SOXL", "2026-01-02", namespace="nhplug-demo"
+    )
+    assert old_id != new_id
+
+    store = {
+        "sent": {
+            old_id: {
+                "at": "2026-01-02T00:00:00Z",
+                "delta_hash": "d" * 16,
+                "state_hash": "s" * 16,
+            }
+        }
+    }
+    report = settlement_report.SymbolReport(
+        symbol="SOXL", committed=True, report_id=new_id
+    )
+    report.buy_qty = 1
+    report.buy_amount = 10.0
+    assert settlement_report.sent_entry(store, report) is None
+    assert settlement_report.report_already_sent(store, report) is False
+
+    built_old = settlement_report.build_symbol_report(
+        None,
+        symbol="SOXL",
+        committed=False,
+        broker="nhplug",
+        account_fingerprint=fp,
+        settled_session="2026-01-02",
+        namespace="",
+        now=pipeline._tb().datetime(2026, 1, 2, tzinfo=pipeline.timezone.utc),
+    )
+    built_new = settlement_report.build_symbol_report(
+        None,
+        symbol="SOXL",
+        committed=False,
+        broker="nhplug",
+        account_fingerprint=fp,
+        settled_session="2026-01-02",
+        namespace="nhplug-demo",
+        now=pipeline._tb().datetime(2026, 1, 2, tzinfo=pipeline.timezone.utc),
+    )
+    assert built_old.report_id != built_new.report_id
+
+
+# ── 6. 복구 워크플로는 옛 네임스페이스를 선택할 수 없다 ───────────────
+def _repair_workflow():
+    return yaml.safe_load(
+        (
+            ROOT / ".github" / "workflows" / "repair_reverse_ledger_rewind.yml"
+        ).read_text(encoding="utf-8")
+    )
+
+
+def _validate_step(tmp_path, **env):
+    import subprocess
+
+    doc = _repair_workflow()
+    step = next(
+        s
+        for s in doc["jobs"]["preview"]["steps"]
+        if s.get("name") == "입력 형식 검증"
+    )
+    base = {
+        "IN_BROKER": "nhplug",
+        "IN_RESTORE_KEY": "state-v2-nhplug-demo-1",
+        "MODE": "backup",
+        "IN_FILE_SHA": "",
+        "IN_HASH": "",
+        "IN_GUARD_HASH": "",
+        "IN_SYMBOL": "",
+        "IN_GUARD_SYMBOL": "",
+        "IN_T": "",
+        "IN_TARGET_UPDATED": "",
+        "IN_EVIDENCE_RUN": "",
+    }
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        env={"PATH": "/usr/bin:/bin", **base, **env},
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return result.returncode, result.stdout + result.stderr
+
+
+def test_repair_workflow_refuses_old_namespace(tmp_path):
+    rc, out = _validate_step(tmp_path, IN_RESTORE_KEY="state-nhplug-demo-1")
+    assert rc != 0
+    assert "옛 캐시 네임스페이스" in out
+    assert _validate_step(tmp_path, IN_RESTORE_KEY="state-v2-nhplug-demo-1")[0] == 0
+
+    text = (
+        ROOT / ".github" / "workflows" / "repair_reverse_ledger_rewind.yml"
+    ).read_text(encoding="utf-8")
+    assert 'cache_prefix="state-v2-nhplug-demo-"' in text
+    assert "format('state-v2-nhplug-demo-{0}', github.run_id)" in text

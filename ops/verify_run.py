@@ -24,6 +24,7 @@ os.chdir(APP_DIR)
 
 from broker.meritz.adapter import MeritzBroker  # noqa: E402
 from state import load_state  # noqa: E402
+import account_namespace  # noqa: E402
 
 KST = ZoneInfo("Asia/Seoul")
 problems: list[str] = []
@@ -2626,6 +2627,21 @@ def verify_evidence_file(
         problems.append("정산 근거에 mode 필드가 없습니다")
     elif mode and ev_mode.upper() != str(mode).upper():
         problems.append(f"mode 불일치: 근거={ev_mode}, 기대={mode}")
+
+    # NHPlug Demo 계좌/네임스페이스 가드 — 이전(가드 없는) Evidence 를 새 네임스페이스의
+    # 정산 근거로 채택하지 않습니다. 계좌 지문 비밀값이 없는 검증 환경에서도 namespace/
+    # broker/mode 와 지문 **존재**는 확인할 수 있습니다.
+    guard_broker_mode = broker_mode
+    if not guard_broker_mode:
+        guard_broker_mode = evidence.get("broker_mode")
+    if account_namespace.namespace_for(broker or ev_broker, guard_broker_mode):
+        problems.extend(
+            account_namespace.guard_problems(
+                evidence.get(account_namespace.GUARD_FIELD),
+                broker=broker or ev_broker,
+                broker_mode=guard_broker_mode,
+            )
+        )
 
     if run_id is not None and str(evidence.get("run_id") or "") != str(run_id):
         problems.append(

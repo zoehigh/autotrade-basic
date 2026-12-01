@@ -336,7 +336,7 @@ def _apply_summary(tmp_path, repair, verify, save, confirm="success", *, with_be
         "GITHUB_RUN_ATTEMPT": "2", "BACKUP_RESULT": "success",
         "WORKFLOW_SHA": "abc1234", "RUNNER_TEMP": str(rt), "GITHUB_RUN_ID": "777", "GITHUB_STEP_SUMMARY": str(summary),
         "IN_BROKER": "nhplug", "IN_SYMBOL": "SOXL", "IN_ACTION": "REVERSE_WATERMARK_RESTORE",
-        "IN_RESTORE_KEY": "state-nhplug-demo-1", "IN_FILE_SHA": input_sha, "IN_HASH": "b" * 64,
+        "IN_RESTORE_KEY": "state-v2-nhplug-demo-1", "IN_FILE_SHA": input_sha, "IN_HASH": "b" * 64,
         "IN_GUARD_SYMBOL": "TQQQ", "IN_GUARD_HASH": "c" * 64, "IN_EVIDENCE_RUN": "42287486160",
         "AUDIT_HASH_OUTCOME": "success" if audit is not None else "failure",
     })
@@ -346,7 +346,7 @@ def _apply_summary(tmp_path, repair, verify, save, confirm="success", *, with_be
 
 def test_동적_감사_요약_검증_통과와_저장_성공을_구분한다(tmp_path):
     all_ok = _apply_summary(tmp_path, "success", "success", "success", "success")
-    assert "새 캐시 저장 확인" in all_ok and "state-nhplug-demo-777" in all_ok
+    assert "새 캐시 저장 확인" in all_ok and "state-v2-nhplug-demo-777" in all_ok
     assert "| 독립 검증 | success |" in all_ok and "| 캐시 저장 단계 | success |" in all_ok
     assert "| 새 캐시 존재 확인 | success |" in all_ok
     assert "repair-backup-nhplug-777-2" in all_ok  # 백업 artifact 이름에 시도 번호
@@ -388,7 +388,7 @@ def _preview_summary(tmp_path, *, action, mode, outcome="success"):
     step = _step_named("preview", "미리보기 요약")
     r = _sh(step["run"], tmp_path, {
         "DRYRUN_OUTCOME": outcome, "MODE": mode, "GITHUB_STEP_SUMMARY": str(summary),
-        "IN_BROKER": "nhplug", "IN_SYMBOL": "SOXL", "IN_ACTION": action, "IN_RESTORE_KEY": "state-nhplug-demo-1",
+        "IN_BROKER": "nhplug", "IN_SYMBOL": "SOXL", "IN_ACTION": action, "IN_RESTORE_KEY": "state-v2-nhplug-demo-1",
         "IN_T": "14.4375", "IN_TARGET_UPDATED": "2026-11-04T19:10:00+00:00", "IN_EVIDENCE_RUN": "42287486160",
     })
     assert r.returncode == 0, r.stderr
@@ -410,7 +410,7 @@ def test_동적_미리보기_요약_현재값과_목표값_그리고_다음_절�
 # ── 입력 형식 검증 스크립트 실행 ───────────────────────────────────────────────
 
 _VALID_INPUT = {
-    "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-nhplug-demo-123", "IN_FILE_SHA": "a" * 64,
+    "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-v2-nhplug-demo-123", "IN_FILE_SHA": "a" * 64,
     "IN_HASH": "b" * 64, "IN_GUARD_HASH": "c" * 64, "IN_SYMBOL": "SOXL", "IN_GUARD_SYMBOL": "TQQQ",
     "IN_T": "14.4375", "IN_ACTION": "REVERSE_LEDGER_REWIND", "IN_TARGET_UPDATED": "", "IN_EVIDENCE_RUN": "",
     "MODE": "preview",
@@ -503,11 +503,11 @@ def _confirm(tmp_path, listing, exit_code=0):
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash 없음")
 def test_동적_새_캐시_확인_정확한_키가_있을_때만_성공(tmp_path):
-    ok = _confirm(tmp_path, "state-nhplug-demo-776\nstate-nhplug-demo-777")
+    ok = _confirm(tmp_path, "state-v2-nhplug-demo-776\nstate-v2-nhplug-demo-777")
     assert ok.returncode == 0 and "새 캐시 확인" in ok.stdout
 
     # 키는 접두어 조회 결과이므로 정확히 일치하는 줄만 인정합니다 (777 이 아닌 7770 등은 불인정)
-    for listing in ("", "state-nhplug-demo-7770", "state-nhplug-demo-776", "xstate-nhplug-demo-777"):
+    for listing in ("", "state-v2-nhplug-demo-7770", "state-v2-nhplug-demo-776", "xstate-v2-nhplug-demo-777"):
         bad = _confirm(tmp_path, listing)
         assert bad.returncode != 0, listing
         assert "찾지 못했습니다" in bad.stdout + bad.stderr
@@ -851,7 +851,7 @@ def _validate_mode(tmp_path, mode, **over):
     script = _step_named("preview", "입력 형식 검증")["run"]
     empty = {k: "" for k in ("IN_FILE_SHA", "IN_HASH", "IN_GUARD_HASH", "IN_SYMBOL", "IN_GUARD_SYMBOL", "IN_T",
                               "IN_TARGET_UPDATED", "IN_EVIDENCE_RUN")}
-    env = {**empty, "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-nhplug-demo-123",
+    env = {**empty, "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-v2-nhplug-demo-123",
            "IN_ACTION": "REVERSE_LEDGER_REWIND", "MODE": mode, **over}
     r = _sh(script, tmp_path, env)
     return r.returncode, r.stdout + r.stderr
@@ -872,6 +872,10 @@ def test_동적_BACKUP_입력검증은_broker_와_restore_key_만_요구한다(t
     assert _validate_mode(tmp_path, "backup", IN_RESTORE_KEY="state-kis-demo-123")[0] != 0, "다른 브로커의 캐시 키"
     # BACKUP 에서 복구용 값은 무시됩니다 (잘못된 형식이어도 통과 — 쓰이지 않는 입력)
     assert _validate_mode(tmp_path, "backup", IN_HASH="not-a-hash", IN_T="x")[0] == 0
+    # 옛 NHPlug Demo 네임스페이스는 새 계좌 가드가 없으므로 **명시적으로 거부**합니다.
+    rc, out = _validate_mode(tmp_path, "backup", IN_RESTORE_KEY="state-nhplug-demo-123")
+    assert rc != 0 and "옛 캐시 네임스페이스" in out
+    assert _validate_mode(tmp_path, "backup", IN_RESTORE_KEY="state-v2-nhplug-demo-123")[0] == 0
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash 없음")
