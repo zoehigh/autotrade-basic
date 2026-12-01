@@ -175,6 +175,33 @@ def guard_problems(guard, *, broker, broker_mode, expected_account_id=None) -> l
     return problems
 
 
+def guard_problems_adopt(guard, *, broker, broker_mode, expected_account_id) -> list[str]:
+    """**실제 채택 경로** 전용 대조 — 현재 계좌 지문이 없으면 fail-closed.
+
+    `guard_problems` 는 계좌 지문 비밀값이 없는 오프라인 검증(예: verify job)에서
+    "지문이 존재하는지"만 확인하도록 `expected_account_id=None` 을 허용합니다.
+    그러나 state/Evidence/승인을 실제로 채택·실행하는 경로에서 현재 지문을
+    계산할 수 없다면, 다른 계좌의 유효한 가드(지문 존재)를 그대로 받아들이는
+    fail-open 이 됩니다. 그래서 채택 경로는 이 함수를 써서 현재 지문 누락 시
+    무조건 거부합니다 (오프라인 존재 검사와 분리).
+    """
+    namespace = namespace_for(broker, broker_mode)
+    if not namespace:
+        return []
+    expected = str(expected_account_id or "").strip()
+    if not expected:
+        return [
+            "현재 계좌 지문(account_id)을 확인할 수 없습니다 — "
+            f"{namespace} 네임스페이스의 state/근거/승인은 채택하지 않습니다"
+        ]
+    return guard_problems(
+        guard,
+        broker=broker,
+        broker_mode=broker_mode,
+        expected_account_id=expected,
+    )
+
+
 def guard_matches(guard, *, broker, broker_mode, expected_account_id=None) -> bool:
     return not guard_problems(
         guard,

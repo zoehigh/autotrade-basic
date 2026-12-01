@@ -984,8 +984,9 @@ def _load_evidence_candidate(path):
     broker, broker_mode = _namespace_context()
     if account_namespace.namespace_for(broker, broker_mode):
         expected = account_namespace.current_account_guard()
-        expected_account = str(expected.get("account_id") or "").strip() or None
-        if account_namespace.guard_problems(
+        expected_account = str(expected.get("account_id") or "").strip()
+        # 실제 채택 경로 — 현재 지문이 비면 fail-closed (오프라인 존재 검사와 분리).
+        if account_namespace.guard_problems_adopt(
             data.get(account_namespace.GUARD_FIELD),
             broker=broker,
             broker_mode=broker_mode,
@@ -1739,11 +1740,11 @@ def _approve_plan_file(
             )
     broker_now, broker_mode_now = _namespace_context()
     if account_namespace.namespace_for(broker_now, broker_mode_now):
-        guard_problems = account_namespace.guard_problems(
+        guard_problems = account_namespace.guard_problems_adopt(
             plan_data.get(account_namespace.GUARD_FIELD),
             broker=broker_now,
             broker_mode=broker_mode_now,
-            expected_account_id=str(identity.get("account_id") or "") or None,
+            expected_account_id=str(identity.get("account_id") or ""),
         )
         if guard_problems:
             raise RuntimeError(
@@ -1826,11 +1827,11 @@ def verify_approval(
     broker_now, broker_mode_now = _namespace_context()
     if account_namespace.namespace_for(broker_now, broker_mode_now):
         problems.extend(
-            account_namespace.guard_problems(
+            account_namespace.guard_problems_adopt(
                 approval.get(account_namespace.GUARD_FIELD),
                 broker=broker_now,
                 broker_mode=broker_mode_now,
-                expected_account_id=str(identity.get("account_id") or "") or None,
+                expected_account_id=str(identity.get("account_id") or ""),
             )
         )
     if not approval.get("evidence_id") and not approval.get("settlement_run_id"):

@@ -28,7 +28,13 @@ import config  # noqa: E402
 import pipeline  # noqa: E402
 import settlement_report  # noqa: E402
 import state  # noqa: E402
+import trading_bot  # noqa: E402
 import verify_run  # noqa: E402
+from test_reverse_ledger_rewind import (  # noqa: E402
+    ODNO as REWIND_ODNO,
+    _soxl_after_bad_run,
+    _tqqq,
+)
 
 
 def _fingerprint(account):
@@ -100,7 +106,15 @@ def test_workflow_cache_key_uses_new_namespace_and_no_legacy_restore_key():
     assert "'state-v2-nhplug-demo-'" in restore_keys
     assert "state-nhplug-demo-" not in restore_keys
     # 브로커 단순 치환(state-<broker>-<mode>-)이 NHPlug Demo 에 되살아나지 않는다.
-    restore["with"]["key"] == "state-v2-nhplug-demo-1"
+    # 키 식의 **앞(primary)** 이 새 네임스페이스여야 하고, 브로커 치환은 fallback(||) 뒤에만 온다.
+    key_expr = restore["with"]["key"]
+    assert key_expr.startswith(
+        "${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && "
+        "format('state-v2-nhplug-demo-{0}', github.run_id)"
+    )
+    assert key_expr.index("state-v2-nhplug-demo-") < key_expr.index(
+        "format('state-{0}-{1}-{2}'"
+    )
 
 
 # ── 2. 레거시 state(가드 없음) 는 T 를 조용히 채택하지 않는다 ─────────
@@ -142,6 +156,95 @@ def test_save_refuses_cross_account_state_file(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="다른 계좌/네임스페이스"):
         state.save_state("SOXL", {"T": 1.0})
     assert Path(state._STATE_FILE).read_bytes() == before
+
+
+def _save_with(saver, symbol, payload):
+    if saver == "save_state":
+        state.save_state(symbol, payload)
+    else:
+        state.save_states({symbol: payload})
+
+
+@pytest.mark.parametrize("saver", ["save_state", "save_states"])
+def test_save_refuses_input_state_with_other_account_guard(monkeypatch, saver):
+    """P1-1 역방향: 현재 B 인데 **입력 state_dict** 가 A 가드면 저장을 거부한다.
+
+    기존 구현은 파일(디스크)만 검사하고 입력 가드는 현재 가드로 덮어써서,
+    빈 파일/정상 파일 모두에서 다른 계좌의 가드가 조용히 세탁됐습니다.
+    """
+    _activate(monkeypatch, "acct-B")
+    state_file = Path(state._STATE_FILE)
+
+    # (1) 빈 파일 — 종목 레코드가 없는 상태에서 A 가드를 가진 입력
+    assert not state_file.exists()
+    with pytest.raises(RuntimeError, match="입력 state 의 계좌 가드"):
+        _save_with(saver, "SOXL", {"T": 1.0, "account_guard": _guard("acct-A")})
+    assert not state_file.exists()
+
+    # (2) 정상 B 파일 — 현재 계좌와 같은 레코드가 있어도 A 가드 입력은 거부
+    _save_with(saver, "SOXL", {"T": 2.0, "account_guard": _guard("acct-B")})
+    before = state_file.read_bytes()
+    with pytest.raises(RuntimeError, match="입력 state 의 계좌 가드"):
+        _save_with(saver, "SOXL", {"T": 3.0, "account_guard": _guard("acct-A")})
+    assert state_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("saver", ["save_state", "save_states"])
+def test_save_refuses_guardless_overwrite_of_existing_record(monkeypatch, saver):
+    """가드 없는 입력은 신규 초기화(레코드 없음)에서만 허용한다."""
+    _activate(monkeypatch, "acct-A")
+    _save_with(saver, "SOXL", {"T": 1.0})
+    before = Path(state._STATE_FILE).read_bytes()
+    with pytest.raises(RuntimeError, match="account_guard 가 없습니다"):
+        _save_with(saver, "SOXL", {"T": 2.0})
+    assert Path(state._STATE_FILE).read_bytes() == before
+
+
+# ── P1-2. 현재 계좌 지문이 비면 채택 경로는 fail-closed ───────────────
+def _activate_without_fingerprint(monkeypatch):
+    monkeypatch.setattr(config, "BROKER", "nhplug")
+    monkeypatch.setattr(config, "BROKER_MODE", "demo")
+    monkeypatch.setattr(
+        pipeline,
+        "_broker_identity",
+        lambda: {
+            "broker": "nhplug",
+            "broker_mode": "demo",
+            "account_id": "",
+            "account_display": "",
+        },
+    )
+
+
+def test_empty_current_fingerprint_blocks_state_and_evidence_adoption(
+    monkeypatch, tmp_path
+):
+    """현재 지문이 비었을 때 타 계좌의 **유효한** 가드(지문 존재)를 채택하지 않는다."""
+    _activate_without_fingerprint(monkeypatch)
+    _write_state_file(
+        Path(state._STATE_FILE),
+        {
+            "SOXL": {
+                "T": 7.0,
+                "last_updated": "2026-01-01T00:00:00+00:00",
+                "last_processed_ordno": "111",
+                "orders_meta": {"111": {"side": "BUY"}},
+                "account_guard": _guard("acct-A"),
+            }
+        },
+    )
+    with pytest.raises(RuntimeError, match="지문|채택"):
+        state.load_state("SOXL")
+    # 저장도 지문 누락 상태에서는 fail-closed (빈 지문 가드를 새로 만들지 않음)
+    with pytest.raises(RuntimeError, match="지문|저장"):
+        state.save_state("SOXL", {"T": 1.0})
+
+    monkeypatch.chdir(tmp_path)
+    evidence_path = tmp_path / "settlement-TQQQ-20260101T000000Z.json"
+    evidence_path.write_text(
+        json.dumps(_evidence(account_guard=_guard("acct-A"))), encoding="utf-8"
+    )
+    assert pipeline.evidence_file_for_run("TQQQ", "run-1") == ""
 
 
 # ── 4a. 옛 Evidence 는 계좌 가드 대조에서 거부 ───────────────────────
@@ -330,3 +433,55 @@ def test_repair_workflow_refuses_old_namespace(tmp_path):
     ).read_text(encoding="utf-8")
     assert 'cache_prefix="state-v2-nhplug-demo-"' in text
     assert "format('state-v2-nhplug-demo-{0}', github.run_id)" in text
+
+
+# ── P2-a. REPAIR 경로(미리보기/적용)도 같은 계좌 지문 가드로 검증 ───────
+def _repair_env(monkeypatch, *, apply=False):
+    """운영과 같은 지문(=현재 identity 로 만든 가드)을 전제로 CAS 입력을 만든다.
+
+    비밀값을 읽지 않고 `_activate` 의 monkeypatch 지문을 그대로 씁니다. state 파일에는
+    같은 지문의 account_guard 가 들어 있으므로 load/save 채택 경로가 실제 운영과 같습니다.
+    """
+    base = {
+        "REPAIR_REWIND_SYMBOL": "SOXL",
+        "REPAIR_REWIND_ODNO": REWIND_ODNO,
+        "REPAIR_REWIND_EXPECT_HASH": state.canonical_state_hash(state.load_state("SOXL")),
+        "REPAIR_REWIND_EXPECT_T": "14.4375",
+        "REPAIR_REWIND_GUARD_SYMBOL": "TQQQ",
+        "REPAIR_REWIND_GUARD_HASH": state.canonical_state_hash(state.load_state("TQQQ")),
+    }
+    if apply:
+        base["REPAIR_REWIND_APPLY"] = "true"
+    else:
+        monkeypatch.delenv("REPAIR_REWIND_APPLY", raising=False)
+    for key, value in base.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_repair_rewind_preview_and_apply_with_matching_guard(monkeypatch):
+    fp = _activate(monkeypatch, "acct-A")
+    guard = _guard("acct-A")
+    _write_state_file(
+        Path(state._STATE_FILE),
+        {
+            "SOXL": {**_soxl_after_bad_run(), "account_guard": guard},
+            "TQQQ": {**_tqqq(), "account_guard": guard},
+        },
+    )
+    loaded = state.load_state("SOXL")
+    assert loaded["account_guard"]["account_id"] == fp
+
+    # 미리보기: 저장하지 않고 가드도 그대로
+    _repair_env(monkeypatch, apply=False)
+    before = state.canonical_state_hash(state.load_state("SOXL"))
+    trading_bot._reverse_ledger_rewind()
+    assert state.canonical_state_hash(state.load_state("SOXL")) == before
+
+    # 적용: 대상 종목만 바뀌고 계좌 가드/가드 종목은 불변
+    tqqq_before = state.canonical_state_hash(state.load_state("TQQQ"))
+    _repair_env(monkeypatch, apply=True)
+    trading_bot._reverse_ledger_rewind()
+    after = state.load_state("SOXL")
+    assert after["T"] == 19.25
+    assert after["account_guard"]["account_id"] == fp
+    assert state.canonical_state_hash(state.load_state("TQQQ")) == tqqq_before
