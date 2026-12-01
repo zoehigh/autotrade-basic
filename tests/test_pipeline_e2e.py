@@ -358,7 +358,8 @@ class TestE2EHolidaySkipThenNextSession:
         broker.is_trading_day.return_value = False
         read_only = ReadOnlyBroker(broker)
 
-        settled = pipeline.settle_positions(read_only, _symbol_config())
+        # 정산 대상 세션은 market_utils 시계로 계산되므로 now 를 명시합니다 (실행 날짜 무관).
+        settled = pipeline.settle_positions(read_only, _symbol_config(), now=holiday)
         assert settled.halt_reason is None
         assert (settled.settled_session, settled.session) == ("2026-11-25", "2026-11-27")
         assert len(io["saved"]) == 1
