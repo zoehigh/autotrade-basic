@@ -2,7 +2,11 @@ name: 무한매수법 실행 (NHPlug Demo)
 
 # NH투자증권 나무 모의투자 계좌 실행
 # GitHub Environment: nhplug-demo (secrets/variables 분리)
-# 캐시 키: state-v2-nhplug-demo-* (계좌 네임스페이스 — 옛 state-nhplug-demo-* 는 복원하지 않음)
+# 캐시 키: state-v<NHPLUG_STATE_EPOCH>-nhplug-demo-* (설정된 epoch 의 접두사만 복원 —
+#          옛 state-nhplug-demo-* 나 다른 epoch 접두사는 복원하지 않음)
+# ⚠️ 병합만으로는 활성화되지 않습니다: NHPLUG_STATE_EPOCH 미설정/빈 값/형식 오류면
+#    캐시 복원·API 호출 전에 fail-closed 로 중단합니다. 활성화는 사용자가 Environment
+#    변수 NHPLUG_STATE_EPOCH 를 설정하고 새 자격증명을 승인하는 별도 절차입니다.
 # Runner: ubuntu-latest (NHPLUG는 접근 IP 제약이 확인되지 않아 self-hosted 불필요)
 
 on:

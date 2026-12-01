@@ -1,7 +1,7 @@
 """NHPlug Demo 계좌 네임스페이스(분리) — 캐시 키·state·Evidence·승인 바인딩.
 
 왜 필요한가
------------
+----------
 NHPlug 모의투자(demo)는 같은 GitHub Environment(`nhplug-demo`)를 쓰더라도
 계좌를 바꿔 끼울 수 있습니다. 기존 캐시 키 `state-nhplug-demo-<run_id>` 는
 계좌와 무관하게 같은 접두사를 공유하므로, 다른 계좌에서 만든 state/근거/승인이
@@ -12,7 +12,10 @@ NHPlug 모의투자(demo)는 같은 GitHub Environment(`nhplug-demo`)를 쓰더�
 없었기 때문입니다. 그래서 다음 두 가지를 함께 겁니다.
 
 1. **캐시 키에 명시적 비밀 아닌 네임스페이스를 브로커보다 앞에 둡니다.**
-   - 새 키: `state-v2-nhplug-demo-<run_id>`
+   - epoch `2`: `state-v2-nhplug-demo-<run_id>`
+   - epoch `3`: `state-v3-nhplug-demo-<run_id>`
+   - epoch 는 `NHPLUG_STATE_EPOCH` 로만 정해집니다(config.py 검증). 미설정/빈 값/
+     형식 오류면 다른 epoch 로 **조용히 대체하지 않고** fail-closed 로 중단합니다.
    - 기존 키 `state-nhplug-demo-<run_id>` 는 새 restore-keys 에서 **제외**합니다.
      (뒤에 덧붙이면 `state-nhplug-demo-` 접두사가 여전히 매칭되어 옛 캐시가
       복원되므로 "브로커 앞"에 둡니다.)
@@ -22,6 +25,14 @@ NHPlug 모의투자(demo)는 같은 GitHub Environment(`nhplug-demo`)를 쓰더�
    - `orders_meta`/워터마크(`last_updated`/`last_processed_ordno`)는 state 레코드
      전체 가드가 일치할 때만 채택됩니다(불일치 시 T·주문 메타·워터마크를 조용히
      물려받지 않음).
+   - epoch 는 가드의 `namespace` 에 포함되므로 **다른 epoch + 같은 계좌**도,
+     **같은 epoch + 다른 계좌**도 모두 거부됩니다.
+
+병합 vs 활성화
+--------------
+이 코드를 병합하는 것만으로는 NHPlug Demo 가 활성화되지 않습니다. `NHPLUG_STATE_EPOCH`
+가 없으면 코드가 fail-closed 로 막습니다. 활성화는 사용자가 Environment 변수
+`NHPLUG_STATE_EPOCH` 를 설정하고 새 자격증명을 승인하는 **별도 절차**입니다.
 
 범위
 ----
@@ -31,13 +42,13 @@ NHPlug real LIVE 동작은 바뀌지 않습니다.
 
 from __future__ import annotations
 
-# 브로커/모드 → 네임스페이스. 비밀값이 아니며 로그·캐시 키에 써도 됩니다.
-_NAMESPACE_BY_BROKER_MODE = {
+# 브로커/모드 → 기본 네임스페이스. epoch 는 NHPlug Demo 에서만 붙습니다.
+_BASE_NAMESPACE_BY_BROKER_MODE = {
     ("nhplug", "demo"): "nhplug-demo",
 }
 
 # 캐시 키 접두사 — 네임스페이스가 브로커보다 **앞**에 옵니다.
-CACHE_KEY_PREFIX = "state-v2"
+CACHE_KEY_PREFIX = "state"
 
 GUARD_FIELD = "account_guard"
 
@@ -46,15 +57,50 @@ def _normalize(value) -> str:
     return str(value or "").strip().lower()
 
 
+def _base_namespace(broker, broker_mode) -> str:
+    return _BASE_NAMESPACE_BY_BROKER_MODE.get(
+        (_normalize(broker), _normalize(broker_mode)), ""
+    )
+
+
+def epoch_for(broker, broker_mode):
+    """NHPlug Demo 의 epoch (다른 브로커/real 은 None).
+
+    epoch 가 없거나 형식이 틀리면 **기본값으로 대체하지 않고** 중단합니다.
+    config 가 이미 검증하지만, 테스트/재로딩 등으로 config 전역이 비어 있을 수
+    있으므로 채택 경로에서도 같은 검증을 다시 겁니다 (fail-closed).
+    """
+    if not _base_namespace(broker, broker_mode):
+        return None
+    try:
+        import config
+    except Exception as error:  # pragma: no cover - 설정 로드 실패는 fail-closed
+        raise RuntimeError(
+            "NHPLUG_STATE_EPOCH 를 확인할 수 없습니다 — NHPlug Demo 는 "
+            "명시적 state epoch(1~99)가 필요합니다"
+        ) from error
+    parser = getattr(config, "parse_nhplug_state_epoch", None)
+    if parser is None:  # pragma: no cover - 구버전 config 와의 혼용 방지
+        raise RuntimeError(
+            "NHPLUG_STATE_EPOCH 검증기를 찾을 수 없습니다 — NHPlug Demo 는 "
+            "명시적 state epoch(1~99)가 필요합니다"
+        )
+    try:
+        return parser(getattr(config, "NHPLUG_STATE_EPOCH", ""))
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
+
+
 def namespace_for(broker, broker_mode) -> str:
     """브로커/모드에 대응하는 네임스페이스 (없으면 "").
 
-    새 네임스페이스를 추가할 때는 여기 표에만 넣습니다. 워크플로/테스트도 같은
-    표를 참조해야 키가 어긋나지 않습니다.
+    NHPlug Demo 는 `v<epoch>-nhplug-demo` 형식입니다 (예: epoch 2 →
+    `v2-nhplug-demo`). epoch 는 NHPLUG_STATE_EPOCH 로만 정해집니다.
     """
-    return _NAMESPACE_BY_BROKER_MODE.get(
-        (_normalize(broker), _normalize(broker_mode)), ""
-    )
+    base = _base_namespace(broker, broker_mode)
+    if not base:
+        return ""
+    return f"v{epoch_for(broker, broker_mode)}-{base}"
 
 
 def current_namespace() -> str:
@@ -71,7 +117,7 @@ def current_namespace() -> str:
 def cache_key_for(broker, broker_mode, run_id) -> str:
     """state 캐시 키.
 
-    - 네임스페이스가 있는 경우: `state-v2-<namespace>-<run_id>`
+    - 네임스페이스가 있는 경우: `state-v<epoch>-<namespace>-<run_id>`
       (네임스페이스가 브로커보다 앞 → 옛 `state-<broker>-<mode>-` 접두사와 분리)
     - 없으면 기존 형식 그대로: `state-<broker>-<mode>-<run_id>`
     """
@@ -84,9 +130,10 @@ def cache_key_for(broker, broker_mode, run_id) -> str:
 def restore_key_prefixes(broker, broker_mode) -> list[str]:
     """`actions/cache/restore` 의 restore-keys 접두사 목록.
 
-    새 네임스페이스에서는 **옛 `state-nhplug-demo-` 폴백을 넣지 않습니다.**
-    (넣으면 새 키로 복원하지 못해도 옛 캐시를 집어와 계좌가 섞입니다.)
-    KIS 의 단일 브로커 시절 레거시 폴백은 기존과 동일하게 유지합니다.
+    새 네임스페이스에서는 **설정된 epoch 의 접두사 하나만** 돌려줍니다.
+    옛 `state-nhplug-demo-` 폴백이나 다른 epoch 접두사를 넣으면 계좌/epoch 가
+    섞이므로 절대 추가하지 않습니다. KIS 의 단일 브로커 시절 레거시 폴백은
+    기존과 동일하게 유지합니다.
     """
     broker = _normalize(broker)
     broker_mode = _normalize(broker_mode)
@@ -124,7 +171,7 @@ def current_account_guard() -> dict:
         return {}
     broker = getattr(config, "BROKER", "")
     broker_mode = getattr(config, "BROKER_MODE", "")
-    if not namespace_for(broker, broker_mode):
+    if not _base_namespace(broker, broker_mode):
         return {}
     from pipeline import _broker_identity  # 지연 import (순환참조 방지)
 

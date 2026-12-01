@@ -1,6 +1,7 @@
 # API 키, 환경변수 등 설정값을 관리하는 파일
 import math
 import os
+import re
 from dotenv import load_dotenv
 
 # .env 파일에서 환경변수 읽기
@@ -17,6 +18,47 @@ BROKER = os.getenv("BROKER", "kis").strip().lower()
 # 기본값은 demo(모의)입니다. .env 예: BROKER_MODE=real
 BROKER_MODE = os.getenv("BROKER_MODE") or os.getenv("KIS_MODE", "demo")
 BROKER_MODE = BROKER_MODE.strip().lower()
+
+# ── NHPlug Demo state epoch ──────────────────────────────────────────────────
+# NHPlug 모의투자(demo)의 state/Evidence/plan/approval 네임스페이스는 계좌 교체
+# 이력과 분리하기 위해 **명시적 epoch** 로만 정해집니다 (예: 2 → state-v2-nhplug-demo-*).
+#
+# 병합만으로는 활성화되지 않습니다: 이 값이 없거나 비었거나 형식이 틀리면 NHPlug
+# Demo 실행은 브로커/캐시/API 를 건드리기 **전에** fail-closed 로 중단됩니다.
+# 활성화는 사용자가 Environment 변수(NHPLUG_STATE_EPOCH)를 설정하고 새 자격증명을
+# 승인하는 **별도 절차**이며, 이 코드 변경(병합)만으로는 아무 것도 켜지지 않습니다.
+# 다른 브로커와 NHPlug real LIVE 는 이 값을 읽지 않습니다(기존 동작 불변).
+_NHPLUG_STATE_EPOCH_RE = re.compile(r"^[1-9][0-9]?$")
+
+
+def parse_nhplug_state_epoch(raw) -> str:
+    """NHPLUG_STATE_EPOCH 를 검증해 정규화된 문자열로 반환합니다.
+
+    허용: 1~99 의 0 으로 시작하지 않는 10진 정수 (``^[1-9][0-9]?$``).
+    미설정·빈 값·형식 오류는 **조용히 기본값으로 대체하지 않고** ValueError 로
+    중단합니다 (NHPlug Demo fail-closed).
+    """
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError(
+            "NHPLUG_STATE_EPOCH 가 설정되지 않았습니다 — NHPlug Demo 는 명시적 "
+            "state epoch(1~99)가 필요합니다 (병합만으로는 활성화되지 않음)"
+        )
+    if not _NHPLUG_STATE_EPOCH_RE.fullmatch(text):
+        raise ValueError(
+            "NHPLUG_STATE_EPOCH 형식 오류 — 1~99 의 0 으로 시작하지 않는 정수여야 "
+            "합니다 (예: 2)"
+        )
+    return text
+
+
+_raw_nhplug_state_epoch = os.getenv("NHPLUG_STATE_EPOCH", "")
+if BROKER == "nhplug" and BROKER_MODE == "demo":
+    # config 로드 시점에 검증합니다 — 브로커 생성/API/캐시 복원보다 앞섭니다.
+    NHPLUG_STATE_EPOCH = parse_nhplug_state_epoch(_raw_nhplug_state_epoch)
+else:
+    # 다른 브로커/real 에서는 값이 있어도 해석하지 않습니다 (기존 동작 불변).
+    NHPLUG_STATE_EPOCH = _raw_nhplug_state_epoch.strip()
 
 
 # 메리츠증권 Open API 운영 서버 기본 주소 (공식 예제 기본값).
