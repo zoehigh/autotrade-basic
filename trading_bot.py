@@ -53,6 +53,7 @@ from pipeline import (
     write_order_plan,
 )
 from pipeline_execute import closed_order_window, execute_approved_plan
+import account_namespace
 from settlement_report import build_symbol_report, send_settlement_report
 from broker.market_utils import get_kst_now, is_us_dst, is_us_trading_day
 from strategy import 무한매수법_V4, adjust_price_to_tick
@@ -675,6 +676,11 @@ def build_settlement_evidence(
         # 비공개(암호화) Evidence 에만 기록합니다 — 공개 로그에는 절대 출력하지 않습니다.
         "log_salt": log_salt_hex(),
     }
+    # NHPlug Demo 계좌 가드 — Evidence 도 어느 계좌/네임스페이스의 것인지 묶습니다.
+    # 다른 브로커/real 에서는 {} 라 Evidence 모양이 바뀌지 않습니다.
+    account_guard = account_namespace.current_account_guard()
+    if account_guard:
+        evidence["account_guard"] = account_guard
     for row in order_history or []:
         try:
             filled = int(float(row.get("ft_ccld_qty", "0") or 0))
@@ -3516,6 +3522,9 @@ def _notify_settlement_report(entries):
             account_fingerprint=account_fingerprint,
             # 결과 객체에 세션이 없어도(예외/캘린더 미확인) 억제 키에 세션을 바인딩합니다.
             settled_session=settled_session,
+            # 네임스페이스가 바뀌면 같은 계좌·세션이라도 다른 리포트로 취급합니다
+            # (이전 네임스페이스의 발송 이력이 새 네임스페이스 리포트를 억제하지 않도록).
+            namespace=account_namespace.current_namespace(),
         )
         # halt_reason 에도 주문번호가 섞일 수 있습니다 (예: "orders_meta 주문 odno=…").
         # 리포트 본문은 공개 알림 채널로 나가므로 원문 주문번호를 남기지 않습니다.
@@ -3527,6 +3536,7 @@ def _notify_settlement_report(entries):
         broker=broker_name,
         account_fingerprint=account_fingerprint,
         settled_session=settled_session,
+        namespace=account_namespace.current_namespace(),
     )
 
 

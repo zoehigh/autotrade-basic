@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - POSIX 운영 환경 전제
     fcntl = None
 
 import config
+import account_namespace
 from state import (
     _fill_amount,
     _has_unconfirmed_amount_fills,
@@ -65,6 +66,14 @@ def _tb():
     import trading_bot
 
     return trading_bot
+
+
+def _namespace_context():
+    """현재 실행의 (broker, broker_mode) — NHPlug Demo 가드 판정용."""
+    return (
+        str(getattr(config, "BROKER", "") or ""),
+        str(getattr(config, "BROKER_MODE", "") or ""),
+    )
 
 
 def _et_today(now=None):
@@ -181,6 +190,8 @@ class OrderPlan:
     account_id: str = ""
     # 표시용 마스킹 계좌 id (권한 판정에 쓰지 않음 — P2-D)
     account_display: str = ""
+    # NHPlug Demo 계좌 네임스페이스 가드 (없으면 {} — 다른 브로커 hash 불변)
+    account_guard: dict = field(default_factory=dict)
     # 승인 시점에 고정된 실행 허용오차 (plan_hash 에 포함 — v3)
     tolerance_policy: dict = field(default_factory=dict)
 
@@ -200,6 +211,7 @@ class OrderPlan:
             "broker_mode": self.broker_mode,
             "account_id": self.account_id,
             "account_display": self.account_display,
+            "account_guard": deepcopy(self.account_guard or {}),
             "plan_hash": self.plan_hash,
             "tolerance_policy": deepcopy(self.tolerance_policy or {}),
             "orders": deepcopy(self.orders),
@@ -737,7 +749,7 @@ def compute_plan_hash(
     plan_id, symbol, exchange, session, state_hash, settlement_run_id, orders,
     state_patch=None, evidence_id=None, broker=None, broker_mode=None,
     account_id=None, created_at_utc=None, expires_at_utc=None,
-    account_display=None, tolerance_policy=None,
+    account_display=None, tolerance_policy=None, account_guard=None,
 ):
     """승인/계획 파일의 주문 내용 + 실행 바인딩에 대한 안정적 지문(SHA-256).
 
@@ -765,6 +777,10 @@ def compute_plan_hash(
         "state_patch": state_patch or {},
         "tolerance_policy": tolerance_policy or {},
     }
+    # 가드가 있을 때만 hash 입력에 넣습니다 — 다른 브로커/real 의 기존 plan_hash 가
+    # 바뀌지 않도록(레거시 승인 거부를 이 변경이 유발하지 않도록) 하기 위함입니다.
+    if account_guard:
+        payload["account_guard"] = account_guard
     canonical = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
@@ -962,6 +978,21 @@ def _load_evidence_candidate(path):
         return "", False, ""
     if not isinstance(data, dict):
         return "", False, ""
+    # NHPlug Demo 네임스페이스에서는 계좌 가드가 없는(또는 다른 계좌의) 근거를
+    # 후보에서 제외합니다. break 하지 않고 "" 를 돌려 이전 근거로 조용히 대체하지
+    # 않도록 호출부가 그대로 "근거 없음"으로 판정하게 합니다.
+    broker, broker_mode = _namespace_context()
+    if account_namespace.namespace_for(broker, broker_mode):
+        expected = account_namespace.current_account_guard()
+        expected_account = str(expected.get("account_id") or "").strip()
+        # 실제 채택 경로 — 현재 지문이 비면 fail-closed (오프라인 존재 검사와 분리).
+        if account_namespace.guard_problems_adopt(
+            data.get(account_namespace.GUARD_FIELD),
+            broker=broker,
+            broker_mode=broker_mode,
+            expected_account_id=expected_account,
+        ):
+            return "", False, ""
     return (
         str(data.get("run_id") or "").strip(),
         data.get("committed") is True,
@@ -1535,6 +1566,7 @@ def write_order_plan(plan, plans_dir=None):
         "broker_mode": plan.broker_mode,
         "account_id": plan.account_id,
         "account_display": plan.account_display,
+        "account_guard": deepcopy(plan.account_guard or {}),
         "plan_hash": plan.plan_hash,
         "tolerance_policy": deepcopy(plan.tolerance_policy or {}),
         "orders": deepcopy(plan.orders),
@@ -1592,6 +1624,7 @@ def _approve_order_plan(plan, approvals_dir=None, now=None, ttl_seconds=None):
         plan.expires_at_utc,
         plan.account_display,
         plan.tolerance_policy,
+        plan.account_guard,
     )
     if expected != plan.plan_hash:
         raise ValueError("승인 파일 작성 중 plan_hash 불일치 — 계획을 신뢰할 수 없습니다.")
@@ -1645,6 +1678,7 @@ def _approve_plan_file(
         plan_data.get("expires_at_utc"),
         plan_data.get("account_display"),
         plan_data.get("tolerance_policy"),
+        plan_data.get("account_guard"),
     )
     if plan_data.get("plan_hash") != expected:
         raise ValueError(
@@ -1704,6 +1738,19 @@ def _approve_plan_file(
             raise RuntimeError(
                 f"계획 승인 거부: {key} 불일치 (plan={planned}, current={current})"
             )
+    broker_now, broker_mode_now = _namespace_context()
+    if account_namespace.namespace_for(broker_now, broker_mode_now):
+        guard_problems = account_namespace.guard_problems_adopt(
+            plan_data.get(account_namespace.GUARD_FIELD),
+            broker=broker_now,
+            broker_mode=broker_mode_now,
+            expected_account_id=str(identity.get("account_id") or ""),
+        )
+        if guard_problems:
+            raise RuntimeError(
+                "계획 승인 거부: 계좌/네임스페이스 가드 불일치 — "
+                + "; ".join(guard_problems)
+            )
 
     plan = OrderPlan(
         plan_id=plan_data.get("plan_id", ""),
@@ -1722,6 +1769,7 @@ def _approve_plan_file(
         broker_mode=plan_data.get("broker_mode", ""),
         account_id=plan_data.get("account_id", ""),
         account_display=plan_data.get("account_display", ""),
+        account_guard=dict(plan_data.get("account_guard") or {}),
         tolerance_policy=dict(plan_data.get("tolerance_policy") or {}),
     )
     # created_at/expires_at 는 PREVIEW 계획 파일의 값을 그대로 유지합니다.
@@ -1781,6 +1829,16 @@ def verify_approval(
             problems.append(
                 f"{key} 불일치: 승인={approved}, 현재={current}"
             )
+    broker_now, broker_mode_now = _namespace_context()
+    if account_namespace.namespace_for(broker_now, broker_mode_now):
+        problems.extend(
+            account_namespace.guard_problems_adopt(
+                approval.get(account_namespace.GUARD_FIELD),
+                broker=broker_now,
+                broker_mode=broker_mode_now,
+                expected_account_id=str(identity.get("account_id") or ""),
+            )
+        )
     if not approval.get("evidence_id") and not approval.get("settlement_run_id"):
         problems.append("승인 파일에 evidence_id/settlement_run_id 가 없습니다.")
     if normalize_tolerance_policy(approval.get("tolerance_policy")) is None:
@@ -1874,6 +1932,7 @@ def verify_approval(
         approval.get("expires_at_utc"),
         approval.get("account_display"),
         approval.get("tolerance_policy"),
+        approval.get("account_guard"),
     )
     if approval.get("plan_hash") != expected:
         problems.append(
@@ -2004,6 +2063,7 @@ def transmitted_plan_problems(approval):
         data.get("expires_at_utc"),
         data.get("account_display"),
         data.get("tolerance_policy"),
+        data.get("account_guard"),
     )
     if str(data.get("transmitted_plan_hash") or "") != expected_hash:
         problems.append(
@@ -2416,6 +2476,8 @@ def _prepare_plan_identity(plan, now=None, ttl_seconds=None):
     plan.broker_mode = plan.broker_mode or identity["broker_mode"]
     plan.account_id = plan.account_id or identity["account_id"]
     plan.account_display = plan.account_display or identity.get("account_display", "")
+    # NHPlug Demo 는 계좌/네임스페이스 가드를 계획·승인 파일에 함께 묶습니다.
+    plan.account_guard = plan.account_guard or account_namespace.current_account_guard()
     # 계획 파일은 PREVIEW 1회당 1개, **덮어쓰지 않습니다**. plan_id 에 생성시각과
     # uuid 를 넣어 APPROVE 가 운영자가 확인한 그 파일(그 내용+해시)만 승인하게 합니다.
     plan.plan_id = f"{plan.symbol}-{session}-{run_id}-{_plan_id_suffix(created)}"
@@ -2440,6 +2502,7 @@ def _prepare_plan_identity(plan, now=None, ttl_seconds=None):
         plan.expires_at_utc,
         plan.account_display,
         plan.tolerance_policy,
+        plan.account_guard,
     )
     return plan
 

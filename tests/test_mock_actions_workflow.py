@@ -111,6 +111,8 @@ def test_verify_copy_differs_only_in_cache_and_passphrase():
     next(s for s in steps if s.get("name") == "정산 근거 복호화")["env"][
         "PASSPHRASE"
     ] = build.MOCK_PASSPHRASE
+    # 생성 Mock 워크플로는 secrets/vars 참조를 쓰지 않습니다 (예: NHPLUG_STATE_EPOCH).
+    expected = build._scrub(expected)
     assert mock["jobs"] == expected
     assert mock["on"]["workflow_call"]["inputs"] == original[True]["workflow_call"]["inputs"]
 

@@ -188,7 +188,9 @@ def build_verify_workflow(verify):
     if "secrets." not in decrypt["env"]["PASSPHRASE"]:
         raise ValueError("verify.yml 의 복호화 암호 참조가 예상과 다릅니다")
     decrypt["env"]["PASSPHRASE"] = MOCK_PASSPHRASE
-    return workflow
+    # verify.yml 도 trade_base.yml 과 같은 격리 규칙을 적용합니다: 생성 Mock 워크플로에는
+    # secrets/vars 참조가 남으면 안 됩니다 (예: NHPLUG_STATE_EPOCH epoch 변수).
+    return _scrub(workflow)
 
 
 def build_caller(name, scenarios, *, cancel):

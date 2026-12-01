@@ -336,9 +336,10 @@ def _apply_summary(tmp_path, repair, verify, save, confirm="success", *, with_be
         "GITHUB_RUN_ATTEMPT": "2", "BACKUP_RESULT": "success",
         "WORKFLOW_SHA": "abc1234", "RUNNER_TEMP": str(rt), "GITHUB_RUN_ID": "777", "GITHUB_STEP_SUMMARY": str(summary),
         "IN_BROKER": "nhplug", "IN_SYMBOL": "SOXL", "IN_ACTION": "REVERSE_WATERMARK_RESTORE",
-        "IN_RESTORE_KEY": "state-nhplug-demo-1", "IN_FILE_SHA": input_sha, "IN_HASH": "b" * 64,
+        "IN_RESTORE_KEY": "state-v2-nhplug-demo-1", "IN_FILE_SHA": input_sha, "IN_HASH": "b" * 64,
         "IN_GUARD_SYMBOL": "TQQQ", "IN_GUARD_HASH": "c" * 64, "IN_EVIDENCE_RUN": "42287486160",
         "AUDIT_HASH_OUTCOME": "success" if audit is not None else "failure",
+        "NHPLUG_STATE_EPOCH": "2",
     })
     assert r.returncode == 0, r.stderr
     return summary.read_text()
@@ -346,7 +347,7 @@ def _apply_summary(tmp_path, repair, verify, save, confirm="success", *, with_be
 
 def test_동적_감사_요약_검증_통과와_저장_성공을_구분한다(tmp_path):
     all_ok = _apply_summary(tmp_path, "success", "success", "success", "success")
-    assert "새 캐시 저장 확인" in all_ok and "state-nhplug-demo-777" in all_ok
+    assert "새 캐시 저장 확인" in all_ok and "state-v2-nhplug-demo-777" in all_ok
     assert "| 독립 검증 | success |" in all_ok and "| 캐시 저장 단계 | success |" in all_ok
     assert "| 새 캐시 존재 확인 | success |" in all_ok
     assert "repair-backup-nhplug-777-2" in all_ok  # 백업 artifact 이름에 시도 번호
@@ -388,7 +389,7 @@ def _preview_summary(tmp_path, *, action, mode, outcome="success"):
     step = _step_named("preview", "미리보기 요약")
     r = _sh(step["run"], tmp_path, {
         "DRYRUN_OUTCOME": outcome, "MODE": mode, "GITHUB_STEP_SUMMARY": str(summary),
-        "IN_BROKER": "nhplug", "IN_SYMBOL": "SOXL", "IN_ACTION": action, "IN_RESTORE_KEY": "state-nhplug-demo-1",
+        "IN_BROKER": "nhplug", "IN_SYMBOL": "SOXL", "IN_ACTION": action, "IN_RESTORE_KEY": "state-v2-nhplug-demo-1",
         "IN_T": "14.4375", "IN_TARGET_UPDATED": "2026-11-04T19:10:00+00:00", "IN_EVIDENCE_RUN": "42287486160",
     })
     assert r.returncode == 0, r.stderr
@@ -410,10 +411,10 @@ def test_동적_미리보기_요약_현재값과_목표값_그리고_다음_절�
 # ── 입력 형식 검증 스크립트 실행 ───────────────────────────────────────────────
 
 _VALID_INPUT = {
-    "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-nhplug-demo-123", "IN_FILE_SHA": "a" * 64,
+    "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-v2-nhplug-demo-123", "IN_FILE_SHA": "a" * 64,
     "IN_HASH": "b" * 64, "IN_GUARD_HASH": "c" * 64, "IN_SYMBOL": "SOXL", "IN_GUARD_SYMBOL": "TQQQ",
     "IN_T": "14.4375", "IN_ACTION": "REVERSE_LEDGER_REWIND", "IN_TARGET_UPDATED": "", "IN_EVIDENCE_RUN": "",
-    "MODE": "preview",
+    "MODE": "preview", "NHPLUG_STATE_EPOCH": "2",
 }
 
 
@@ -497,17 +498,17 @@ def _fake_gh(tmp_path, listing, exit_code=0):
 def _confirm(tmp_path, listing, exit_code=0):
     script = _step("apply", "confirm_saved")["run"]
     env = {**_fake_gh(tmp_path, listing, exit_code), "IN_BROKER": "nhplug", "GITHUB_RUN_ID": "777",
-           "GITHUB_REPOSITORY": "o/r", "CONFIRM_TRIES": "2", "CONFIRM_SLEEP": "0"}
+           "GITHUB_REPOSITORY": "o/r", "CONFIRM_TRIES": "2", "CONFIRM_SLEEP": "0", "NHPLUG_STATE_EPOCH": "2"}
     return _sh(script, tmp_path, env)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash 없음")
 def test_동적_새_캐시_확인_정확한_키가_있을_때만_성공(tmp_path):
-    ok = _confirm(tmp_path, "state-nhplug-demo-776\nstate-nhplug-demo-777")
+    ok = _confirm(tmp_path, "state-v2-nhplug-demo-776\nstate-v2-nhplug-demo-777")
     assert ok.returncode == 0 and "새 캐시 확인" in ok.stdout
 
     # 키는 접두어 조회 결과이므로 정확히 일치하는 줄만 인정합니다 (777 이 아닌 7770 등은 불인정)
-    for listing in ("", "state-nhplug-demo-7770", "state-nhplug-demo-776", "xstate-nhplug-demo-777"):
+    for listing in ("", "state-v2-nhplug-demo-7770", "state-v2-nhplug-demo-776", "xstate-v2-nhplug-demo-777"):
         bad = _confirm(tmp_path, listing)
         assert bad.returncode != 0, listing
         assert "찾지 못했습니다" in bad.stdout + bad.stderr
@@ -851,8 +852,8 @@ def _validate_mode(tmp_path, mode, **over):
     script = _step_named("preview", "입력 형식 검증")["run"]
     empty = {k: "" for k in ("IN_FILE_SHA", "IN_HASH", "IN_GUARD_HASH", "IN_SYMBOL", "IN_GUARD_SYMBOL", "IN_T",
                               "IN_TARGET_UPDATED", "IN_EVIDENCE_RUN")}
-    env = {**empty, "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-nhplug-demo-123",
-           "IN_ACTION": "REVERSE_LEDGER_REWIND", "MODE": mode, **over}
+    env = {**empty, "IN_BROKER": "nhplug", "IN_RESTORE_KEY": "state-v2-nhplug-demo-123",
+           "IN_ACTION": "REVERSE_LEDGER_REWIND", "MODE": mode, "NHPLUG_STATE_EPOCH": "2", **over}
     r = _sh(script, tmp_path, env)
     return r.returncode, r.stdout + r.stderr
 
@@ -872,6 +873,10 @@ def test_동적_BACKUP_입력검증은_broker_와_restore_key_만_요구한다(t
     assert _validate_mode(tmp_path, "backup", IN_RESTORE_KEY="state-kis-demo-123")[0] != 0, "다른 브로커의 캐시 키"
     # BACKUP 에서 복구용 값은 무시됩니다 (잘못된 형식이어도 통과 — 쓰이지 않는 입력)
     assert _validate_mode(tmp_path, "backup", IN_HASH="not-a-hash", IN_T="x")[0] == 0
+    # 옛 NHPlug Demo 네임스페이스는 새 계좌 가드가 없으므로 **명시적으로 거부**합니다.
+    rc, out = _validate_mode(tmp_path, "backup", IN_RESTORE_KEY="state-nhplug-demo-123")
+    assert rc != 0 and "옛 캐시 네임스페이스" in out
+    assert _validate_mode(tmp_path, "backup", IN_RESTORE_KEY="state-v2-nhplug-demo-123")[0] == 0
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash 없음")
@@ -1113,3 +1118,27 @@ def test_통합_정상_state_최소_입력_BACKUP_전체_흐름(tmp_path):
             assert not str(step.get("uses", "")).startswith("actions/cache/save"), f"{name}: 캐시 저장 금지"
             assert "trading_bot.py" not in step.get("run", ""), f"{name}/{step.get('name')}: 봇 실행 금지"
             assert "REPAIR_REWIND_APPLY" not in json.dumps(step, ensure_ascii=False), f"{name}: 복구 적용 금지"
+
+
+# ── 봇 실행 단계는 검증 단계와 같은 epoch 를 직접 바인딩한다 ──────────────────────────────
+# 최상위 workflow env 는 job Environment 문맥 **밖**에서 평가되므로, Environment 수준
+# vars.NHPLUG_STATE_EPOCH 가 설정돼 있어도 봇 단계가 상속만 받으면 빈 epoch 로 실행될 수
+# 있습니다. 검증 단계와 같은 값을 봇 실행 단계 env 에 직접 바인딩해 이 간극을 막습니다.
+
+def test_봇_실행_단계는_검증_단계와_같은_epoch_를_직접_바인딩한다():
+    epoch_expr = "${{ vars.NHPLUG_STATE_EPOCH }}"
+    for job, bot_id in (("preview", "dryrun"), ("apply", "repair")):
+        steps = _wf()["jobs"][job]["steps"]
+        check = _step_named(job, "NHPlug Demo state epoch 검증")
+        bot = _step(job, bot_id)
+        # 검증 단계는 NHPlug Demo 에서만 돌지만, 봇 단계는 브로커와 무관하게 같은 값을 바인딩한다
+        # (다른 브로커는 config 가 epoch 를 해석하지 않으므로 동작 불변).
+        assert check["if"] == "${{ inputs.broker == 'nhplug' }}", job
+        assert check["env"]["NHPLUG_STATE_EPOCH"] == epoch_expr, job
+        assert bot["env"]["NHPLUG_STATE_EPOCH"] == epoch_expr, f"{job}/{bot_id}: 최상위 env 상속 금지"
+        # 미설정/빈 값/형식 오류는 검증 단계가 캐시 복원·봇 실행 전에 fail-closed 로 중단하도록
+        # 검증 단계가 봇 단계보다 **앞**에 있어야 합니다.
+        names = [s.get("name", "") for s in steps]
+        check_idx = names.index("NHPlug Demo state epoch 검증")
+        bot_idx = next(i for i, s in enumerate(steps) if s.get("id") == bot_id)
+        assert check_idx < bot_idx, f"{job}: epoch 검증이 봇 실행보다 먼저여야 합니다"

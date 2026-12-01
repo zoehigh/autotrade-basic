@@ -326,6 +326,7 @@ def _write_transmitted_plan(approval_path, plan, approval, drift=None, now=None)
         plan.expires_at_utc,
         plan.account_display,
         policy,
+        plan.account_guard,
     )
     payload = {
         "plan_id": plan.plan_id,
@@ -345,6 +346,7 @@ def _write_transmitted_plan(approval_path, plan, approval, drift=None, now=None)
         "broker_mode": plan.broker_mode,
         "account_id": plan.account_id,
         "account_display": plan.account_display,
+        "account_guard": dict(plan.account_guard or {}),
         "created_at_utc": plan.created_at_utc,
         "expires_at_utc": plan.expires_at_utc,
         # 승인 시점에 고정된 정책(해시 입력) + 실행 시점에 실제 적용한(더 좁힌)

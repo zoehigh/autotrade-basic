@@ -285,22 +285,26 @@ def order_totals(orders):
 
 
 # ── 멱등 식별자 ───────────────────────────────────────────────────
-def report_id(broker, account_fingerprint, symbol, settled_session):
-    """(broker, 계좌지문, 종목, 정산세션, 리포트 버전)의 SHA-256 앞 16자리.
+def report_id(broker, account_fingerprint, symbol, settled_session, namespace=""):
+    """(broker, 계좌지문, 종목, 정산세션, 리포트 버전 [, 네임스페이스])의 SHA-256 앞 16자리.
 
     `settled_session` 에는 `session_bucket()` 결과(세션 또는 날짜 버킷)를 넘깁니다.
     계좌 원문은 쓰지 않습니다 (지문은 이미 HMAC-SHA256). 길이를 줄여 state 를
     가볍게 유지하고, 구성 요소는 state 에 함께 남겨 디버깅할 수 있게 합니다.
     """
-    raw = "|".join(
-        [
-            str(broker or "").strip().lower(),
-            str(account_fingerprint or "").strip(),
-            str(symbol or "").strip().upper(),
-            str(settled_session or "").strip(),
-            f"v{REPORT_VERSION}",
-        ]
-    )
+    parts = [
+        str(broker or "").strip().lower(),
+        str(account_fingerprint or "").strip(),
+        str(symbol or "").strip().upper(),
+        str(settled_session or "").strip(),
+        f"v{REPORT_VERSION}",
+    ]
+    # 네임스페이스가 있을 때만 키에 포함합니다. 없으면 기존 리포트 키가 그대로라
+    # 다른 브로커의 중복 억제 동작이 바뀌지 않습니다.
+    resolved_namespace = str(namespace or "").strip()
+    if resolved_namespace:
+        parts.append(resolved_namespace)
+    raw = "|".join(parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -582,6 +586,7 @@ def build_symbol_report(
     broker="",
     account_fingerprint="",
     settled_session=None,
+    namespace="",
     now=None,
 ):
     """SETTLE 결과 하나를 리포트 객체로 변환합니다 (계산/저장 없음).
@@ -610,7 +615,9 @@ def build_symbol_report(
         settled_session=actual_session,
         session_key=session_key,
         broker=str(broker or ""),
-        report_id=report_id(broker, account_fingerprint, symbol, session_key),
+        report_id=report_id(
+            broker, account_fingerprint, symbol, session_key, namespace=namespace
+        ),
     )
 
     if settled is None and error:
@@ -1934,6 +1941,7 @@ def send_settlement_report(
     broker="",
     account_fingerprint="",
     settled_session="",
+    namespace="",
     now=None,
     notify_func=None,
 ):
@@ -2028,7 +2036,11 @@ def send_settlement_report(
                 )
             if not report.report_id:
                 report.report_id = report_id(
-                    broker, account_fingerprint, report.symbol, report.session_key
+                    broker,
+                    account_fingerprint,
+                    report.symbol,
+                    report.session_key,
+                    namespace=namespace,
                 )
             if not str(getattr(report, "account_fingerprint", "") or "").strip():
                 report.account_fingerprint = account_key

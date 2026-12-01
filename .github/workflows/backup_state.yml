@@ -2,7 +2,8 @@ name: Backup state caches (encrypted)
 
 # Read-only recovery of known cache snapshots. Never executes trading.
 # 이전 키(40009255811 등 6개)는 캐시 보존기간(7일 미사용)으로 이미 만료돼 제거했습니다.
-# 현재 대상: NHPlug 데모 SOXL 복구 전 스냅샷 (11/6 실행 직후 캐시, 복구 전 백업용)
+# NHPlug 데모는 계좌 네임스페이스 분리(state-v<NHPLUG_STATE_EPOCH>-nhplug-demo-*) 이후 키만 허용합니다.
+# 옛 state-nhplug-demo-* 키는 계좌 가드가 없어 이 워크플로가 명시적으로 거부합니다.
 on:
   workflow_dispatch:
 
@@ -21,6 +22,27 @@ jobs:
             key: state-nhplug-demo-42287486160
 
     steps:
+      # NHPlug Demo 계좌 네임스페이스 분리 후, 옛 state-nhplug-demo-* 캐시는 계좌
+      # 가드가 없어 새 네임스페이스 워크플로가 **선택하면 안 됩니다**. 이 백업
+      # 워크플로도 옛 키를 명시적으로 거부하고 state-v<epoch>-nhplug-demo-* 만 허용합니다.
+      - name: Refuse legacy cache namespace
+        shell: bash
+        env:
+          CACHE_KEY: ${{ matrix.key }}
+        run: |
+          set -euo pipefail
+          case "$CACHE_KEY" in
+            state-v[1-9]-nhplug-demo-[0-9]*|state-v[1-9][0-9]-nhplug-demo-[0-9]*) ;;
+            state-nhplug-demo-*)
+              echo "::error::옛 캐시 네임스페이스($CACHE_KEY)는 계좌 가드가 없어 사용할 수 없습니다. state-v<NHPLUG_STATE_EPOCH>-nhplug-demo-<run_id> 로 백업 대상을 바꾸세요."
+              exit 1
+              ;;
+            *)
+              echo "::error::지원하지 않는 캐시 키 형식입니다: $CACHE_KEY"
+              exit 1
+              ;;
+          esac
+
       - name: Restore the exact snapshot
         uses: actions/cache/restore@v4
         with:

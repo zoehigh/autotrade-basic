@@ -15,9 +15,123 @@ from broker.market_utils import resolve_real_kst_from_ord
 # 공개 로그용 주문번호 가명 식별자(salt 포함)는 log_mask 모듈이 단일 소유합니다.
 # 여기서는 같은 이름으로 재노출(re-export)만 하므로 기존 호출자와 토큰이 그대로 유지됩니다.
 from log_mask import _LOG_SALT, log_salt_hex, mask_odno  # noqa: F401
+# NHPlug Demo 계좌 네임스페이스/가드 — HMAC 지문 계산은 pipeline 을 재사용합니다.
+# 환경변수/Environment 분리만으로는 캐시·state 채택을 막을 수 없어 state 레코드에도
+# 계좌 가드를 기록합니다 (자세한 배경은 account_namespace 모듈 docstring 참고).
+import account_namespace
 
 # 상태 파일 위치: 프로젝트 루트의 .state.json
 _STATE_FILE = os.path.join(os.path.dirname(__file__), "..", ".state.json")
+
+
+def _namespace_context():
+    """현재 네임스페이스 판정에 쓰는 (broker, broker_mode) — 설정 로드 실패 시 ("","")."""
+    try:
+        import config
+    except Exception:  # pragma: no cover
+        return "", ""
+    return (
+        str(getattr(config, "BROKER", "") or ""),
+        str(getattr(config, "BROKER_MODE", "") or ""),
+    )
+
+
+def _current_account_guard():
+    """현재 실행의 계좌 가드 (NHPlug Demo 가 아니면 {})."""
+    return account_namespace.current_account_guard()
+
+
+def _guard_errors(record, symbol=""):
+    """state 레코드의 계좌 가드를 현재 실행과 대조한 문제 목록.
+
+    NHPlug Demo 에서 가드가 없거나 다른 계좌/네임스페이스면 T·orders_meta·워터마크를
+    **채택하지 않습니다** (legacy state 의 조용한 T 승계 금지). 다른 브로커는 {} 를
+    돌려주므로 기존 동작이 그대로 유지됩니다.
+    """
+    broker, broker_mode = _namespace_context()
+    expected = _current_account_guard()
+    expected_account = str(expected.get("account_id") or "").strip()
+    # 실제 채택 경로이므로 현재 지문이 비어 있으면 fail-closed — 오프라인
+    # verify(ops/verify_run.py)의 "지문 존재" 검사와 분리합니다.
+    errors = account_namespace.guard_problems_adopt(
+        record.get(account_namespace.GUARD_FIELD) if isinstance(record, dict) else None,
+        broker=broker,
+        broker_mode=broker_mode,
+        expected_account_id=expected_account,
+    )
+    return [f"{symbol}: {error}" if symbol else error for error in errors]
+
+
+def _assert_input_guard(symbol, state_dict, all_states):
+    """저장 **입력** state_dict 의 계좌 가드를 현재 실행과 대조합니다.
+
+    `save_state`/`save_states` 는 파일 전체를 읽어 한 종목만 덮어쓰고,
+    `_state_record` 가 입력 가드를 현재 가드로 **덮어씁니다**. 그래서 입력에
+    다른 계좌의 가드가 들어 있어도 기존 구현은 이를 조용히 세탁했습니다.
+    NHPlug Demo 에서는 입력 가드가 있으면 현재 계좌 지문과 일치해야 합니다.
+
+    가드가 없는 입력은 신규 초기화(빈 파일에서 종목 레코드가 없는 경우)로만
+    허용합니다 — 기존 레코드를 가드 없는 dict 로 덮어써 세탁하는 경로를 막습니다.
+    """
+    broker, broker_mode = _namespace_context()
+    if not account_namespace.namespace_for(broker, broker_mode):
+        return
+    current = _current_account_guard()
+    current_account = str(current.get("account_id") or "").strip()
+    if not current_account:
+        raise RuntimeError(
+            "[계좌 분리] 현재 계좌 지문(account_id)을 확인할 수 없어 state 를 "
+            "저장할 수 없습니다 — 계좌 지문 비밀값/계좌번호 설정을 확인하세요"
+        )
+    input_guard = (
+        state_dict.get(account_namespace.GUARD_FIELD)
+        if isinstance(state_dict, dict)
+        else None
+    )
+    if isinstance(input_guard, dict) and input_guard:
+        problems = account_namespace.guard_problems_adopt(
+            input_guard,
+            broker=broker,
+            broker_mode=broker_mode,
+            expected_account_id=current_account,
+        )
+        if problems:
+            raise RuntimeError(
+                f"{symbol}: 입력 state 의 계좌 가드가 현재 계좌와 맞지 않습니다 — "
+                + "; ".join(problems[:3])
+            )
+        return
+    existing = (all_states or {}).get(str(symbol).upper())
+    if isinstance(existing, dict):
+        raise RuntimeError(
+            f"{symbol}: 입력 state 에 account_guard 가 없습니다 — 기존 state 레코드는 "
+            "계좌 가드가 있는 state 로만 덮어쓸 수 있습니다"
+        )
+
+
+def _assert_save_namespace(all_states):
+    """state 파일에 다른 계좌/네임스페이스의 레코드가 있으면 저장을 거부합니다.
+
+    `save_state` 는 파일 전체를 읽고 한 종목만 덮어쓰므로, 파일에 다른 계좌의
+    레코드가 남아 있으면 이번 계좌의 실행이 그 파일을 "자기 상태"로 덮어쓸 수
+    있습니다. NHPlug Demo 에서는 파일 내 **모든** 레코드 가드가 현재 실행과
+    일치할 때만 저장합니다.
+    """
+    broker, broker_mode = _namespace_context()
+    if not account_namespace.namespace_for(broker, broker_mode):
+        return
+    expected = _current_account_guard()
+    expected_account = str(expected.get("account_id") or "").strip() or None
+    problems = []
+    for symbol, record in (all_states or {}).items():
+        if not isinstance(record, dict):
+            continue
+        problems.extend(_guard_errors(record, str(symbol)))
+    if problems:
+        raise RuntimeError(
+            "다른 계좌/네임스페이스의 state 파일에는 저장할 수 없습니다 — "
+            + "; ".join(problems[:3])
+        )
 
 
 def load_state(symbol):
@@ -35,6 +149,7 @@ def load_state(symbol):
             - last_updated (str): 마지막 저장 일시 (ISO 형식)
     """
     symbol = symbol.upper()
+    account_guard = _current_account_guard()
 
     if not os.path.exists(_STATE_FILE):
         print(f"[상태] {symbol} 상태 파일 없음 → T=0으로 시작합니다")
@@ -57,6 +172,7 @@ def load_state(symbol):
             "last_settlement_id": "",
             "last_settlement_evidence": "",
             "last_settlement_committed_at_utc": "",
+            "account_guard": account_guard,
             "_state_unavailable": "missing",
         }
 
@@ -73,6 +189,7 @@ def load_state(symbol):
             "net_invested": 0.0,
             "net_invested_status": "unresolved",
             "last_processed_ordno": "",
+            "account_guard": account_guard,
             "_state_unavailable": "corrupt",
         }
 
@@ -97,10 +214,20 @@ def load_state(symbol):
             "last_settlement_id": "",
             "last_settlement_evidence": "",
             "last_settlement_committed_at_utc": "",
+            "account_guard": account_guard,
             "_state_unavailable": "symbol_missing",
         }
 
     state = all_states[symbol]
+    # 계좌 가드 검증: NHPlug Demo 에서 가드가 없거나 다른 계좌/네임스페이스면
+    # T·orders_meta·워터마크(last_updated/last_processed_ordno)를 **채택하지 않습니다**.
+    # 환경 분리만으로는 이 파일이 어떤 계좌의 것인지 알 수 없기 때문입니다.
+    guard_errors = _guard_errors(state, symbol)
+    if guard_errors:
+        raise RuntimeError(
+            "[계좌 분리] state 를 이 계좌/네임스페이스에서 채택할 수 없습니다 — "
+            + "; ".join(guard_errors)
+        )
     T = float(state.get("T", 0.0))
     last_updated = state.get("last_updated", "")
     cycle_start_date = state.get("cycle_start_date", "")
@@ -174,6 +301,7 @@ def load_state(symbol):
         "execution_session": execution_session,
         # 정산 리포트 발송 상태 (부수 기록 — T/순투입/원장과 무관)
         "settlement_report": settlement_report,
+        "account_guard": state.get("account_guard") or account_guard,
         "_net_invested_missing": net_invested_missing,
     }
 
@@ -201,7 +329,7 @@ def _state_record(state_dict):
         last_updated_val = ""
 
     # Allow optional new fields to be persisted for diagnostic purposes
-    return {
+    record = {
         "T": float(state_dict.get("T", 0.0)),
         "last_updated": last_updated_val,
         "cycle_start_date": state_dict.get("cycle_start_date", ""),
@@ -240,10 +368,19 @@ def _state_record(state_dict):
         # 흔들리면 안 됨 — AGENTS: 발송은 정산의 부수 기능).
         "settlement_report": state_dict.get("settlement_report", {}),
     }
+    # NHPlug Demo 에서만 계좌 가드를 저장합니다. 다른 브로커의 state 모양은 그대로
+    # 유지합니다 (환경 분리만으로는 캐시/state 채택 계좌를 알 수 없기 때문).
+    guard = _current_account_guard()
+    if guard:
+        record["account_guard"] = guard
+    return record
 
 
 def _write_all_states_atomic(all_states):
     """임시 파일에 쓰고 fsync 한 뒤 `os.replace` 로 교체합니다 (실패 시 원본 파일은 그대로)."""
+    # 저장 직전에 파일 전체의 계좌/네임스페이스를 검증합니다 — 다른 계좌 레코드가
+    # 남아 있는 파일을 이번 계좌 상태로 덮어쓰는 사고를 막습니다 (NHPlug Demo 한정).
+    _assert_save_namespace(all_states)
     state_dir = os.path.dirname(_STATE_FILE)
     fd, temp_path = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=state_dir)
     try:
@@ -278,6 +415,12 @@ def save_state(symbol, state_dict):
     """
     symbol = symbol.upper()
     all_states = _read_all_states()
+    # 덮어쓰기 **전에** 기존 파일의 계좌/네임스페이스를 검증합니다. 같은 종목 레코드를
+    # 새 가드로 교체하면 사후 검증에서는 옛 레코드가 보이지 않기 때문입니다.
+    _assert_save_namespace(all_states)
+    # 입력 가드도 검증합니다 — 기존 파일 검사만으로는 입력 dict 의 다른 계좌
+    # 가드가 현재 가드로 덮어써지는 세탁을 막을 수 없습니다.
+    _assert_input_guard(symbol, state_dict, all_states)
     all_states[symbol] = _state_record(state_dict)
     _write_all_states_atomic(all_states)
     _print_saved(symbol, all_states[symbol])
@@ -294,6 +437,10 @@ def save_states(updates):
         updates (dict): {종목코드: state_dict}
     """
     all_states = _read_all_states()
+    # 여러 종목 저장도 기존 파일 전체를 먼저 검증합니다 (save_state 와 같은 이유).
+    _assert_save_namespace(all_states)
+    for sym, st in updates.items():
+        _assert_input_guard(str(sym).upper(), st, all_states)
     records = {str(sym).upper(): _state_record(st) for sym, st in updates.items()}
     all_states.update(records)
     _write_all_states_atomic(all_states)

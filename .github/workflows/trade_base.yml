@@ -1,5 +1,12 @@
 name: Reusable 무한매수법 베이스
 
+# NHPlug Demo state epoch (NHPLUG_STATE_EPOCH):
+#  - 캐시 키/복원 접두사는 설정된 epoch 로만 파생됩니다 (state-v<epoch>-nhplug-demo-*).
+#  - 미설정/빈 값/형식 오류면 캐시 복원·봇 실행·API 호출 전에 fail-closed 로 중단합니다.
+#  - 이 변경을 병합하는 것만으로는 활성화되지 않습니다. 활성화는 사용자가 Environment
+#    변수 NHPLUG_STATE_EPOCH 를 설정하고 새 자격증명을 승인하는 별도 절차입니다.
+#  - 다른 브로커와 NHPlug real LIVE 는 epoch 로직의 영향을 받지 않습니다.
+
 on:
   workflow_call:
     inputs:
@@ -358,20 +365,43 @@ jobs:
               ;;
           esac
 
+      # NHPlug Demo 는 **명시적 epoch(NHPLUG_STATE_EPOCH)** 없이는 어떤 캐시도
+      # 복원하지 않습니다. 이 검증은 복원 단계 **앞**에서 실행되므로, epoch 미설정/
+      # 빈 값/형식 오류면 캐시 복원·봇 실행·API 호출 전에 즉시 중단됩니다.
+      # 병합만으로는 활성화되지 않습니다 — 활성화는 사용자가 Environment 변수
+      # NHPLUG_STATE_EPOCH 를 설정하고 새 자격증명을 승인하는 별도 절차입니다.
+      - name: NHPlug Demo state epoch 검증
+        if: ${{ inputs.broker == 'nhplug' && inputs.broker_mode == 'demo' }}
+        env:
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+        run: |
+          set -euo pipefail
+          epoch="${NHPLUG_STATE_EPOCH:-}"
+          if [[ ! "$epoch" =~ ^[1-9][0-9]?$ ]]; then
+            echo "::error::NHPlug Demo 는 NHPLUG_STATE_EPOCH(1~99 정수)가 필요합니다. 미설정/빈 값/형식 오류는 캐시 복원·API 호출 전에 중단합니다 (병합만으로는 활성화되지 않음)."
+            exit 1
+          fi
+          echo "NHPlug Demo state epoch 확인: v${epoch}"
+
       - name: state 캐시 복원
         # 이전 실행에서 저장한 .state.json을 불러옵니다.
         # T값, 사이클 시작일, 복리 시드 등 API로 복구할 수 없는 정보가 담겨 있습니다.
-        # 캐시 키: state-{broker}-{mode}-{run_id}
+        # 캐시 키:
+        #   - NHPlug Demo: state-v{NHPLUG_STATE_EPOCH}-nhplug-demo-{run_id}  ← 네임스페이스가 브로커보다 **앞**
+        #   - 그 외:       state-{broker}-{mode}-{run_id} (기존 형식 그대로)
+        # NHPlug Demo 의 restore-keys 는 **설정된 epoch 접두사 하나만** 사용합니다
+        # (옛 state-nhplug-demo- 나 다른 epoch 접두사는 넣지 않습니다).
+        # 뒤에 덧붙이면 옛 접두사가 그대로 매칭되어 계좌가 섞이므로 "브로커 앞"에 둡니다.
+        # (Environment/secrets 분리만으로는 캐시 매칭을 막을 수 없습니다.)
         # 하위호환: KIS 브로커에 한해 기존 state-{mode}-* 캐시도 복원 (KIS 단일 브로커 시절)
-        # 주의: 비-KIS 브로커는 KIS state를 물려받지 않도록 KIS 전용 폴백 사용
         id: state-cache-restore
         uses: actions/cache/restore@v4
         with:
           path: .state.json
-          key: state-${{ inputs.broker }}-${{ inputs.broker_mode }}-${{ github.run_id }}
+          key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
           restore-keys: |
-            state-${{ inputs.broker }}-${{ inputs.broker_mode }}-
-            ${{ inputs.broker == 'kis' && format('state-{0}-', inputs.broker_mode) || '_no-legacy_' }}
+            ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-', vars.NHPLUG_STATE_EPOCH) || format('state-{0}-{1}-', inputs.broker, inputs.broker_mode) }}
+            ${{ (inputs.broker == 'kis') && format('state-{0}-', inputs.broker_mode) || '_no-legacy_' }}
 
       # 외부 입력(trade_mode / vars.TRADE_MODE / broker_mode / broker / symbols)은 dispatch payload 등 외부에서 올 수
       # 있으므로 셸 스크립트에 `${{ }}` 로 직접 끼워 넣지 않고 env 로만 전달합니다 (셸 주입·출력 주입 방지).
@@ -537,6 +567,9 @@ jobs:
           NHPLUG_ACCT_NO: ${{ secrets.NHPLUG_ACCT_NO }}
           # 계좌 유형 (01:실전, 03:모의) — 비어 있으면 봇이 BROKER_MODE 로 기본값을 정합니다.
           NHPLUG_ACCT_TYPE: ${{ vars.NHPLUG_ACCT_TYPE }}
+          # NHPlug Demo state epoch — NHPlug Demo 에서만 필수 (미설정/형식 오류는 fail-closed).
+          # 병합만으로는 활성화되지 않으며, 사용자가 이 변수+새 자격증명을 승인해야 합니다.
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
 
           # 메리츠 인증정보 (environment에서 주입 — broker=meritz 일 때만 값이 있음)
           # 계좌번호 불필요, BASE_URL/MAC_ADDRESS는 vars로 주입 (비밀 아님)
@@ -1255,7 +1288,8 @@ jobs:
         if: ${{ always() && (steps.resolve.outputs.trade_mode == 'LIVE' || steps.resolve.outputs.trade_mode == 'REPAIR') && steps.bot.outcome != 'skipped' && steps.bot.outputs.state_may_change != 'false' }}
         with:
           path: .state.json
-          key: state-${{ inputs.broker }}-${{ inputs.broker_mode }}-${{ github.run_id }}
+          # 복원과 같은 네임스페이스 규칙 — NHPlug Demo 는 state-v{NHPLUG_STATE_EPOCH}-nhplug-demo-*.
+          key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
 
       - name: state 캐시 저장 생략 안내
         if: ${{ always() && !((steps.resolve.outputs.trade_mode == 'LIVE' || steps.resolve.outputs.trade_mode == 'REPAIR') && steps.bot.outcome != 'skipped' && steps.bot.outputs.state_may_change != 'false') }}
