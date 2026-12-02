@@ -22,6 +22,10 @@ wheels/
 .state.json.bak*
 .state.json.*.bak
 
+# NHPlug Demo 예상 만료 북키핑 (계좌 HMAC 지문·가입일, 런타임 로컬)
+.nhplug_expiry.json
+.nhplug_expiry.json.tmp
+
 # 런처 잠금 파일 (런타임 생성물)
 .run.lock
 

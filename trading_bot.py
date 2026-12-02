@@ -153,6 +153,47 @@ def notify_account_fault_once(error, context=""):
     return True
 
 
+def _nhplug_expiry_bookkeeping_persisted() -> bool:
+    """현재 실행이 예상 만료 북키핑을 영속(캐시 저장)하는지 판단합니다.
+
+    `trade_base.yml` 의 `state 캐시 저장` 가드와 같은 조건을 씁니다 — 실제 확정
+    모드가 LIVE/REPAIR 이고 봇이 실행됐을 때만 저장합니다. 이 함수는 봇 실행
+    중에 불리므로 '봇 실행/state_may_change' 조건은 이미 충족된 것으로 봅니다.
+    VERIFY 는 읽기 전용 검증 단계라 북키핑을 저장하지 않습니다.
+    """
+    mode = str(TRADE_MODE or "").strip().upper()
+    if mode not in ("LIVE", "REPAIR"):
+        return False
+    phase = str(os.getenv("RUN_PHASE", "") or "").strip().upper()
+    return phase != "VERIFY"
+
+
+def _maybe_check_nhplug_expiry(context="startup"):
+    """NHPlug Demo **예상** 만료 점검 (읽기 전용·거래 비차단).
+
+    DRY/진단/VERIFY/LIVE 어느 진입점에서도 `_main_locked` 시작 시 함께 실행해,
+    스케줄러가 일부 실행을 건너뛰어도 다음 실행에서 점검이 이어지게 합니다.
+    이 훅은 **현재 실행 브로커와 무관하게** 불리며, 점검 모듈이 저장된 북키핑만
+    읽어 평가합니다(NHPlug API/계좌 조회 없음). 그래서 NHPlug 슬롯이 일시정지돼도
+    KIS/Kiwoom 등 다른 브로커의 일일 실행이 만료 알림을 이어받으며, 별도
+    cron/워크플로/스케줄러를 추가할 필요가 없습니다. 실패해도 거래·state·주문에는
+    영향을 주지 않습니다 (경고만 출력).
+    """
+    try:
+        import nhplug_expiry
+
+        nhplug_expiry.check_and_alert_expiry(
+            notify_func=notify,
+            context=context,
+            persist=_nhplug_expiry_bookkeeping_persisted(),
+        )
+    except Exception as error:  # noqa: BLE001 - 점검 실패가 거래를 막으면 안 됨
+        print(
+            f"[NHPLUG 만료] 예상 만료 점검을 건너뜁니다 "
+            f"({type(error).__name__}) — 거래에는 영향 없음"
+        )
+
+
 def _assert_nhplug_demo_account_ready(broker):
     """NHPlug Demo LIVE 전용 계좌 사전검증 (다른 브로커/Real 은 no-op).
 
@@ -3989,6 +4030,9 @@ def _main_locked():
     # 반드시 잠금 안에서 실행합니다 (fail-closed).
     try:
         with global_lock():
+            # 예상 만료 점검은 진단/DRY/VERIFY/LIVE 모두에서 실행합니다.
+            # 실제 계좌 유효성(N2ACCTINFO)과 분리된 내부 추정 알림이며 거래를 막지 않습니다.
+            _maybe_check_nhplug_expiry(context="startup")
             _dispatch_handled = _run_mode_dispatch()
     finally:
         flush_odno_ledger()
