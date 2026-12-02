@@ -126,8 +126,15 @@ def get_access_token(
             network_retry_count += 1
             if network_retry_count <= MAX_RETRIES:
                 wait = min(30, 2 ** network_retry_count) * random.uniform(0.75, 1.25)
-                print(f"⏳ NHPLUG 토큰 발급 타임아웃: {str(e)[:60]}...")
+                print(
+                    "⏳ NHPLUG 토큰 발급 타임아웃 "
+                    f"({type(e).__name__}) — 재시도..."
+                )
                 print(f"   {wait:.1f}초 후 재시도... ({network_retry_count}/{MAX_RETRIES})")
                 time.sleep(wait)
                 continue
-            raise AuthError(f"NHPLUG 토큰 발급 실패 (네트워크): {str(e)}")
+            # 원 예외 문자열에는 URL/토큰이 섞일 수 있으므로 정제된 문구만 남깁니다.
+            raise AuthError(
+                "NHPLUG 토큰 발급 실패 (네트워크, "
+                f"{type(e).__name__}) — 연결/응답 상태를 확인하세요."
+            ) from None

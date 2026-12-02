@@ -142,6 +142,26 @@ _ACCOUNT_MESSAGE_HINTS = ("계좌", "acct", "account")
 # 실제 요청 바디의 계좌번호를 다시 쓰지 않습니다.
 _ACCOUNT_NUMBER_STRIP_RE = re.compile(r"[\s-]+")
 
+# 계좌 사전검증 **성공**만 프로세스 수준으로 메모이즈합니다. 실패는 캐시하지
+# 않으므로 같은 프로세스라도 다음 호출에서 다시 검증합니다 (일시 장애를 성공으로
+# 고정하지 않기 위함). 복수 broker 인스턴스/종목이 같은 계좌를 반복 검사해도
+# `/n2/acctinfo` 조회는 프로세스당 1회를 넘지 않습니다.
+_ACCOUNT_VALIDATION_OK: set[tuple[str, str, str]] = set()
+
+
+def _reset_account_validation_cache_for_tests():
+    """테스트에서 프로세스 성공 캐시를 초기화합니다 (운영 코드는 호출하지 않음)."""
+    _ACCOUNT_VALIDATION_OK.clear()
+
+
+def _account_validation_key(mode, acct_type, account_no) -> tuple[str, str, str]:
+    """프로세스 성공 캐시 키 — 계좌가 바뀌면 재검증하도록 식별자만 담습니다."""
+    return (
+        str(mode or "").strip().lower(),
+        str(acct_type or "").strip().zfill(2),
+        _normalize_account_number(account_no),
+    )
+
 
 def _normalize_account_number(value) -> str:
     return _ACCOUNT_NUMBER_STRIP_RE.sub("", str(value or "")).strip()
@@ -170,8 +190,14 @@ def _account_fault_reason(code, *messages) -> str:
     return "expired" if expired else "unavailable"
 
 
-def _raise_account_fault(code, status, source, *messages):
-    """계좌 계열 오류를 정제된 AccountFaultError 로 올립니다 (비밀값 미포함)."""
+def _raise_account_fault(code, status, source, *messages, broker_mode=""):
+    """계좌 계열 오류를 정제된 AccountFaultError 로 올립니다 (비밀값 미포함).
+
+    **NHPlug Demo 전용 분류**입니다. Real/타 모드에서는 기존 오류 분류(HTTP/
+    메시지 봉투)를 그대로 유지하기 위해 아무것도 하지 않습니다.
+    """
+    if str(broker_mode or "").strip().lower() != "demo":
+        return
     reason = _account_fault_reason(code, *messages)
     if not reason:
         return
@@ -227,6 +253,14 @@ def _sanitize_error_text(value, limit: int = _HTTP_ERROR_TEXT_LIMIT) -> str:
     if not text:
         return ""
     return _mask_sensitive_error_text(text)[:limit]
+
+
+def _network_error_message(error) -> str:
+    """네트워크 재시도 로그/최종 예외용 고정 문구 — 원문 URL/토큰을 담지 않습니다."""
+    return (
+        f"NHPLUG 네트워크 오류 ({type(error).__name__}) — "
+        "연결/응답 상태를 확인한 뒤 다시 실행하세요."
+    )
 
 
 def _http_error_allowlist(data):
@@ -406,11 +440,21 @@ class NHPlugBroker(Broker):
           - 일치한 행의 `acct_type` 이 `"03"`(모의투자)
 
         실패는 전부 `AccountFaultError`(retryable=False)로 fail-closed 입니다.
-        성공만 인스턴스에 메모이즈하며, 실패는 캐시하지 않습니다. 따라서 같은
-        프로세스(=같은 broker 인스턴스)에서 validate_account 를 반복 호출해도
-        성공 후에는 계좌 조회가 **최대 1회**만 발생합니다.
+        성공만 인스턴스/프로세스에 메모이즈하며, 실패는 캐시하지 않습니다.
+        따라서 같은 프로세스에서 복수 인스턴스/종목이 같은 계좌를 검증해도
+        성공 후에는 계좌 조회가 **프로세스당 1회**만 발생하고, 실패는 다음
+        호출에서 다시 검증됩니다. Real 모드에서는 no-op(성공)입니다.
         """
+        if str(getattr(self, "_mode", "") or "").strip().lower() != "demo":
+            # precheck/분류는 Demo 전용 — Real 의 기존 동작·호출 횟수를 바꾸지 않습니다.
+            return True
         if getattr(self, "_account_validation_ok", False):
+            return True
+        cache_key = _account_validation_key(
+            self._mode, getattr(self, "_acct_type", ""), getattr(self, "_account_no", "")
+        )
+        if cache_key in _ACCOUNT_VALIDATION_OK:
+            self._account_validation_ok = True
             return True
 
         self._account_inquiry_count = int(
@@ -516,6 +560,7 @@ class NHPlugBroker(Broker):
             )
 
         self._account_validation_ok = True
+        _ACCOUNT_VALIDATION_OK.add(cache_key)
         print("[계좌 확인] NHPlug Demo 계좌 바인딩 확인 완료 (acct_type=03)")
         return True
 
@@ -681,6 +726,7 @@ class NHPlugBroker(Broker):
                             getattr(resp, "status_code", None),
                             source,
                             *[value for _name, value in fields],
+                            broker_mode=getattr(self, "_mode", ""),
                         )
                         raise NHPlugHTTPError(
                             _format_http_error(resp, source, detail_code, fields),
@@ -723,6 +769,7 @@ class NHPlugBroker(Broker):
                             "message",
                             usr_msg,
                             dvlp_msg,
+                            broker_mode=getattr(self, "_mode", ""),
                         )
                         safe_dvlp = _sanitize_error_text(dvlp_msg)
                         detail = f" [{safe_dvlp}]" if safe_dvlp else ""
@@ -748,6 +795,7 @@ class NHPlugBroker(Broker):
                             getattr(resp, "status_code", None),
                             "rsp_cd",
                             rsp_msg,
+                            broker_mode=getattr(self, "_mode", ""),
                         )
                         raise BrokerError(
                             (
@@ -762,16 +810,22 @@ class NHPlugBroker(Broker):
                 raise BrokerError("API 호출 실패: 초당 호출 제한 재시도 초과")
 
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                # 원 예외 문자열에는 URL/토큰이 섞일 수 있으므로 로그와 최종
+                # 예외 모두 고정 문구(타입명만)로 정제합니다 (체인 비노출).
+                safe_network_error = _network_error_message(e)
                 if not retry_network:
-                    raise
+                    raise type(e)(safe_network_error) from None
                 network_retry_count += 1
                 if network_retry_count <= MAX_RETRIES:
                     wait = min(30, 2 ** network_retry_count) * random.uniform(0.75, 1.25)
-                    print(f"⏳ 타임아웃/연결 오류 발생: {str(e)[:60]}...")
+                    print(
+                        "⏳ 타임아웃/연결 오류 발생 "
+                        f"({type(e).__name__}) — 재시도합니다..."
+                    )
                     print(f"   {wait:.1f}초 후 재시도합니다... ({network_retry_count}/{MAX_RETRIES})")
                     time.sleep(wait)
                     continue
-                raise
+                raise type(e)(safe_network_error) from None
 
         # 도달 불가능 — 루프는 항상 return 또는 raise로 종료
         raise BrokerError("API 호출 실패: 재시도 한도 초과")

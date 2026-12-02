@@ -3731,8 +3731,10 @@ def _dispatch_pipeline_phase_locked(run_phase, broker):
                         notify_account_fault_once(
                             auto_error, context=f"[AUTO_EXECUTE] {plan.symbol}"
                         )
-                    else:
-                        notify(f"🚫 {msg}", urgent=True)
+                        # 계좌 오류는 종목 단위가 아니라 실행 전체를 중단합니다.
+                        # (다음 종목의 place_order 0건 보장)
+                        raise
+                    notify(f"🚫 {msg}", urgent=True)
                     failures += 1
                 else:
                     failed = int((result or {}).get("failed", 0))
@@ -3756,6 +3758,9 @@ def _dispatch_pipeline_phase_locked(run_phase, broker):
                     notify_account_fault_once(
                         error, context=f"[PREVIEW] {symbol_config['symbol']}"
                     )
+                    # 계좌 오류는 종목 단위가 아니라 실행 전체를 중단합니다.
+                    # (다음 종목의 계획 생성·place_order 0건 보장)
+                    raise
                 print(f"[PREVIEW] {symbol_config['symbol']} 실패: {error}")
                 failures += 1
         return failures
@@ -4017,6 +4022,10 @@ def _main_locked():
         try:
             # NHPlug Demo LIVE 는 VERIFY 에서도 계좌 바인딩을 먼저 확인합니다
             # (state/근거를 읽기 전에 fail-closed).
+            # 여기서 AccountFaultError 가 나면 이 블록 밖으로 그대로 전파되어
+            # 프로세스가 0이 아닌 코드로 종료됩니다 (swallow/VERIFY 오판 없음).
+            # 전용 urgent 알림은 후속 과제로 남깁니다 — 현재는 상태/근거를 읽지
+            # 않고 실패하므로 장애가 누락되지 않습니다.
             _assert_nhplug_demo_account_ready(verify_broker)
             with global_lock():
                 sys.exit(_run_verify_phase(broker=verify_broker))

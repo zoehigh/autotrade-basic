@@ -40,6 +40,14 @@ from broker.base import (
 from broker.nhplug.adapter import NHPlugBroker
 
 
+@pytest.fixture(autouse=True)
+def _reset_nhplug_account_validation_cache():
+    """프로세스 성공 캐시를 테스트마다 격리합니다 (실패 캐시 금지 계약 포함)."""
+    adapter_mod._reset_account_validation_cache_for_tests()
+    yield
+    adapter_mod._reset_account_validation_cache_for_tests()
+
+
 class _HTTPResp:
     def __init__(self, data=None, status=200, headers=None):
         self._data = data
@@ -126,6 +134,35 @@ def test_normalized_account_compare_accepts_hyphen_and_space_without_rewriting_r
     assert broker._session.calls[0]["body"] == {"Input_0": {}}
 
 
+def test_success_is_reused_across_instances_in_same_process():
+    first = _broker([_ok([{"acct_no": "12345678901", "acct_type": "03"}])])
+    second = _broker([])  # 응답을 준비하지 않음 — 호출되면 AssertionError
+
+    assert first.validate_account() is True
+    assert first.account_inquiry_count == 1
+    assert second.validate_account() is True
+    # 프로세스 성공 캐시로 두 번째 인스턴스는 acctinfo 를 다시 조회하지 않습니다.
+    assert second.account_inquiry_count == 0
+    assert second._session.calls == []
+
+
+def test_failure_is_not_cached_and_revalidates_on_next_call():
+    broker = _broker([
+        _ok([{"acct_no": "99999999999", "acct_type": "03"}]),
+        _ok([{"acct_no": "12345678901", "acct_type": "03"}]),
+    ])
+
+    with pytest.raises(AccountFaultError) as excinfo:
+        broker.validate_account()
+    assert excinfo.value.reason == "new_account_mismatch"
+    assert broker.account_inquiry_count == 1
+
+    # 실패는 프로세스 캐시에 남지 않으므로 다음 호출은 다시 검증합니다.
+    assert broker.validate_account() is True
+    assert broker.account_inquiry_count == 2
+    assert len(broker._session.calls) == 2
+
+
 # ── 2. fail-closed 사유 구분 ─────────────────────────────────────────
 
 def test_real_only_list_fails_with_type_mismatch():
@@ -136,6 +173,31 @@ def test_real_only_list_fails_with_type_mismatch():
     assert error.reason == "type_mismatch"
     assert error.retryable is False
     assert "계좌" in str(error)
+
+
+def test_real_mode_keeps_existing_classification_and_precheck_noop():
+    # Real 은 계좌 오류 전용 분류/사전검증 대상이 아닙니다 (기존 BrokerError 유지).
+    broker = _broker([
+        _HTTPResp(
+            {
+                "message": {
+                    "msg_code": "IGW40018",
+                    "usr_msg": "토큰정보에 발급된 계좌정보가 존재하지 않습니다.",
+                }
+            },
+            status=400,
+        )
+    ])
+    broker._mode = "real"
+    with pytest.raises(BrokerError) as excinfo:
+        broker._request_with_rate_retry("/x", {}, "SECRET_TOKEN")
+    assert not isinstance(excinfo.value, AccountFaultError)
+
+    no_api = _broker([])
+    no_api._mode = "real"
+    assert no_api.validate_account() is True
+    assert no_api._session.calls == []
+    assert no_api.account_inquiry_count == 0
 
 
 def test_new_account_mismatch_is_distinct_from_not_registered():
@@ -262,6 +324,75 @@ def test_network_error_fails_closed_as_transient(monkeypatch):
     with pytest.raises(AccountFaultError) as excinfo:
         broker.validate_account()
     assert excinfo.value.reason == "transient_network"
+
+
+def test_network_retry_log_and_final_traceback_do_not_leak_secret(monkeypatch, capsys):
+    monkeypatch.setattr(adapter_mod.time, "sleep", lambda *_a, **_k: None)
+    secret = "SECRET_NETWORK_TOKEN_VALUE"
+    raw_error = requests.exceptions.ConnectionError(
+        f"failed https://api.nhplug.com:8443/secret?token={secret}"
+    )
+    broker = _broker([raw_error] * 4)
+
+    with pytest.raises(requests.exceptions.ConnectionError) as excinfo:
+        broker._request_with_rate_retry("/x", {"token": secret}, secret)
+
+    out = capsys.readouterr().out
+    tb_text = "".join(traceback.format_exception(excinfo.value))
+    for leaked in (secret, "api.nhplug.com", "token="):
+        assert leaked not in out
+        assert leaked not in str(excinfo.value)
+        assert leaked not in tb_text
+    assert "타임아웃/연결 오류" in out
+    # 재시도 횟수/조건은 그대로: 최초 1회 + 3회 재시도.
+    assert len(broker._session.calls) == 4
+
+
+def test_order_network_error_is_sanitized_without_retry(monkeypatch):
+    monkeypatch.setattr(adapter_mod.time, "sleep", lambda *_a, **_k: None)
+    secret = "SECRET_ORDER_TOKEN"
+    broker = _broker([
+        requests.exceptions.Timeout(f"timeout https://api.nhplug.com?token={secret}")
+    ])
+
+    with pytest.raises(requests.exceptions.Timeout) as excinfo:
+        broker._request_with_rate_retry("/x", {}, secret, retry_network=False)
+
+    text = str(excinfo.value)
+    tb_text = "".join(traceback.format_exception(excinfo.value))
+    assert secret not in text and secret not in tb_text
+    assert "api.nhplug.com" not in text and "api.nhplug.com" not in tb_text
+    # 주문 경로는 재시도하지 않습니다 (기존 조건 불변).
+    assert len(broker._session.calls) == 1
+
+
+def test_token_network_retry_does_not_leak_secret(monkeypatch, capsys):
+    """계좌 사전검증의 토큰 발급 경로도 원문 URL/토큰을 로그·예외에 남기지 않습니다."""
+    from broker.nhplug import auth as nhplug_auth
+
+    monkeypatch.setattr(nhplug_auth.time, "sleep", lambda *_a, **_k: None)
+    secret = "SECRET_AUTH_TOKEN_VALUE"
+
+    class _Session:
+        def post(self, *_args, **_kwargs):
+            raise requests.exceptions.ConnectionError(
+                f"failed https://api.nhplug.com:8443/oauth2/token?token={secret}"
+            )
+
+    nhplug_auth._cached_token = None
+    nhplug_auth._token_expires_at = 0.0
+    with pytest.raises(nhplug_auth.AuthError) as excinfo:
+        nhplug_auth.get_access_token(
+            "https://api.nhplug.com:8443", "appkey", "appsecret", session=_Session()
+        )
+
+    out = capsys.readouterr().out
+    tb_text = "".join(traceback.format_exception(excinfo.value))
+    for leaked in (secret, "api.nhplug.com", "token="):
+        assert leaked not in out
+        assert leaked not in str(excinfo.value)
+        assert leaked not in tb_text
+    assert "토큰 발급 타임아웃" in out
 
 
 # ── 4. 마스킹: 계좌/토큰/URL/원문 body 미노출 ─────────────────────────
@@ -507,3 +638,140 @@ def test_precheck_only_runs_for_nhplug_demo_live(monkeypatch):
         before = spy.calls
         trading_bot._assert_nhplug_demo_account_ready(spy)
         assert spy.calls - before == expected
+
+
+# ── 7. P1-1: 계좌 오류는 실행 전체를 중단 (다음 종목 주문 0건) ──────────
+
+class _PlanStub:
+    def __init__(self, symbol):
+        self.symbol = symbol
+
+
+def test_preview_account_fault_aborts_remaining_symbols(monkeypatch, pipeline_io):
+    """PREVIEW 계획 생성 중 계좌 오류 → 디스패처가 재전파해 다음 종목을 처리하지 않는다."""
+    tb = pipeline_io["trading_bot"]
+    monkeypatch.setattr(tb, "AUTO_EXECUTE", False)
+    monkeypatch.setattr(
+        tb, "SYMBOLS", [_symbol_config("TQQQ"), _symbol_config("SOXL")]
+    )
+
+    previewed = []
+    ordered = []
+
+    def _preview(symbol_config, broker, plans_dir):
+        previewed.append(symbol_config["symbol"])
+        raise AccountFaultError("계좌 오류", code="IGW40018", reason="unavailable")
+
+    def _execute(approval_file, broker):
+        ordered.append(approval_file)
+        return {"failed": 0}
+
+    monkeypatch.setattr(tb, "_preview_symbol_plan", _preview)
+    monkeypatch.setattr(tb, "_execute_auto_approved_plan", _execute)
+
+    with pytest.raises(AccountFaultError):
+        tb._dispatch_pipeline_phase("PREVIEW", type("BrokerStub", (), {})())
+
+    assert previewed == ["TQQQ"], "첫 종목 오류 뒤 두 번째 종목 계획을 만들면 안 됩니다"
+    assert ordered == [], "두 번째 종목 주문이 실행되면 안 됩니다"
+    assert len(pipeline_io["notifications"]) == 1
+
+
+def test_preview_auto_execute_account_fault_aborts_remaining_symbols(
+    monkeypatch, pipeline_io
+):
+    """AUTO_EXECUTE 중 계좌 오류 → 디스패처가 재전파해 다음 종목 주문을 막는다."""
+    tb = pipeline_io["trading_bot"]
+    monkeypatch.setattr(tb, "AUTO_EXECUTE", True)
+    monkeypatch.setattr(
+        tb, "SYMBOLS", [_symbol_config("TQQQ"), _symbol_config("SOXL")]
+    )
+
+    previewed = []
+    executed = []
+    ordered = []
+
+    def _preview(symbol_config, broker, plans_dir):
+        symbol = symbol_config["symbol"]
+        previewed.append(symbol)
+        return _PlanStub(symbol), f"{symbol}.approval"
+
+    def _execute(approval_file, broker):
+        executed.append(approval_file)
+        if approval_file.startswith("TQQQ"):
+            raise AccountFaultError(
+                "계좌 오류", code="IGW40018", reason="unavailable"
+            )
+        ordered.append(approval_file)
+        return {"failed": 0}
+
+    monkeypatch.setattr(tb, "_preview_symbol_plan", _preview)
+    monkeypatch.setattr(tb, "_execute_auto_approved_plan", _execute)
+
+    with pytest.raises(AccountFaultError):
+        tb._dispatch_pipeline_phase("PREVIEW", type("BrokerStub", (), {})())
+
+    assert previewed == ["TQQQ"]
+    assert executed == ["TQQQ.approval"]
+    assert ordered == [], "두 번째 종목 주문이 실행되면 안 됩니다"
+    assert len(pipeline_io["notifications"]) == 1
+
+
+# ── 8. P2(c): VERIFY 사전검증 실패는 기존 경로로 누락 없이 전파 ─────────
+
+def test_verify_account_fault_propagates_before_verify_reads(monkeypatch, tmp_path):
+    """VERIFY 전용 urgent 는 후속 과제 — 현재도 예외가 전파되어 exit≠0 으로 실패한다."""
+    import trading_bot
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trading_bot, "TRADE_MODE", "LIVE")
+    monkeypatch.setattr(trading_bot, "BROKER", "nhplug")
+    monkeypatch.setattr(trading_bot, "BROKER_MODE", "demo")
+    monkeypatch.setenv("RUN_PHASE", "VERIFY")
+    monkeypatch.setenv("RUN_ID", "run-verify-precheck")
+    monkeypatch.setenv("RUN_LOCK_PATH", str(tmp_path / ".run.lock"))
+    monkeypatch.delenv("RUN_LOCK_HELD", raising=False)
+    monkeypatch.delenv("RUN_LOCK_FD", raising=False)
+    for name in (
+        "STATE_DIAGNOSTIC_ONLY",
+        "STATE_REPAIR_ONLY",
+        "STATE_CLEAR_FENCE_ONLY",
+        "STATE_REVERSE_AUDIT_ONLY",
+        "STATE_REVERSE_RECONCILE_ONLY",
+        "STATE_NET_INVESTED_REPAIR_ONLY",
+        "STATE_ASSUME_REVERSE_EXPIRY_ONLY",
+        "STATE_SET_CYCLE_START_ONLY",
+    ):
+        monkeypatch.setattr(trading_bot, name, False)
+
+    class _VerifyBroker:
+        def __init__(self):
+            self.closed = False
+
+        def validate_account(self):
+            raise AccountFaultError(
+                "계좌 오류", code="IGW40018", reason="unavailable"
+            )
+
+        def close(self):
+            self.closed = True
+
+    broker = _VerifyBroker()
+    monkeypatch.setattr(trading_bot, "create_broker", lambda: broker)
+    verify_calls = []
+    monkeypatch.setattr(
+        trading_bot,
+        "_run_verify_phase",
+        lambda broker=None: verify_calls.append(broker) or 0,
+    )
+    state_reads = []
+    monkeypatch.setattr(
+        trading_bot, "load_state", lambda symbol: state_reads.append(symbol) or {}
+    )
+
+    with pytest.raises(AccountFaultError):
+        trading_bot._main_locked()
+
+    assert verify_calls == [], "사전검증 실패 시 VERIFY 본문을 실행하면 안 됩니다"
+    assert state_reads == [], "사전검증 실패 시 state/근거를 읽으면 안 됩니다"
+    assert broker.closed is True

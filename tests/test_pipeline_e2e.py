@@ -30,6 +30,7 @@ import pipeline_execute
 import strategy
 import trading_bot
 from broker.base import (
+    AccountFaultError,
     OrderResult,
     ReadOnlyBroker,
     StockPrice,
@@ -305,6 +306,64 @@ class TestE2ETimeoutFence:
 
 
 # ── 시나리오 E: 승인 후 state 드리프트 → 실행 차단 ───────────────
+
+
+class TestE2EAccountFaultAbort:
+    def test_account_fault_on_first_order_stops_remaining_orders(
+        self, io, monkeypatch, tmp_path
+    ):
+        """첫 주문이 AccountFaultError 면 같은 승인 계획의 나머지 주문도 내지 않습니다."""
+        orders = [
+            {
+                "comment": "첫 주문",
+                "side": "BUY",
+                "quantity": 1,
+                "price": 50.0,
+                "order_type": "LIMIT",
+            },
+            {
+                "comment": "두 번째 주문",
+                "side": "BUY",
+                "quantity": 1,
+                "price": 50.0,
+                "order_type": "LIMIT",
+            },
+        ]
+
+        def _two_order_strategy(broker, **kwargs):
+            result = _fake_strategy(broker, **kwargs)
+            result["orders"] = deepcopy(orders)
+            return result
+
+        monkeypatch.setattr(trading_bot, "무한매수법_V4", _two_order_strategy)
+        state, _plan, path = _approve(tmp_path, orders=orders)
+        io["load"]("TQQQ", deepcopy(state))
+        broker = _e2e_broker()
+        broker.place_order.side_effect = [
+            AccountFaultError(
+                "계좌 오류", code="IGW40018", reason="unavailable"
+            ),
+            OrderResult(
+                order_id="0000000002",
+                order_time="20261026093000",
+                is_reservation=False,
+            ),
+        ]
+
+        with pytest.raises(AccountFaultError):
+            pipeline_execute.execute_approved_plan(
+                broker, str(path), now=_fixed_now()
+            )
+
+        assert broker.place_order.call_count == 1, (
+            "첫 주문 계좌 오류 뒤 같은 계획의 두 번째 주문을 실행하면 안 됩니다"
+        )
+        assert pipeline.load_approval(str(path))["consumed"] is True
+        fenced = next((s for s in io["saved"] if s.get("pending_order_intent")), None)
+        assert fenced is not None, "불확실한 주문은 fence 를 유지해야 합니다"
+        recovery = Path(str(path) + ".recovery.json")
+        assert recovery.exists()
+        assert '"outcome": "execution-failed"' in recovery.read_text(encoding="utf-8")
 
 
 class TestE2EStateDrift:
