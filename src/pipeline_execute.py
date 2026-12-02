@@ -816,6 +816,7 @@ def _execute_approved_plan(
                 reserved_orders = []
                 failed_orders = []
                 fatal_order_error = False
+                account_fault_error = None
 
                 for i, order in enumerate(orders, 1):
                     print(f"\n주문 {i}/{len(orders)} 실행: {order['comment']}")
@@ -1019,6 +1020,9 @@ def _execute_approved_plan(
                         break
                     except Exception as error:
                         print(f"✗ 주문 실패: {str(error)}")
+                        _account_fault_type = getattr(tb, "AccountFaultError", ())
+                        if _account_fault_type and isinstance(error, _account_fault_type):
+                            account_fault_error = error
                         if tb.TRADE_MODE == "LIVE":
                             fatal_order_error = True
                         failed_orders.append(
@@ -1034,7 +1038,20 @@ def _execute_approved_plan(
             에러: {str(error)}
             접수 여부: 불확실
             fence: 유지"""
-                        tb.notify(message, urgent=True)
+                        _account_fault_type = getattr(tb, "AccountFaultError", ())
+                        _account_notify = getattr(
+                            tb, "notify_account_fault_once", None
+                        )
+                        if (
+                            _account_fault_type
+                            and isinstance(error, _account_fault_type)
+                            and callable(_account_notify)
+                        ):
+                            # 계좌 오류는 전용 urgent 알림(프로세스당 1회)으로 보냅니다.
+                            # 접수 여부가 불확실하므로 fence 는 유지합니다.
+                            _account_notify(error, context=f"{symbol} 주문")
+                        else:
+                            tb.notify(message, urgent=True)
                         if isinstance(error, tb.GlobalScopedError):
                             # 공통 장애(상태 저장 실패)는 전체 실행을 중단합니다.
                             raise
@@ -1044,6 +1061,11 @@ def _execute_approved_plan(
                         if fatal_order_error:
                             break
                         continue
+
+                if account_fault_error is not None:
+                    # 계좌 오류는 종목 단위가 아니라 실행 전체를 fail-closed 로 중단합니다.
+                    # fence 는 유지하며, 호출측이 전용 urgent 알림(1회)으로 처리합니다.
+                    raise account_fault_error
 
                 if fatal_order_error:
                     raise tb.SymbolScopedError(

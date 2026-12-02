@@ -33,6 +33,7 @@ from broker.base import (
     OrderResult,
     BrokerError,
     AuthError,
+    AccountFaultError,
     OrderError,
     OrderNotAcceptedError,
 )
@@ -127,6 +128,73 @@ _SECRET_KEY_VALUE_RE = re.compile(
     """
 )
 _ACCOUNT_CANDIDATE_RE = re.compile(r"\b\d[\d-]{7,}\d\b")
+
+# 계좌 계열 오류 코드 — 공식 오류코드표(nhplug.com/testbed-howto) 기준.
+# IGW40018 = "토큰정보에 발급된 계좌정보가 존재하지 않습니다. 계좌번호(act_no)를
+# 확인해주세요." → 계좌 미바인딩이지 **만료가 아닙니다**.
+# 공식 표에 계좌 만료 전용 코드는 없으므로 `_ACCOUNT_EXPIRED_CODES` 는 비워 두고,
+# 만료 문구가 명시된 계좌 오류만 expired 로 분류합니다.
+_ACCOUNT_FAULT_CODES = {"IGW40018"}
+_ACCOUNT_EXPIRED_CODES: set[str] = set()
+_ACCOUNT_MESSAGE_HINTS = ("계좌", "acct", "account")
+
+# 계좌번호 비교용 정규화 — 하이픈/공백만 제거합니다. 표시/진단용이며
+# 실제 요청 바디의 계좌번호를 다시 쓰지 않습니다.
+_ACCOUNT_NUMBER_STRIP_RE = re.compile(r"[\s-]+")
+
+
+def _normalize_account_number(value) -> str:
+    return _ACCOUNT_NUMBER_STRIP_RE.sub("", str(value or "")).strip()
+
+
+def _account_fault_reason(code, *messages) -> str:
+    """오류 코드/문구가 계좌 계열이면 사유를, 아니면 "" 를 돌려줍니다.
+
+    코드 표에 명시된 IGW40018 외에도, 공식 문서가 추가 계좌 코드를 안내할 수
+    있으므로 메시지에 계좌 관련 문구가 있는 IGW/ACCT 계열 코드를 함께 인식합니다.
+    만료(expired)는 계좌 문맥에서 만료 문구가 **명시된** 경우에만 인정합니다.
+    """
+    normalized = str(code or "").strip().upper()
+    text = " ".join(str(m or "") for m in messages)
+    text_l = text.lower()
+    account_context = any(hint.lower() in text_l for hint in _ACCOUNT_MESSAGE_HINTS)
+    known = normalized in _ACCOUNT_FAULT_CODES
+    account_code = normalized.startswith("ACCT") or normalized.startswith("ACCOUNT")
+    if not (known or account_code or (account_context and normalized.startswith("IGW"))):
+        return ""
+    expired = normalized in _ACCOUNT_EXPIRED_CODES or (
+        account_context
+        and ("만료" in text or "expired" in text_l)
+        and normalized not in _ACCOUNT_FAULT_CODES
+    )
+    return "expired" if expired else "unavailable"
+
+
+def _raise_account_fault(code, status, source, *messages):
+    """계좌 계열 오류를 정제된 AccountFaultError 로 올립니다 (비밀값 미포함)."""
+    reason = _account_fault_reason(code, *messages)
+    if not reason:
+        return
+    safe_code = _sanitize_error_text(code, limit=64)
+    safe_status = str(status) if status is not None else "unknown"
+    details = [
+        _sanitize_error_text(message, limit=160)
+        for message in messages
+        if _sanitize_error_text(message, limit=160)
+    ]
+    text = (
+        f"NHPLUG 계좌 오류 (status={safe_status}, source={source or 'unknown'})"
+        + (f" [{safe_code}]" if safe_code else "")
+        + (": " + " | ".join(details) if details else "")
+        + " — 계좌번호(act_no)와 API 계좌 바인딩을 확인하세요."
+    )
+    raise AccountFaultError(
+        text[:_HTTP_ERROR_TEXT_LIMIT],
+        code=safe_code,
+        status=status,
+        source=source or "unknown",
+        reason=reason,
+    ) from None
 
 
 def _safe_error_text(value) -> str:
@@ -314,6 +382,151 @@ class NHPlugBroker(Broker):
             "NHPLUG 계좌번호를 설정해주세요."
         )
 
+    def _fetch_account_rows(self) -> list | None:
+        """공식 계좌 목록(/n2/acctinfo)을 조회해 dict 행 목록으로 돌려줍니다.
+
+        토큰은 기존 경로(`_get_token`, 캐시 포함)를 그대로 재사용합니다.
+        Output_0 은 객체/배열 어느 쪽도 허용합니다(공식 응답은 배열).
+        """
+        token = self._get_token()
+        data = self._request_with_rate_retry("/n2/acctinfo", {"Input_0": {}}, token)
+        output = self._extract_output(data, "Output_0")
+        if isinstance(output, dict):
+            return [output] if output else []
+        if isinstance(output, list):
+            return [row for row in output if isinstance(row, dict)]
+        return None
+
+    def validate_account(self) -> bool:
+        """NHPlug **모의투자(Demo)** 계좌 바인딩을 공식 계좌 목록으로 검증합니다.
+
+        조건(모두 만족해야 성공):
+          - 설정된 NHPLUG_ACCT_NO 가 `/n2/acctinfo` 의 `acct_no` 목록에 존재
+            (정확 일치 또는 하이픈/공백만 제거한 정규화 비교 — 요청값은 불변)
+          - 일치한 행의 `acct_type` 이 `"03"`(모의투자)
+
+        실패는 전부 `AccountFaultError`(retryable=False)로 fail-closed 입니다.
+        성공만 인스턴스에 메모이즈하며, 실패는 캐시하지 않습니다. 따라서 같은
+        프로세스(=같은 broker 인스턴스)에서 validate_account 를 반복 호출해도
+        성공 후에는 계좌 조회가 **최대 1회**만 발생합니다.
+        """
+        if getattr(self, "_account_validation_ok", False):
+            return True
+
+        self._account_inquiry_count = int(
+            getattr(self, "_account_inquiry_count", 0) or 0
+        ) + 1
+
+        configured = str(getattr(self, "_account_no", "") or "").strip()
+        if not configured:
+            raise AccountFaultError(
+                "NHPLUG 계좌 확인 실패 [not_registered]: NHPLUG_ACCT_NO 가 "
+                "설정되지 않았습니다 — 계좌 신규 발급/API 바인딩을 확인하세요.",
+                source="config",
+                reason="not_registered",
+            )
+
+        try:
+            rows = self._fetch_account_rows()
+        except AccountFaultError:
+            raise
+        except AuthError as error:
+            raise AccountFaultError(
+                "NHPLUG 계좌 확인 실패 [auth]: 계좌 목록 조회 인증에 실패했습니다 "
+                "— APP KEY/SECRET 과 계좌 바인딩을 확인하세요.",
+                source="auth",
+                reason="auth",
+            ) from None
+        except requests.exceptions.RequestException:
+            # 원 예외 메시지(URL 등)를 체인에 남기지 않습니다.
+            raise AccountFaultError(
+                "NHPLUG 계좌 확인 실패 [transient_network]: 계좌 목록 조회 중 "
+                "네트워크 오류가 발생했습니다 — 잠시 후 재실행하세요.",
+                source="network",
+                reason="transient_network",
+            ) from None
+        except BrokerError as error:
+            raise AccountFaultError(
+                f"NHPLUG 계좌 확인 실패 [http]: {error}",
+                code=getattr(error, "code", ""),
+                status=getattr(error, "status", None),
+                source=getattr(error, "source", "http"),
+                reason="http",
+            ) from None
+
+        if rows is None:
+            raise AccountFaultError(
+                "NHPLUG 계좌 확인 실패 [malformed]: 계좌 목록 응답에 Output_0 이 "
+                "없습니다 — 계좌 신규 발급/API 바인딩을 확인하세요.",
+                source="acctinfo",
+                reason="malformed",
+            )
+        if not rows:
+            raise AccountFaultError(
+                "NHPLUG 계좌 확인 실패 [not_registered]: 계좌 목록이 비어 있습니다 "
+                "— 계좌 신규 발급/API 바인딩을 확인하세요.",
+                source="acctinfo",
+                reason="not_registered",
+            )
+
+        target = _normalize_account_number(configured)
+        matched = None
+        saw_account = False
+        for row in rows:
+            raw_no = row.get("acct_no")
+            if raw_no is None or str(raw_no).strip() == "":
+                continue
+            saw_account = True
+            if _normalize_account_number(raw_no) == target:
+                matched = row
+                break
+        if not saw_account:
+            raise AccountFaultError(
+                "NHPLUG 계좌 확인 실패 [malformed]: 계좌 목록에 acct_no 가 없습니다 "
+                "— 계좌 신규 발급/API 바인딩을 확인하세요.",
+                source="acctinfo",
+                reason="malformed",
+            )
+
+        demo_rows = [
+            row
+            for row in rows
+            if str(row.get("acct_type", "") or "").strip().zfill(2) == "03"
+        ]
+        if matched is None:
+            reason = "new_account_mismatch" if demo_rows else "type_mismatch"
+            raise AccountFaultError(
+                (
+                    "NHPLUG 계좌 확인 실패 "
+                    f"[{reason}]: 설정된 계좌가 API 계좌 목록에 없습니다 "
+                    "— 계좌 신규 발급/API 바인딩을 확인하세요."
+                ),
+                source="acctinfo",
+                reason=reason,
+            )
+
+        matched_type = str(matched.get("acct_type", "") or "").strip().zfill(2)
+        if matched_type != "03":
+            raise AccountFaultError(
+                "NHPLUG 계좌 확인 실패 [type_mismatch]: 설정된 계좌가 모의투자"
+                "(acct_type=03) 계좌가 아닙니다 — 계좌 신규 발급/API 바인딩을 "
+                "확인하세요.",
+                source="acctinfo",
+                reason="type_mismatch",
+            )
+
+        self._account_validation_ok = True
+        print("[계좌 확인] NHPlug Demo 계좌 바인딩 확인 완료 (acct_type=03)")
+        return True
+
+    # 명시적인 별칭 — 호출측이 Demo 전용임을 드러내고 싶을 때 사용합니다.
+    validate_demo_account = validate_account
+
+    @property
+    def account_inquiry_count(self) -> int:
+        """테스트/관측용 — 이 인스턴스에서 계좌 목록을 조회한 횟수."""
+        return int(getattr(self, "_account_inquiry_count", 0) or 0)
+
     @staticmethod
     def _to_float(value, default: float = 0.0) -> float:
         """문자열/숫자 값을 float로 안전 변환합니다."""
@@ -463,6 +676,12 @@ class NHPlugBroker(Broker):
                             continue
                         # 원문 body/URL/헤더 대신 상태·오류코드·정제된 메시지만 보존합니다.
                         source, detail_code, fields = _http_error_allowlist(data)
+                        _raise_account_fault(
+                            detail_code,
+                            getattr(resp, "status_code", None),
+                            source,
+                            *[value for _name, value in fields],
+                        )
                         raise NHPlugHTTPError(
                             _format_http_error(resp, source, detail_code, fields),
                             status=getattr(resp, "status_code", None),
@@ -498,6 +717,13 @@ class NHPlugBroker(Broker):
                             print("⏳ NHPLUG rate-limit 감지, 재시도...")
                             time.sleep(self._rate_limit_wait)
                             continue
+                        _raise_account_fault(
+                            msg_code,
+                            getattr(resp, "status_code", None),
+                            "message",
+                            usr_msg,
+                            dvlp_msg,
+                        )
                         safe_dvlp = _sanitize_error_text(dvlp_msg)
                         detail = f" [{safe_dvlp}]" if safe_dvlp else ""
                         raise BrokerError(
@@ -517,6 +743,12 @@ class NHPlugBroker(Broker):
                             print("⏳ NHPLUG rate-limit 감지, 재시도...")
                             time.sleep(self._rate_limit_wait)
                             continue
+                        _raise_account_fault(
+                            rsp_cd,
+                            getattr(resp, "status_code", None),
+                            "rsp_cd",
+                            rsp_msg,
+                        )
                         raise BrokerError(
                             (
                                 f"NHPLUG API 오류 (status={resp.status_code}) "
@@ -943,6 +1175,9 @@ class NHPlugBroker(Broker):
             return self._probe_page1(symbol, dt, token, overrides)
         except NHPlugPagingError:
             raise
+        except AccountFaultError:
+            # 계좌 오류는 이력 완전성 오류(NHPlugPagingError)로 감싸지 않습니다.
+            raise
         except BrokerError as error:
             raise NHPlugPagingError(f"{symbol} {dt} 주문이력 조회 오류: {error} — 일부 이력만으로 진행하지 않습니다") from error
 
@@ -1093,6 +1328,10 @@ class NHPlugBroker(Broker):
                     output = self._collect_day_rows(symbol, dt, token)
                 except NHPlugPagingError:
                     # 하루치 이력을 완전하게 모으지 못한 날짜는 일부 데이터로 진행하지 않습니다 (Fail-Closed).
+                    raise
+                except AccountFaultError:
+                    # 계좌 바인딩 오류는 날짜별 이력 오류로 감싸지 않습니다 — 파이프라인이
+                    # `history_unavailable` 과 구분된 계좌 보류 사유로 처리해야 합니다.
                     raise
                 except BrokerError as e:
                     # 예전에는 날짜별 오류를 '건너뜀'으로 넘겼지만, 그러면 그 날짜의 체결이 이력에서 사라져
@@ -1335,6 +1574,10 @@ class NHPlugBroker(Broker):
                 is_reservation=False,
             )
 
+        except AccountFaultError:
+            # 계좌 오류는 재시도 불가한 fail-closed 신호입니다. OrderNotAcceptedError 로
+            # 강등하면 fence 가 해제되어 "주문 미접수"로 오인될 수 있으므로 그대로 올립니다.
+            raise
         except NHPlugHTTPError as e:
             # HTTP 오류 응답은 주문 접수 여부가 불확실할 수 있으므로 기존처럼 OrderError(fence 유지)로 래핑합니다.
             raise OrderError(f"주문 실행 실패: {str(e)}") from e

@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - POSIX 운영 환경 전제
 
 import config
 import account_namespace
+from broker.base import AccountFaultError
 from state import (
     _fill_amount,
     _has_unconfirmed_amount_fills,
@@ -66,6 +67,54 @@ def _tb():
     import trading_bot
 
     return trading_bot
+
+
+# 계좌 오류의 세부 사유 → 정산 보류 사유(halt_reason). `history_unavailable` 과
+# 분리해 운영자가 "이력 지연"과 "계좌 바인딩/만료"를 혼동하지 않게 합니다.
+_ACCOUNT_HALT_REASONS = {
+    "expired": "account_expired",
+    "new_account_mismatch": "account_new_account_mismatch",
+    "not_registered": "account_not_registered",
+    "type_mismatch": "account_type_mismatch",
+    "transient_network": "account_transient_network",
+    "auth": "account_auth_failed",
+    "malformed": "account_malformed",
+}
+
+
+def _account_halt_reason(error):
+    """AccountFaultError → halt_reason (IGW40018 등은 account_unavailable)."""
+    reason = str(getattr(error, "reason", "") or "").strip().lower()
+    return _ACCOUNT_HALT_REASONS.get(reason, "account_unavailable")
+
+
+def _notify_account_fault(tb, error, context=""):
+    """계좌 오류 urgent 알림 — 프로세스당 1회 dedupe, 발송 실패는 삼킵니다.
+
+    알림 발송이 실패해도 호출측은 계속 fail-closed 로 보류/중단해야 합니다.
+    """
+    helper = getattr(tb, "notify_account_fault_once", None)
+    if callable(helper):
+        try:
+            helper(error, context=context)
+        except Exception as notify_error:  # pragma: no cover - 알림은 거래를 막지 않음
+            print(
+                "[계좌 알림] 발송 중 예외 "
+                f"({type(notify_error).__name__}) — 거래 보류/중단은 유지합니다"
+            )
+        return
+    # 구버전 trading_bot 호환 — 계좌번호/토큰 없이 정제된 문구만 보냅니다.
+    try:
+        tb.notify(
+            f"[계좌] NHPLUG 계좌 오류로 거래를 보류했습니다{(' — ' + context) if context else ''}. "
+            "계좌번호 바인딩과 계좌 신규 발급 여부를 확인하세요.",
+            urgent=True,
+        )
+    except Exception as notify_error:  # pragma: no cover
+        print(
+            "[계좌 알림] 발송 중 예외 "
+            f"({type(notify_error).__name__}) — 거래 보류/중단은 유지합니다"
+        )
 
 
 def _namespace_context():
@@ -2799,6 +2848,9 @@ def _verify_history_settled(broker, state, symbol, exchange, history, history_da
             days=history_days,
             verbose=False,
         )
+    except AccountFaultError:
+        # 계좌 오류는 "이력 미정착"으로 뭉개지 않고 호출측이 계좌 보류로 처리합니다.
+        raise
     except Exception as error:
         # 브로커 사유는 자유 텍스트라 주문번호가 섞일 수 있습니다 (라벨 참조만 마스킹).
         return False, f"이력 재조회 실패: {_tb()._mask_odno_references(str(error))}"
@@ -2997,6 +3049,13 @@ def _settle_positions(
             days=history_days,
             verbose=(tb.TRADE_MODE == "DRY" or tb.ORDER_HISTORY_VERBOSE),
         )
+    except AccountFaultError as e:
+        # 계좌 바인딩/만료 오류는 이력 지연(history_unavailable)과 구분합니다.
+        # 저장·주문 없이 보류하고, 계좌 오류 urgent 알림은 프로세스당 1회만 보냅니다.
+        halt_reason = _account_halt_reason(e)
+        print(f"[보류] {symbol} NHPLUG 계좌 오류({halt_reason})로 정산을 보류합니다: {e}")
+        _notify_account_fault(tb, e, context=f"{symbol} SETTLE")
+        return _settled(halt_reason)
     except Exception as e:
         # 이력 조회 실패(타임아웃 등) → 정산 보류 (fail-closed).
         # 잔고 조회 실패(balance_unavailable)와 대칭: 저장 없이 보류하고
@@ -3063,9 +3122,18 @@ def _settle_positions(
         return _settled("post_settled_session_fills")
 
     # 지연 이력 정착성 확인 — 불안정하면 정산/저장을 보류합니다 (fail-closed).
-    history_ok, history_reason = _verify_history_settled(
-        broker, state, symbol, exchange, order_history, history_days
-    )
+    try:
+        history_ok, history_reason = _verify_history_settled(
+            broker, state, symbol, exchange, order_history, history_days
+        )
+    except AccountFaultError as e:
+        halt_reason = _account_halt_reason(e)
+        print(
+            f"[보류] {symbol} NHPLUG 계좌 오류({halt_reason})로 정산을 "
+            f"보류합니다: {e}"
+        )
+        _notify_account_fault(tb, e, context=f"{symbol} SETTLE")
+        return _settled(halt_reason)
     if not history_ok:
         print(f"[보류] {symbol} 주문 이력이 아직 정착되지 않았습니다: {history_reason}")
         return _settled("history_not_settled")
@@ -3078,6 +3146,15 @@ def _settle_positions(
         live_balance = broker.get_balance(symbol, exchange)
         live_qty = live_balance.quantity if live_balance else 0
         live_avg = live_balance.avg_price if live_balance else 0.0
+    except AccountFaultError as e:
+        # 계좌 오류는 잔고 조회 실패(balance_unavailable)와 구분해 보류합니다.
+        halt_reason = _account_halt_reason(e)
+        print(
+            f"[보류] {symbol} NHPLUG 계좌 오류({halt_reason})로 정산을 "
+            f"보류합니다: {e}"
+        )
+        _notify_account_fault(tb, e, context=f"{symbol} SETTLE")
+        return _settled(halt_reason)
     except Exception as e:
         # LS 모의투자 IGW40014 버그 우회: 예외 발생 시에도 보수적 T 유지
         if tb.LS_DEMO_BYPASS_BUGS:

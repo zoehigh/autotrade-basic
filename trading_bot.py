@@ -26,7 +26,13 @@ from zoneinfo import ZoneInfo
 
 from config import SYMBOLS, TRADE_MODE, COMMISSION_RATE, REINVEST, BROKER, BROKER_MODE, LS_DEMO_BYPASS_BUGS, ORDER_HISTORY_VERBOSE, REPAIR_ACTION
 from broker import create_broker, validate_run_phase
-from broker.base import Broker, OrderResult, OrderNotAcceptedError, ReadOnlyBroker
+from broker.base import (
+    AccountFaultError,
+    Broker,
+    OrderResult,
+    OrderNotAcceptedError,
+    ReadOnlyBroker,
+)
 from pipeline import (
     SettledState,
     _session_ymd,
@@ -79,6 +85,92 @@ class GlobalScopedError(RuntimeError):
     state 파일 저장 실패 등 모든 종목에 영향을 주는 공통 장애에 사용합니다.
     main()은 이 예외를 받으면 치명 에러로 처리해 전체 실행을 중단합니다.
     """
+
+
+# 계좌 오류 urgent 알림은 **실행(프로세스)당 1회**만 보냅니다. SETTLE/PREVIEW/
+# EXECUTE 나 여러 종목에서 같은 계좌 오류가 반복돼도 운영자 알림은 하나입니다.
+_ACCOUNT_FAULT_ALARM_SENT = False
+
+_ACCOUNT_REASON_LABELS = {
+    "expired": "계좌 만료",
+    "new_account_mismatch": "새 계좌/설정 계좌 불일치",
+    "not_registered": "계좌 미등록",
+    "type_mismatch": "계좌 구분(acct_type) 불일치",
+    "transient_network": "일시적 네트워크 오류",
+    "auth": "인증 실패",
+    "malformed": "계좌 목록 응답 형식 오류",
+    "http": "계좌 조회 HTTP 오류",
+    "unavailable": "계좌 사용 불가",
+}
+
+
+def _reset_account_fault_alarm_for_tests():
+    """테스트에서 프로세스 가드를 초기화합니다 (운영 코드는 호출하지 않음)."""
+    global _ACCOUNT_FAULT_ALARM_SENT
+    _ACCOUNT_FAULT_ALARM_SENT = False
+
+
+def _account_fault_alarm_text(error, context=""):
+    """계좌 오류 알림 본문 — 계좌번호/토큰/URL/원문 body 없이 코드·사유·조치만."""
+    reason = str(getattr(error, "reason", "") or "unavailable")
+    label = _ACCOUNT_REASON_LABELS.get(reason, "계좌 사용 불가")
+    code = str(getattr(error, "code", "") or "").strip()
+    source = str(getattr(error, "source", "") or "").strip()
+    status = getattr(error, "status", None)
+    where = f"{context} " if context else ""
+    detail = []
+    if code:
+        detail.append(f"브로커 코드: {code}")
+    if source or status is not None:
+        detail.append(
+            f"출처: {source or 'unknown'}"
+            + (f", status={status}" if status is not None else "")
+        )
+    detail_line = ("\n" + " | ".join(detail)) if detail else ""
+    return (
+        f"🚨 NHPLUG 계좌 오류 — {where}거래를 중단했습니다\n"
+        f"사유: {label}{detail_line}\n"
+        "조치: 계좌번호 바인딩(NHPLUG_ACCT_NO)과 API에 연결된 모의투자"
+        "(acct_type=03) 계좌를 확인하세요. 새 계좌를 발급했다면 새 계좌가 "
+        "토큰/API에 연결됐는지 확인하세요."
+    )
+
+
+def notify_account_fault_once(error, context=""):
+    """계좌 오류 urgent 알림 1회 발송. 발송 실패는 거래 fail-closed 를 막지 않습니다."""
+    global _ACCOUNT_FAULT_ALARM_SENT
+    if _ACCOUNT_FAULT_ALARM_SENT:
+        return False
+    # notify 가 예외를 던져도 중복 발송하지 않도록 먼저 표시합니다.
+    _ACCOUNT_FAULT_ALARM_SENT = True
+    try:
+        notify(_account_fault_alarm_text(error, context=context), urgent=True)
+    except Exception as notify_error:
+        print(
+            "[계좌 알림] urgent 발송 실패 "
+            f"({type(notify_error).__name__}) — 거래 보류/중단은 유지합니다"
+        )
+    return True
+
+
+def _assert_nhplug_demo_account_ready(broker):
+    """NHPlug Demo LIVE 전용 계좌 사전검증 (다른 브로커/Real 은 no-op).
+
+    `NHPlugBroker.__init__` 가 아니라 **LIVE 진입 직후, phase/run_one_symbol 이전**에
+    호출합니다. __init__ 은 DRY 에서도 실행되므로 거기서 API 를 부르면 DRY 미리보기/
+    테스트가 계좌 API 에 의존하게 되고, state 복원·phase 디스패치보다 늦게 검증하면
+    잘못된 계좌로 캐시/state/주문 단계가 시작될 수 있기 때문입니다.
+    """
+    if str(BROKER).strip().lower() != "nhplug":
+        return
+    if str(BROKER_MODE).strip().lower() != "demo":
+        return
+    if str(TRADE_MODE).strip().upper() != "LIVE":
+        return
+    validate = getattr(broker, "validate_account", None)
+    if not callable(validate):
+        return
+    validate()
 
 
 STATE_DIAGNOSTIC_ONLY = os.getenv("STATE_DIAGNOSTIC_ONLY", "").strip().lower() == "true"
@@ -3576,6 +3668,10 @@ def _dispatch_pipeline_phase_locked(run_phase, broker):
                 # 상태 파일 공통 장애 — 다른 종목을 계속 진행하면 안 됩니다.
                 raise
             except Exception as error:
+                if isinstance(error, AccountFaultError):
+                    notify_account_fault_once(
+                        error, context=f"[SETTLE] {symbol_config['symbol']}"
+                    )
                 report_entries.append(
                     {
                         "symbol": symbol_config["symbol"],
@@ -3631,7 +3727,12 @@ def _dispatch_pipeline_phase_locked(run_phase, broker):
                 except Exception as auto_error:
                     msg = f"[AUTO_BLOCKED] {plan.symbol} {str(auto_error)}"
                     print(msg)
-                    notify(f"🚫 {msg}", urgent=True)
+                    if isinstance(auto_error, AccountFaultError):
+                        notify_account_fault_once(
+                            auto_error, context=f"[AUTO_EXECUTE] {plan.symbol}"
+                        )
+                    else:
+                        notify(f"🚫 {msg}", urgent=True)
                     failures += 1
                 else:
                     failed = int((result or {}).get("failed", 0))
@@ -3651,6 +3752,10 @@ def _dispatch_pipeline_phase_locked(run_phase, broker):
             except GlobalScopedError:
                 raise
             except Exception as error:
+                if isinstance(error, AccountFaultError):
+                    notify_account_fault_once(
+                        error, context=f"[PREVIEW] {symbol_config['symbol']}"
+                    )
                 print(f"[PREVIEW] {symbol_config['symbol']} 실패: {error}")
                 failures += 1
         return failures
@@ -3910,6 +4015,9 @@ def _main_locked():
         # 파일을 다른 실행과 동시에 읽지 않도록 잠금 안에서 수행합니다.
         verify_broker = create_broker()
         try:
+            # NHPlug Demo LIVE 는 VERIFY 에서도 계좌 바인딩을 먼저 확인합니다
+            # (state/근거를 읽기 전에 fail-closed).
+            _assert_nhplug_demo_account_ready(verify_broker)
             with global_lock():
                 sys.exit(_run_verify_phase(broker=verify_broker))
         finally:
@@ -3917,6 +4025,10 @@ def _main_locked():
 
     broker = create_broker()
     try:
+        # NHPlug Demo LIVE 계좌 사전검증 — phase 디스패치/run_one_symbol/state 쓰기/
+        # 주문보다 먼저 실행합니다. 실패하면 AccountFaultError 로 fail-closed 중단.
+        _assert_nhplug_demo_account_ready(broker)
+
         # stdout 버퍼링 해제: GitHub Actions 또는 로컬에서 출력이 한꺼번에 나오지 않고
         # 줄 단위로 실시간 표시되도록 합니다. (PYTHONUNBUFFERED 환경변수와 동일한 효과)
         sys.stdout.reconfigure(line_buffering=True)
@@ -4014,6 +4126,10 @@ def _main_locked():
                 if result:
                     run_results.append(result)
 
+            except AccountFaultError:
+                # 계좌 오류는 실행 전체를 중단하고 바깥 전용 핸들러가 1회 알림합니다.
+                raise
+
             except GlobalScopedError:
                 # 공통 장애(상태 파일 저장 실패 등)는 전체 실행을 중단합니다.
                 raise
@@ -4088,6 +4204,21 @@ def _main_locked():
             sys.exit(1)
 
         print("\n프로그램을 정상적으로 종료합니다.")
+
+    except AccountFaultError as error:
+        # 계좌 오류는 전용 urgent 알림(프로세스당 1회)으로 알리고 fail-closed 종료합니다.
+        # 알림은 거래 중단을 막지 않으며, 본문에는 계좌/토큰/URL 원문이 없습니다.
+        print("\n" + "=" * 60)
+        print("✗ NHPLUG 계좌 오류로 실행을 중단합니다")
+        print("=" * 60)
+        print(f"에러: {error}")
+        notify_account_fault_once(error, context="LIVE preflight")
+        import traceback
+
+        print("\n[상세 에러 정보]")
+        print(_mask_odno_references(traceback.format_exc()))
+        print("\n프로그램을 에러와 함께 종료합니다.")
+        sys.exit(1)
 
     except Exception as error:
         print("\n" + "=" * 60)
