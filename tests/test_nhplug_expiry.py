@@ -763,18 +763,29 @@ def test_workflow_wires_signup_date_and_bookkeeping_cache_paths():
 
     restore = next(s for s in steps if s.get("name") == "state 캐시 복원")
     save = next(s for s in steps if s.get("name") == "state 캐시 저장")
+    # 거래 state 캐시는 actions/cache version 충돌 방지를 위해 단일 .state.json 만 씁니다.
     for step in (restore, save):
-        paths = step["with"]["path"]
-        assert ".state.json" in paths
-        assert ".nhplug_expiry.json" in paths
-        # 같은 네임스페이스 키 가족을 씁니다 (북키핑 전용 키/전역 키 없음).
+        assert step["with"]["path"] == ".state.json"
+        # 같은 네임스페이스 키 가족을 씁니다.
         assert "state-v{0}-nhplug-demo-{1}" in step["with"]["key"]
         assert "vars.NHPLUG_STATE_EPOCH" in step["with"]["key"]
+
+    # 예상 만료 북키핑은 별도 캐시 패밀리(.nhplug_expiry.json + expiry-* 키)로만 다룹니다.
+    expiry_restore = next(s for s in steps if s.get("name") == "예상 만료 북키핑 캐시 복원")
+    expiry_save = next(s for s in steps if s.get("name") == "예상 만료 북키핑 캐시 저장")
+    for step in (expiry_restore, expiry_save):
+        assert step["with"]["path"] == ".nhplug_expiry.json"
+        assert step["with"]["key"].startswith(
+            "expiry-v${{ vars.NHPLUG_STATE_EPOCH }}-nhplug-demo-"
+        )
+        assert "inputs.broker == 'nhplug' && inputs.broker_mode == 'demo'" in step["if"]
 
     # restore-keys 도 같은 epoch 네임스페이스만 사용합니다 (foreign namespace 금지).
     restore_keys = restore["with"]["restore-keys"]
     assert "state-v{0}-nhplug-demo-" in restore_keys
     assert "state-nhplug-demo-" not in restore_keys
+    # 거래 state 복원이 예상 만료 캐시 패밀리를 매칭하지 않습니다.
+    assert "expiry-" not in restore_keys
 
 
 def test_account_namespace_key_family_matches_workflow(monkeypatch):

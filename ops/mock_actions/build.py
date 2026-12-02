@@ -102,6 +102,13 @@ def build_run_workflow(base):
     }
     steps = trade["steps"]
     steps.insert(steps.index(_step(steps, "코드 체크아웃")) + 1, dict(ISOLATION_STEP))
+    # NHPlug Demo 전용 예상 만료 북키핑 캐시는 Mock(broker=kis)에서 실행될 일이 없고,
+    # 운영 캐시 패밀리를 Mock 워크플로에 남기지 않도록 제거합니다.
+    steps[:] = [
+        step
+        for step in steps
+        if step.get("name") not in ("예상 만료 북키핑 캐시 복원", "예상 만료 북키핑 캐시 저장")
+    ]
     _step(steps, "state 캐시 복원")["with"] = {"path": CACHE_PATH, "key": CACHE_KEY}
     save = _step(steps, "state 캐시 저장")
     save["with"] = {"path": CACHE_PATH, "key": CACHE_KEY}
