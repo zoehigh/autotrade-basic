@@ -82,11 +82,25 @@ class _FakeSession:
         return item
 
 
-def _broker(responses, account="12345678901"):
+def _broker(
+    responses,
+    account="12345678901",
+    *,
+    mode="demo",
+    acct_type="03",
+    app_key="TEST_APP_KEY",
+    app_secret="TEST_APP_SECRET",
+    domain="https://moapi.nhplug.com:8443",
+    live_domain="https://api.nhplug.com:8443",
+):
     broker = NHPlugBroker.__new__(NHPlugBroker)
-    broker._mode = "demo"
-    broker._acct_type = "03"
+    broker._mode = mode
+    broker._acct_type = acct_type
     broker._account_no = account
+    broker._app_key = app_key
+    broker._app_secret = app_secret
+    broker._domain = domain
+    broker._live_domain = live_domain
     broker._rate_limit_wait = 0
     broker._get_token = lambda: "SECRET_TOKEN"
     broker._session = _FakeSession(responses)
@@ -161,6 +175,128 @@ def test_failure_is_not_cached_and_revalidates_on_next_call():
     assert broker.validate_account() is True
     assert broker.account_inquiry_count == 2
     assert len(broker._session.calls) == 2
+
+
+# ── 1b. 성공 캐시 identity 바인딩 (P1) ──────────────────────────────
+
+def test_same_identity_multi_instance_reuses_success_without_inquiry():
+    first = _broker([_ok([{"acct_no": "12345678901", "acct_type": "03"}])])
+    second = _broker([])
+
+    assert adapter_mod._account_validation_key(first) == adapter_mod._account_validation_key(
+        second
+    )
+    assert first.validate_account() is True
+    assert second.validate_account() is True
+
+    # 논리적 사전검증 1회 / transport 계좌 조회 1회만 발생합니다.
+    assert first.account_inquiry_count == 1
+    assert second.account_inquiry_count == 0
+    assert len(first._session.calls) == 1
+    assert second._session.calls == []
+
+
+def test_same_account_different_app_key_revalidates():
+    first = _broker([_ok([{"acct_no": "12345678901", "acct_type": "03"}])])
+    second = _broker(
+        [_ok([{"acct_no": "12345678901", "acct_type": "03"}])],
+        app_key="TEST_APP_KEY_BETA",
+    )
+
+    assert adapter_mod._account_validation_key(first) != adapter_mod._account_validation_key(
+        second
+    )
+    assert first.validate_account() is True
+    assert second.validate_account() is True
+    assert second.account_inquiry_count == 1
+    assert len(second._session.calls) == 1
+
+
+def test_same_instance_identity_change_revalidates():
+    broker = _broker([
+        _ok([{"acct_no": "12345678901", "acct_type": "03"}]),
+        _ok([{"acct_no": "12345678901", "acct_type": "03"}]),
+    ])
+
+    assert broker.validate_account() is True
+    assert broker.account_inquiry_count == 1
+
+    # 같은 인스턴스라도 자격증명 identity 가 바뀌면 인스턴스 메모이즈를 재사용하지 않습니다.
+    broker._app_key = "TEST_APP_KEY_ROTATED"
+    assert broker.validate_account() is True
+    assert broker.account_inquiry_count == 2
+    assert len(broker._session.calls) == 2
+
+
+def test_same_account_different_app_secret_revalidates():
+    first = _broker([_ok([{"acct_no": "12345678901", "acct_type": "03"}])])
+    second = _broker(
+        [_ok([{"acct_no": "12345678901", "acct_type": "03"}])],
+        app_secret="TEST_APP_SECRET_BETA",
+    )
+
+    assert adapter_mod._account_validation_key(first) != adapter_mod._account_validation_key(
+        second
+    )
+    assert first.validate_account() is True
+    assert second.validate_account() is True
+    assert second.account_inquiry_count == 1
+    assert len(second._session.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"domain": "https://moapi-other.nhplug.com:8443"},
+        {"live_domain": "https://auth-other.nhplug.com:8443"},
+    ],
+    ids=["inquiry-endpoint", "auth-endpoint"],
+)
+def test_same_account_different_endpoint_revalidates(overrides):
+    first = _broker([_ok([{"acct_no": "12345678901", "acct_type": "03"}])])
+    second = _broker(
+        [_ok([{"acct_no": "12345678901", "acct_type": "03"}])],
+        **overrides,
+    )
+
+    assert adapter_mod._account_validation_key(first) != adapter_mod._account_validation_key(
+        second
+    )
+    assert first.validate_account() is True
+    assert second.validate_account() is True
+    assert second.account_inquiry_count == 1
+    assert len(second._session.calls) == 1
+
+
+def test_identity_fingerprint_does_not_store_raw_credentials():
+    broker = _broker(
+        [],
+        app_key="APP_KEY_SHOULD_NOT_APPEAR",
+        app_secret="APP_SECRET_SHOULD_NOT_APPEAR",
+    )
+    key_text = repr(adapter_mod._account_validation_key(broker))
+    assert "APP_KEY_SHOULD_NOT_APPEAR" not in key_text
+    assert "APP_SECRET_SHOULD_NOT_APPEAR" not in key_text
+
+
+def test_failed_validation_never_poisons_success_cache():
+    failing = _broker([_ok([{"acct_no": "99999999999", "acct_type": "03"}])])
+    succeeding = _broker([_ok([{"acct_no": "12345678901", "acct_type": "03"}])])
+
+    with pytest.raises(AccountFaultError):
+        failing.validate_account()
+    assert adapter_mod._ACCOUNT_VALIDATION_OK == set()
+
+    # 실패한 identity 는 캐시에 없으므로 같은 identity 의 다음 인스턴스는 반드시 조회합니다.
+    assert succeeding.validate_account() is True
+    assert succeeding.account_inquiry_count == 1
+    assert len(succeeding._session.calls) == 1
+
+    # 성공한 뒤에만 같은 identity 재사용이 가능합니다.
+    cached = _broker([])
+    assert cached.validate_account() is True
+    assert cached.account_inquiry_count == 0
+    assert cached._session.calls == []
 
 
 # ── 2. fail-closed 사유 구분 ─────────────────────────────────────────
@@ -345,6 +481,20 @@ def test_network_retry_log_and_final_traceback_do_not_leak_secret(monkeypatch, c
         assert leaked not in tb_text
     assert "타임아웃/연결 오류" in out
     # 재시도 횟수/조건은 그대로: 최초 1회 + 3회 재시도.
+    assert len(broker._session.calls) == 4
+
+
+def test_logical_precheck_count_is_distinct_from_transport_retries(monkeypatch):
+    """논리 사전검증 횟수(1)와 네트워크 재시도 transport 횟수(4)를 구분합니다."""
+    monkeypatch.setattr(adapter_mod.time, "sleep", lambda *_a, **_k: None)
+    broker = _broker([requests.exceptions.ConnectionError("boom")] * 4)
+
+    with pytest.raises(AccountFaultError) as excinfo:
+        broker.validate_account()
+
+    assert excinfo.value.reason == "transient_network"
+    # 동일 identity 의 논리 사전검증은 1회, transport 재시도는 기존대로 총 4회입니다.
+    assert broker.account_inquiry_count == 1
     assert len(broker._session.calls) == 4
 
 

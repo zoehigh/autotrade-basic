@@ -15,8 +15,11 @@ NH투자증권 나무 Open API (REST)를 통해 미국 주식 자동매매를 �
 
 DRY 모드는 DryBroker 래퍼로 처리 — NHPlugBroker 자체는 항상 LIVE로 동작.
 """
+import hashlib
+import hmac
 import random
 import re
+import secrets
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -48,7 +51,7 @@ from broker.market_utils import (
 # 공개 로그용 주문번호 마스킹 (표시 전용 — 주문번호 값 자체는 절대 바꾸지 않습니다)
 from log_mask import mask_odno
 from broker.nhplug.session import NHPlugSession
-from broker.nhplug.auth import get_access_token
+from broker.nhplug.auth import LIVE_DOMAIN, get_access_token
 from broker.nhplug.exchange import convert_exchange_code, get_api_exchange_code
 from broker.nhplug.order_types import (
     get_ord_dvsn,
@@ -144,9 +147,16 @@ _ACCOUNT_NUMBER_STRIP_RE = re.compile(r"[\s-]+")
 
 # 계좌 사전검증 **성공**만 프로세스 수준으로 메모이즈합니다. 실패는 캐시하지
 # 않으므로 같은 프로세스라도 다음 호출에서 다시 검증합니다 (일시 장애를 성공으로
-# 고정하지 않기 위함). 복수 broker 인스턴스/종목이 같은 계좌를 반복 검사해도
-# `/n2/acctinfo` 조회는 프로세스당 1회를 넘지 않습니다.
-_ACCOUNT_VALIDATION_OK: set[tuple[str, str, str]] = set()
+# 고정하지 않기 위함). 캐시는 성공한 **동일 identity**(브로커/모드·계좌·계좌유형·
+# 자격증명 지문·실제 인증/조회 endpoint)에만 재사용됩니다. 같은 계좌번호라도
+# APP KEY/SECRET 이나 endpoint 가 다르면 별도 identity 이므로 다시 검증합니다.
+_ACCOUNT_VALIDATION_OK: set[tuple] = set()
+
+# 자격증명 지문용 프로세스 비밀 키 — 원문 키/시크릿을 저장·출력하지 않고
+# HMAC-SHA256 식별자만 캐시 identity 에 남기기 위해 사용합니다.
+_ACCOUNT_FINGERPRINT_KEY = secrets.token_bytes(32)
+_ACCOUNT_INFO_PATH = "/n2/acctinfo"
+_AUTH_TOKEN_PATH = "/oauth2/token"
 
 
 def _reset_account_validation_cache_for_tests():
@@ -154,17 +164,53 @@ def _reset_account_validation_cache_for_tests():
     _ACCOUNT_VALIDATION_OK.clear()
 
 
-def _account_validation_key(mode, acct_type, account_no) -> tuple[str, str, str]:
-    """프로세스 성공 캐시 키 — 계좌가 바뀌면 재검증하도록 식별자만 담습니다."""
-    return (
-        str(mode or "").strip().lower(),
-        str(acct_type or "").strip().zfill(2),
-        _normalize_account_number(account_no),
-    )
-
-
 def _normalize_account_number(value) -> str:
     return _ACCOUNT_NUMBER_STRIP_RE.sub("", str(value or "")).strip()
+
+
+def _credential_fingerprint(app_key, app_secret) -> str:
+    """APP KEY/SECRET 원문 대신 비교용 HMAC 지문을 만듭니다 (원문 비저장)."""
+    key = str(app_key or "")
+    secret = str(app_secret or "")
+    material = f"{len(key)}:{key}|{len(secret)}:{secret}".encode("utf-8")
+    return hmac.new(_ACCOUNT_FINGERPRINT_KEY, material, hashlib.sha256).hexdigest()
+
+
+def _normalize_endpoint(value) -> str:
+    return str(value or "").strip().rstrip("/")
+
+
+def _account_auth_endpoint(live_domain) -> str:
+    """토큰 발급에 실제로 쓰이는 endpoint — auth 의 moapi→운영 도메인 대체를 반영."""
+    base = _normalize_endpoint(live_domain)
+    if "moapi" in base:
+        base = _normalize_endpoint(LIVE_DOMAIN)
+    return base + _AUTH_TOKEN_PATH
+
+
+def _account_inquiry_endpoint(domain, session=None) -> str:
+    """계좌 목록 조회(/n2/acctinfo)에 실제로 쓰이는 endpoint."""
+    base = _normalize_endpoint(domain) or _normalize_endpoint(
+        getattr(session, "_domain", "")
+    )
+    return base + _ACCOUNT_INFO_PATH
+
+
+def _account_validation_key(broker) -> tuple:
+    """프로세스 성공 캐시 키 — 전체 identity 가 일치할 때만 재사용합니다."""
+    return (
+        str(getattr(broker, "name", "") or "").strip().lower(),
+        str(getattr(broker, "_mode", "") or "").strip().lower(),
+        str(getattr(broker, "_acct_type", "") or "").strip().zfill(2),
+        _normalize_account_number(getattr(broker, "_account_no", "")),
+        _credential_fingerprint(
+            getattr(broker, "_app_key", ""), getattr(broker, "_app_secret", "")
+        ),
+        _account_auth_endpoint(getattr(broker, "_live_domain", "")),
+        _account_inquiry_endpoint(
+            getattr(broker, "_domain", ""), getattr(broker, "_session", None)
+        ),
+    )
 
 
 def _account_fault_reason(code, *messages) -> str:
@@ -441,20 +487,23 @@ class NHPlugBroker(Broker):
 
         실패는 전부 `AccountFaultError`(retryable=False)로 fail-closed 입니다.
         성공만 인스턴스/프로세스에 메모이즈하며, 실패는 캐시하지 않습니다.
-        따라서 같은 프로세스에서 복수 인스턴스/종목이 같은 계좌를 검증해도
-        성공 후에는 계좌 조회가 **프로세스당 1회**만 발생하고, 실패는 다음
-        호출에서 다시 검증됩니다. Real 모드에서는 no-op(성공)입니다.
+        따라서 **성공한 동일 identity 사전검증은 프로세스 내에서 재사용**되고,
+        identity(브로커/모드·계좌·계좌유형·자격증명 지문·실제 인증/조회 endpoint)가
+        하나라도 다르면 다시 검증합니다. 여기서 1회는 논리적 사전검증 횟수이며,
+        네트워크 재시도 횟수와는 별개입니다. Real 모드에서는 no-op(성공)입니다.
         """
         if str(getattr(self, "_mode", "") or "").strip().lower() != "demo":
             # precheck/분류는 Demo 전용 — Real 의 기존 동작·호출 횟수를 바꾸지 않습니다.
             return True
-        if getattr(self, "_account_validation_ok", False):
+        cache_key = _account_validation_key(self)
+        if (
+            getattr(self, "_account_validation_ok", False)
+            and getattr(self, "_account_validation_identity", None) == cache_key
+        ):
             return True
-        cache_key = _account_validation_key(
-            self._mode, getattr(self, "_acct_type", ""), getattr(self, "_account_no", "")
-        )
         if cache_key in _ACCOUNT_VALIDATION_OK:
             self._account_validation_ok = True
+            self._account_validation_identity = cache_key
             return True
 
         self._account_inquiry_count = int(
@@ -560,6 +609,7 @@ class NHPlugBroker(Broker):
             )
 
         self._account_validation_ok = True
+        self._account_validation_identity = cache_key
         _ACCOUNT_VALIDATION_OK.add(cache_key)
         print("[계좌 확인] NHPlug Demo 계좌 바인딩 확인 완료 (acct_type=03)")
         return True
