@@ -185,7 +185,9 @@ def test_restore_is_unconditional_for_all_modes():
 def test_save_keeps_exact_key_and_path():
     save = _step(SAVE)
     assert save["uses"].startswith("actions/cache/save")
-    assert save["with"]["path"] == ".state.json"
+    # .state.json 과 NHPlug 예상 만료 북키핑 파일을 같은 키로 함께 저장합니다.
+    assert ".state.json" in save["with"]["path"]
+    assert ".nhplug_expiry.json" in save["with"]["path"]
     assert "github.run_id" in save["with"]["key"]
 
 

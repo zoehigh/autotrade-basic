@@ -383,6 +383,15 @@ jobs:
           fi
           echo "NHPlug Demo state epoch 확인: v${epoch}"
 
+      # self-hosted 러너의 작업 디렉터리는 재사용될 수 있습니다. 캐시 복원 전에
+      # 예상 만료 북키핑 파일을 지워, 캐시 miss(또는 다른 네임스페이스 miss)일 때
+      # 이전 실행의 파일이 남아 "복원된 것처럼" 쓰이지 않게 합니다 (fail-soft fresh start).
+      # 캐시 자체를 지우는 것이 아니라 작업 디렉터리의 파일만 정리합니다.
+      - name: 예상 만료 북키핑 초기화 (캐시 복원 전)
+        run: |
+          set -euo pipefail
+          rm -f .nhplug_expiry.json .nhplug_expiry.json.tmp
+
       - name: state 캐시 복원
         # 이전 실행에서 저장한 .state.json을 불러옵니다.
         # T값, 사이클 시작일, 복리 시드 등 API로 복구할 수 없는 정보가 담겨 있습니다.
@@ -397,7 +406,12 @@ jobs:
         id: state-cache-restore
         uses: actions/cache/restore@v4
         with:
-          path: .state.json
+          # .state.json 과 NHPlug 예상 만료 북키핑 파일을 **같은 캐시 키**로 함께
+          # 복원합니다. 북키핑 파일이 없는 캐시(구버전/첫 실행)는 fail-soft miss 로
+          # 무시되고 빈 기록에서 시작합니다 (별도 키/전역 파일을 만들지 않음).
+          path: |
+            .state.json
+            .nhplug_expiry.json
           key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
           restore-keys: |
             ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-', vars.NHPLUG_STATE_EPOCH) || format('state-{0}-{1}-', inputs.broker, inputs.broker_mode) }}
@@ -570,6 +584,9 @@ jobs:
           # NHPlug Demo state epoch — NHPlug Demo 에서만 필수 (미설정/형식 오류는 fail-closed).
           # 병합만으로는 활성화되지 않으며, 사용자가 이 변수+새 자격증명을 승인해야 합니다.
           NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          # NHPlug Demo 계좌 가입일 — 예상 만료 알림 전용(YYYY-MM-DD, 비밀 아님).
+          # 형식 오류/미설정은 봇이 경고 후 알림만 건너뜁니다 (거래는 계속).
+          NHPLUG_SIGNUP_DATE: ${{ vars.NHPLUG_SIGNUP_DATE }}
 
           # 메리츠 인증정보 (environment에서 주입 — broker=meritz 일 때만 값이 있음)
           # 계좌번호 불필요, BASE_URL/MAC_ADDRESS는 vars로 주입 (비밀 아님)
@@ -1287,8 +1304,11 @@ jobs:
         uses: actions/cache/save@v4
         if: ${{ always() && (steps.resolve.outputs.trade_mode == 'LIVE' || steps.resolve.outputs.trade_mode == 'REPAIR') && steps.bot.outcome != 'skipped' && steps.bot.outputs.state_may_change != 'false' }}
         with:
-          path: .state.json
-          # 복원과 같은 네임스페이스 규칙 — NHPlug Demo 는 state-v{NHPLUG_STATE_EPOCH}-nhplug-demo-*.
+          # 복원과 같은 path/키 — NHPlug Demo 는 state-v{NHPLUG_STATE_EPOCH}-nhplug-demo-*.
+          # 북키핑 파일이 없으면 state 만 저장됩니다(actions/cache 는 존재하는 경로만 저장).
+          path: |
+            .state.json
+            .nhplug_expiry.json
           key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
 
       - name: state 캐시 저장 생략 안내

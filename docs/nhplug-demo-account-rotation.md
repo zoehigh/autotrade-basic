@@ -14,15 +14,29 @@ NHPlug 모의투자(demo) 계좌는 가입 후 약 3개월이 지나면 예고 �
 ## 0. 사전 준비 — 예상 만료 알림
 
 - 예상 만료일은 `src/nhplug_expiry.py` 가 계좌 HMAC 지문별 가입일로 계산합니다.
-- 운영자는 새 계좌 가입 시 `NHPLUG_SIGNUP_DATE=YYYY-MM-DD` 를 설정합니다.
+- 운영자는 새 계좌 가입 시 `NHPLUG_SIGNUP_DATE=YYYY-MM-DD` 를 설정합니다. 이 값은
+  워크플로 env 로 봇에 전달되며, 없거나 형식이 틀리면 봇은 **경고만 출력하고 그
+  실행의 알림을 건너뜁니다** (거래·state·주문은 계속 진행).
 - 가입일/발송 마일스톤은 `.state.json` 과 같은 디렉터리의 `.nhplug_expiry.json`
   (git 미추적)에 저장됩니다. 경로를 바꾸려면 `NHPLUG_EXPIRY_BOOKKEEPING_PATH` 를
   설정하세요. 파일에는 계좌번호 원문이 아니라 HMAC 지문만 남습니다.
+- 이 북키핑 파일은 `.state.json` 과 **같은 캐시 키/복원·저장 path 목록**에 포함됩니다
+  (NHPlug Demo 는 epoch 네임스페이스 키). 새 러너에서 캐시 miss 면 빈 기록으로
+  시작하고, 다른 네임스페이스(옛 epoch/다른 계좌)의 파일은 복원하지 않습니다.
 - 알림은 기존 urgent 알림 경로(`notify(..., urgent=True)`)로 나가며, 같은 계좌·같은
-  마일스톤은 다시 보내지 않습니다. 알림 본문에는 계좌번호/토큰/URL 이 없습니다.
+  마일스톤은 **발송 성공 후에만** 기록되어 다시 보내지 않습니다. 발송 실패 시 기록을
+  남기지 않아 다음 실행에서 가장 긴급한 미발송 마일스톤으로 재시도합니다. 알림
+  본문에는 계좌번호/토큰/URL 이 없습니다.
+- 경계일을 놓쳤으면 다음 실행에서 이미 도래한 마일스톤 중 **가장 긴급한 1건만**
+  catch-up 합니다 (1일 > 7일 > 14일). 더 긴급한 알림을 보낸 뒤에는 지나간 경계를
+  소급해 추가 발송하지 않습니다 — 스킵된 경계에 대한 소급 알림은 이 단일
+  catch-up 을 넘지 않습니다.
 - 점검은 별도 cron 없이 `trading_bot._main_locked()` 시작 시 DRY/진단/VERIFY/LIVE
-  모든 진입점에서 읽기 전용으로 실행됩니다. 스케줄러가 일부 실행을 건너뛰어도 다음
-  실행에서 이어서 점검합니다.
+  모든 진입점에서 읽기 전용으로 실행됩니다. **현재 실행 브로커가 NHPlug Demo 가
+  아니어도**(KIS/Kiwoom 일일 실행) 저장된 북키핑만으로 점검합니다 — NHPlug API/계좌
+  조회 없이 동작하므로 NHPlug 슬롯이 일시정지돼도 다른 브로커가 알림을 이어받습니다.
+  그래서 새 스케줄러/cron 을 추가할 필요가 없습니다. 스케줄러가 일부 실행을
+  건너뛰어도 다음 실행에서 이어서 점검합니다.
 
 ## 1. 회전 전 백업·격리 (old state / Evidence)
 
@@ -61,25 +75,31 @@ GitHub Environment(또는 로컬 `.env`)에서 다음을 **함께** 바꿉니다
 uv run pytest tests/test_nhplug_expiry.py tests/test_nhplug_account_guard.py tests/test_nhplug_demo_namespace.py -v
 ```
 
-2. **읽기 전용 preflight** (실 API — 승인된 창에서만, 이 작업 지시에서는 실행 금지):
+2. **probe-with-refusal preflight** (실 API — 승인된 창에서만, 이 작업 지시에서는
+   실행 금지): 이름은 "probe"지만 **읽기 전용이 아닙니다**. NHPLUG 는 취소 API 가
+   없어 preflight 가 `place_order()` 의 주문 거부 경로를 실제로 호출합니다. 주문이
+   체결되는 경로는 아니지만 **실제 주문 API 호출**이므로 운영 승인 없이 돌리지
+   마세요.
 
 ```bash
 uv run python tests/test_broker_preflight.py --broker nhplug --symbol TQQQ
 ```
 
-NHPLUG 는 취소 API 미구현이라 주문 단계는 비정상 주문 거부 확인으로 대체됩니다.
-그래도 실제 API 호출이므로 운영 승인 없이 돌리지 마세요.
+3. **첫 LIVE 사이클 (실행 단계 — 검증 아님)**: `trading_bot.py` 가 state/근거/주문보다
+   먼저 `N2ACCTINFO` 사전검증을 수행합니다. 새 계좌가 `acct_type=03` 목록에 없거나
+   실전 계좌/불일치면 `AccountFaultError` 로 fail-closed 중단됩니다. 이 실제 검증
+   결과만 계좌 유효성의 근거로 삼습니다. 이 단계는 검증이 아니라 실제 실행입니다.
 
-3. **첫 LIVE 사이클**: `trading_bot.py` 가 state/근거/주문보다 먼저 `N2ACCTINFO`
-   사전검증을 수행합니다. 새 계좌가 `acct_type=03` 목록에 없거나 실전 계좌/불일치면
-   `AccountFaultError` 로 fail-closed 중단됩니다. 이 실제 검증 결과만 계좌 유효성의
-   근거로 삼습니다.
-
-4. 회전 후 근거 검증:
+4. 회전 후 근거 검증 (아래 `ops/verify_run.py` 만 검증 단계):
 
 ```bash
 uv run python ops/verify_run.py YYYYMMDD --expect-live
-./ops/run_daily.sh   # 기존 스케줄러/런처 (새 cron 등록 없음)
+```
+
+5. 기존 스케줄러/런처 실행 (검증이 아니라 **실행 단계**):
+
+```bash
+./ops/run_daily.sh   # 기존 스케줄러/런처 실행 (새 cron 등록 없음)
 ```
 
 ## 4. 계좌 지문(fingerprint) 연속성
