@@ -330,6 +330,18 @@ def test_rotation_runbook_exists_and_covers_required_steps():
         assert token in text, f"runbook 에 {token!r} 설명이 없습니다"
 
 
+def test_rotation_runbook_matches_signup_and_persistence_behavior():
+    text = _RUNBOOK.read_text(encoding="utf-8")
+    # unset → 저장된 값 사용, 형식 오류 → 그 실행만 skip (구현과 일치).
+    assert "저장된 가입일을 사용" in text
+    assert "형식에 맞지 않으면" in text
+    # 다른 브로커는 env 로 갱신하지 않고 저장된 값만 사용.
+    assert "저장된 값만" in text
+    # DRY/VERIFY 등 비영속 실행은 알림을 보내지 않음.
+    assert "DRY·VERIFY" in text
+    assert "알림을 보내지 않고" in text
+
+
 def test_rotation_runbook_command_paths_exist():
     text = _RUNBOOK.read_text(encoding="utf-8")
     # 문서가 참조하는 저장소 내 스크립트/테스트 경로는 실제로 존재해야 합니다.
@@ -555,8 +567,9 @@ def test_other_broker_does_not_mix_foreign_epoch_records(tmp_path, monkeypatch):
     assert messages == []
 
 
+@pytest.mark.parametrize("persist", [True, False])
 def test_malformed_signup_date_warns_and_skips_alerts_without_blocking(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, persist
 ):
     monkeypatch.setenv(SIGNUP_DATE_ENV, "2026-13-40-SECRET")
     result = check_and_alert_expiry(
@@ -566,11 +579,14 @@ def test_malformed_signup_date_warns_and_skips_alerts_without_blocking(
         account_id=_FP_A,
         notify_func=lambda *a, **k: True,
         path=str(tmp_path / ".nhplug_expiry.json"),
+        persist=persist,
     )
     assert result["status"] == "invalid_signup_date"
     out = capsys.readouterr().out
     assert "2026-13-40-SECRET" not in out
     assert "거래에는 영향 없음" in out
+    # 형식 오류는 알림/북키핑 기록 없이 이번 실행만 건너뜁니다.
+    assert not (tmp_path / ".nhplug_expiry.json").exists()
 
 
 def test_notify_exception_is_not_recorded_and_secret_not_logged(
@@ -596,6 +612,134 @@ def test_notify_exception_is_not_recorded_and_secret_not_logged(
     captured = capsys.readouterr()
     assert "SUPER_SECRET_URL" not in captured.out
     assert "SUPER_SECRET_URL" not in captured.err
+
+
+# ── 6b. 비영속 실행(DRY/VERIFY) 알림·기록 생략 ─────────────────────
+
+def test_non_persistent_run_does_not_send_or_record(tmp_path):
+    signup = date(2026, 1, 1)
+    expiry = expected_expiry(signup)
+
+    result, messages = _run(
+        tmp_path,
+        today=expiry - timedelta(days=14),
+        signup=signup,
+        persist=False,
+    )
+
+    assert result["status"] == "not_persisted"
+    assert result["milestone"] == 14
+    assert messages == []
+    assert not (tmp_path / ".nhplug_expiry.json").exists()
+
+
+def test_persistent_run_sends_and_records(tmp_path):
+    signup = date(2026, 1, 1)
+    expiry = expected_expiry(signup)
+
+    result, messages = _run(
+        tmp_path,
+        today=expiry - timedelta(days=14),
+        signup=signup,
+        persist=True,
+    )
+
+    assert result["status"] == "alerted"
+    assert len(messages) == 1
+    record = _read_bookkeeping(tmp_path)["accounts"][_FP_A]
+    assert "14" in record["alerts_sent"]
+
+
+def test_non_persistent_run_does_not_record_milestone_on_existing_bookkeeping(
+    tmp_path,
+):
+    signup = date(2026, 1, 1)
+    expiry = expected_expiry(signup)
+
+    # 영속 실행이 가입일만 먼저 기록해 둡니다 (경계 전이라 알림 없음).
+    seeded, seeded_messages = _run(
+        tmp_path, today=expiry - timedelta(days=30), signup=signup
+    )
+    assert seeded["status"] == "no_alert"
+    assert seeded_messages == []
+
+    # 비영속 실행은 경계일이어도 알림을 보내거나 마일스톤을 기록하지 않습니다.
+    result, messages = _run(
+        tmp_path, today=expiry - timedelta(days=14), persist=False
+    )
+    assert result["status"] == "not_persisted"
+    assert messages == []
+    record = _read_bookkeeping(tmp_path)["accounts"][_FP_A]
+    assert "14" not in record["alerts_sent"]
+
+
+def test_other_broker_non_persistent_run_does_not_send(tmp_path):
+    signup = date(2026, 1, 1)
+    expiry = expected_expiry(signup)
+
+    seeded, _ = _run(tmp_path, today=expiry - timedelta(days=30), signup=signup)
+    assert seeded["status"] == "no_alert"
+
+    result, messages = _run(
+        tmp_path,
+        today=expiry - timedelta(days=7),
+        broker="kis",
+        broker_mode="demo",
+        account_id=None,
+        persist=False,
+    )
+    assert result["status"] == "not_persisted"
+    assert messages == []
+    record = _read_bookkeeping(tmp_path)["accounts"][_FP_A]
+    assert "7" not in record["alerts_sent"]
+
+
+@pytest.mark.parametrize(
+    "mode,phase,expected",
+    [
+        ("LIVE", "", True),
+        ("LIVE", "SETTLE", True),
+        ("LIVE", "EXECUTE", True),
+        ("LIVE", "VERIFY", False),
+        ("REPAIR", "", True),
+        ("REPAIR", "VERIFY", False),
+        ("DRY", "", False),
+        ("DRY", "SETTLE", False),
+        ("BOGUS", "", False),
+        ("", "", False),
+    ],
+)
+def test_bookkeeping_persistence_matches_cache_save_guard(
+    monkeypatch, mode, phase, expected
+):
+    import trading_bot
+
+    monkeypatch.setattr(trading_bot, "TRADE_MODE", mode)
+    monkeypatch.setenv("RUN_PHASE", phase)
+    assert trading_bot._nhplug_expiry_bookkeeping_persisted() is expected
+
+
+def test_expiry_hook_passes_persistence_flag(monkeypatch):
+    import nhplug_expiry as expiry_module
+    import trading_bot
+
+    captured = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return {"status": "no_alert"}
+
+    monkeypatch.setattr(expiry_module, "check_and_alert_expiry", _capture)
+    monkeypatch.setenv("RUN_PHASE", "")
+
+    monkeypatch.setattr(trading_bot, "TRADE_MODE", "DRY")
+    trading_bot._maybe_check_nhplug_expiry()
+    assert captured["persist"] is False
+
+    captured.clear()
+    monkeypatch.setattr(trading_bot, "TRADE_MODE", "LIVE")
+    trading_bot._maybe_check_nhplug_expiry()
+    assert captured["persist"] is True
 
 
 # ── 7. 워크플로 env/cache wiring 정적 검증 (실제 캐시 조작 없음) ─────

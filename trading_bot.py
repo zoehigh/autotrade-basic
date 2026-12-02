@@ -153,6 +153,21 @@ def notify_account_fault_once(error, context=""):
     return True
 
 
+def _nhplug_expiry_bookkeeping_persisted() -> bool:
+    """현재 실행이 예상 만료 북키핑을 영속(캐시 저장)하는지 판단합니다.
+
+    `trade_base.yml` 의 `state 캐시 저장` 가드와 같은 조건을 씁니다 — 실제 확정
+    모드가 LIVE/REPAIR 이고 봇이 실행됐을 때만 저장합니다. 이 함수는 봇 실행
+    중에 불리므로 '봇 실행/state_may_change' 조건은 이미 충족된 것으로 봅니다.
+    VERIFY 는 읽기 전용 검증 단계라 북키핑을 저장하지 않습니다.
+    """
+    mode = str(TRADE_MODE or "").strip().upper()
+    if mode not in ("LIVE", "REPAIR"):
+        return False
+    phase = str(os.getenv("RUN_PHASE", "") or "").strip().upper()
+    return phase != "VERIFY"
+
+
 def _maybe_check_nhplug_expiry(context="startup"):
     """NHPlug Demo **예상** 만료 점검 (읽기 전용·거래 비차단).
 
@@ -167,7 +182,11 @@ def _maybe_check_nhplug_expiry(context="startup"):
     try:
         import nhplug_expiry
 
-        nhplug_expiry.check_and_alert_expiry(notify_func=notify, context=context)
+        nhplug_expiry.check_and_alert_expiry(
+            notify_func=notify,
+            context=context,
+            persist=_nhplug_expiry_bookkeeping_persisted(),
+        )
     except Exception as error:  # noqa: BLE001 - 점검 실패가 거래를 막으면 안 됨
         print(
             f"[NHPLUG 만료] 예상 만료 점검을 건너뜁니다 "

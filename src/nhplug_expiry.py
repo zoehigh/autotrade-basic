@@ -17,6 +17,10 @@ NHPlug 모의투자(demo) 계좌는 가입 후 약 3개월이 지나면 **예고
    - 알림 발송이 성공한 뒤에만 발송 마일스톤을 기록합니다. 실패하면 기록하지 않아
      다음 실행에서 재시도합니다. 성공한 뒤에는 지나간 경계를 소급해 추가 발송하지
      않습니다.
+   - **북키핑이 영속되지 않는 실행(DRY·VERIFY 등)에서는 알림을 보내지 않습니다.**
+     발송은 `state 캐시 저장` 가드와 같은 모드 조건(LIVE/REPAIR)을 만족하는
+     실행에서만 합니다. 저장되지 않는 실행에서 보내면 새 러너가 같은 알림을 다시
+     보내기 때문입니다 (디버그 로그만 남김).
 3. **읽기 전용 점검**만 하며 **거래를 절대 막지 않습니다**. 실제 계좌 유효성은
    `N2ACCTINFO` 사전검증(`NHPlugBroker.validate_account`) 결과로만 판정하고,
    실제 삭제(IGW40018 계열)는 기존 `AccountFaultError` fail-closed 가 처리합니다.
@@ -40,8 +44,10 @@ state 경로를 따라가므로 저장소 파일을 건드리지 않음). 파일
 -----------
 운영자가 `NHPLUG_SIGNUP_DATE=YYYY-MM-DD` 를 설정하면 현재 계좌 지문에 연결해
 기록합니다. 계좌 회전 시 새 가입일을 설정하면 새 지문 레코드가 생기고, 이전
-지문 기록은 그대로 보존됩니다. 값이 없거나 형식이 잘못되면 **경고만 출력하고
-알림을 건너뜁니다** (거래·state·주문에는 영향 없음).
+지문 기록은 그대로 보존됩니다. 값이 **없으면 저장된 가입일을 사용**하고, 저장된
+값도 없으면 경고만 출력하고 알림을 건너뜁니다. 값이 **형식에 맞지 않으면**
+경고만 출력하고 그 실행의 알림을 건너뜁니다 (거래·state·주문에는 영향 없음).
+다른 브로커 실행에서는 env 값으로 레코드를 갱신하지 않고 **저장된 값만** 씁니다.
 """
 
 from __future__ import annotations
@@ -359,8 +365,14 @@ def _evaluate_account_record(
     data: dict,
     target_path: str,
     context: str,
+    persist: bool,
 ) -> dict:
-    """한 계좌 레코드의 마일스톤을 평가하고, 성공한 경우에만 발송을 기록합니다."""
+    """한 계좌 레코드의 마일스톤을 평가하고, 성공한 경우에만 발송을 기록합니다.
+
+    ``persist`` 가 False 면(DRY·VERIFY 등 북키핑이 저장되지 않는 실행) 알림을
+    보내지 않고 발송 마일스톤도 기록하지 않습니다 — 새 러너에서 같은 알림이
+    다시 나가는 것을 막습니다.
+    """
     stored_signup = str(record.get("signup_date") or "").strip()
     try:
         signup = parse_signup_date(stored_signup)
@@ -403,6 +415,22 @@ def _evaluate_account_record(
         signup=signup,
         account_id=account_id,
     )
+
+    if not persist:
+        # 이 실행은 북키핑을 저장하지 않으므로 알림을 보내지 않습니다. 보내면
+        # 다음 새 러너(빈 캐시)가 같은 마일스톤을 다시 알리게 됩니다.
+        print(
+            f"[NHPLUG 만료][debug] 이 실행은 북키핑을 저장하지 않아 "
+            f"D-{milestone} 알림 발송을 생략합니다 (DRY/VERIFY 등 비영속 실행)"
+        )
+        return {
+            "status": "not_persisted",
+            "milestone": milestone,
+            "days_remaining": days_remaining,
+            "expected_expiry": expiry,
+            "account_id": account_id,
+            "context": context,
+        }
 
     try:
         sender = notify_func
@@ -471,8 +499,14 @@ def check_and_alert_expiry(
     notify_func=None,
     path=None,
     context: str = "",
+    persist: bool = True,
 ) -> dict:
     """예상 만료 점검·알림을 수행합니다 (읽기 전용, 거래 비차단).
+
+    ``persist`` 가 False 면(DRY·VERIFY 등 북키핑이 저장되지 않는 실행) 알림을
+    보내지 않고 발송 마일스톤도 기록하지 않습니다. 저장 여부 판단은 호출자
+    (`trading_bot._maybe_check_nhplug_expiry`)가 state 캐시 저장 가드와 같은
+    모드 조건으로 넘깁니다.
 
     현재 실행 브로커가 NHPlug Demo 면 현재 계좌 레코드를 갱신·평가합니다.
     그 외 브로커(예: KIS/Kiwoom 일일 실행)에서는 **저장된 북키핑 레코드만**
@@ -482,9 +516,9 @@ def check_and_alert_expiry(
     Returns:
         dict: 상태 요약. ``status`` 는 ``skipped_non_nhplug_demo`` /
         ``no_fingerprint`` / ``no_signup_date`` / ``invalid_signup_date`` /
-        ``no_alert`` / ``alerted`` / ``notify_failed`` / ``expired_estimate``
-        중 하나. 다른 브로커에서 평가한 레코드가 있으면 ``evaluated_accounts``
-        가 함께 옵니다.
+        ``no_alert`` / ``not_persisted`` / ``alerted`` / ``notify_failed`` /
+        ``expired_estimate`` 중 하나. 다른 브로커에서 평가한 레코드가 있으면
+        ``evaluated_accounts`` 가 함께 옵니다.
     """
     broker_name, normalized_mode = _normalize_broker_mode(broker, broker_mode)
     is_current_nhplug_demo = broker_name == "nhplug" and normalized_mode == "demo"
@@ -504,6 +538,7 @@ def check_and_alert_expiry(
                 data=data,
                 target_path=target_path,
                 context=context,
+                persist=persist,
             )
             for _key, record, rec_account_id in _iter_account_records(data, epoch)
         ]
@@ -517,6 +552,9 @@ def check_and_alert_expiry(
         failed = [r for r in results if r.get("status") == "notify_failed"]
         if failed:
             return failed[0]
+        suppressed = [r for r in results if r.get("status") == "not_persisted"]
+        if suppressed:
+            return {**suppressed[0], "evaluated_accounts": len(results)}
         return {"status": "no_alert", "evaluated_accounts": len(results)}
 
     if account_id is None:
@@ -551,7 +589,7 @@ def check_and_alert_expiry(
             )
             return {"status": "no_signup_date"}
 
-    if changed:
+    if changed and persist:
         try:
             save_bookkeeping(data, target_path)
         except OSError as error:
@@ -568,4 +606,5 @@ def check_and_alert_expiry(
         data=data,
         target_path=target_path,
         context=context,
+        persist=persist,
     )
