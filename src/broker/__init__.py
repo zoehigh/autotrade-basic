@@ -25,6 +25,7 @@ from broker.base import (
     OrderResult,
     BrokerError,
     AuthError,
+    AccountFaultError,
     OrderError,
 )
 

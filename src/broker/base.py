@@ -66,6 +66,32 @@ class AuthError(BrokerError):
     pass
 
 
+class AccountFaultError(BrokerError):
+    """계좌 바인딩/자격 오류 — 재시도로 해결되지 않는 fail-closed 신호.
+
+    `code`/`status`/`source` 는 비밀이 아닌 관측 정보이며, 어댑터가 공개 로그
+    규칙(`_sanitize_error_text`)으로 정제해 넘깁니다. `reason` 은 계좌 오류의
+    종류(예: `unavailable`, `expired`, `not_registered`, `type_mismatch`,
+    `new_account_mismatch`, `transient_network`)를 담아 파이프라인이 보류 사유를
+    구분할 수 있게 합니다. 계좌번호·토큰·원문 body/URL 은 담지 않습니다.
+    """
+
+    retryable = False
+
+    def __init__(self, message, *, code: str = "", status=None, source: str = "", reason: str = "unavailable"):
+        super().__init__(message)
+        self.code = str(code or "")
+        self.status = status
+        self.source = str(source or "")
+        self.reason = str(reason or "unavailable")
+        self.retryable = False
+
+    @property
+    def expired(self) -> bool:
+        """계좌 만료로 **문서화된** 오류일 때만 True (IGW40018 은 만료가 아님)."""
+        return self.reason == "expired"
+
+
 class OrderError(BrokerError):
     """주문 실행 오류"""
     pass
