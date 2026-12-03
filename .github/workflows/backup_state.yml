@@ -1,9 +1,25 @@
 name: Backup state caches (encrypted)
 
-# Read-only recovery of known cache snapshots. Never executes trading.
-# 이전 키(40009255811 등 6개)는 캐시 보존기간(7일 미사용)으로 이미 만료돼 제거했습니다.
-# NHPlug 데모는 계좌 네임스페이스 분리(state-v<NHPLUG_STATE_EPOCH>-nhplug-demo-*) 이후 키만 허용합니다.
-# 옛 state-nhplug-demo-* 키는 계좌 가드가 없어 이 워크플로가 명시적으로 거부합니다.
+# ⚠️ TEMPORARY E2E PROBE — 임시 검증 브랜치 전용 (verify/e2e-cache-path-probe)
+#
+# 목적: actions/cache 의 캐시 version 이 **path 목록**에서 결정되어
+#       단일 path(정상 거래 계약)와 복수 path(PR #36 깨진 형태)가 서로 다른
+#       version(= 서로 miss)임을 **실제 러너**에서 확인한다.
+#
+# 격리 보장:
+#   - 이 파일은 임시 브랜치에서만 유효하며, job 조건이 ref 를 고정 검증한다.
+#   - 운영 백업/암호화/Secrets 참조를 전부 제거했다 (secrets.* 0건).
+#   - 브로커 API·거래·운영 캐시 키(state-*, expiry-*)에 접근하지 않는다.
+#   - 고유 probe- 키만 사용하고 restore-keys 를 쓰지 않는다.
+#   - 저장은 최초 1회만 수행한다(그 외 단계는 복원만).
+#
+# 검증 순서(각 복원 직전에 두 파일 모두 삭제):
+#   ① 단일 path  → HIT + SHA-256 일치
+#   ② 복수 path  → MISS (PR #36 회귀 재현)
+#   ③ 단일 path  → HIT + SHA-256 일치 (수정안)
+#
+# PR 병합 대상에서는 이 파일을 원래 백업 워크플로로 되돌린다(별도 계획 보고).
+
 on:
   workflow_dispatch:
 
@@ -11,89 +27,174 @@ permissions:
   contents: read
   actions: read
 
-jobs:
-  backup:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: nhplug-soxl-repair-before
-            key: state-nhplug-demo-42287486160
+env:
+  PROBE_KEY: probe-e2e-cachepath-${{ github.run_id }}
+  PROBE_BRANCH: refs/heads/verify/e2e-cache-path-probe
 
+jobs:
+  probe:
+    # 지정된 임시 검증 브랜치 밖에서는 절대 실행하지 않는다.
+    if: github.ref == 'refs/heads/verify/e2e-cache-path-probe'
+    runs-on: ubuntu-latest
     steps:
-      # NHPlug Demo 계좌 네임스페이스 분리 후, 옛 state-nhplug-demo-* 캐시는 계좌
-      # 가드가 없어 새 네임스페이스 워크플로가 **선택하면 안 됩니다**. 이 백업
-      # 워크플로도 옛 키를 명시적으로 거부하고 state-v<epoch>-nhplug-demo-* 만 허용합니다.
-      - name: Refuse legacy cache namespace
+      - name: 브랜치 가드 확인
         shell: bash
-        env:
-          CACHE_KEY: ${{ matrix.key }}
         run: |
           set -euo pipefail
-          case "$CACHE_KEY" in
-            state-v[1-9]-nhplug-demo-[0-9]*|state-v[1-9][0-9]-nhplug-demo-[0-9]*) ;;
-            state-nhplug-demo-*)
-              echo "::error::옛 캐시 네임스페이스($CACHE_KEY)는 계좌 가드가 없어 사용할 수 없습니다. state-v<NHPLUG_STATE_EPOCH>-nhplug-demo-<run_id> 로 백업 대상을 바꾸세요."
-              exit 1
-              ;;
-            *)
-              echo "::error::지원하지 않는 캐시 키 형식입니다: $CACHE_KEY"
-              exit 1
-              ;;
-          esac
+          if [ "${GITHUB_REF}" != "${PROBE_BRANCH}" ]; then
+            echo "::error::PROBE 는 ${PROBE_BRANCH} 에서만 실행합니다 (현재 ${GITHUB_REF})"
+            exit 1
+          fi
+          echo "PROBE 브랜치 가드 통과: ${GITHUB_REF}"
 
-      - name: Restore the exact snapshot
+      - name: 비밀 컨텍스트 미사용 확인 (정적 불변식)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 패턴은 파일에 리터럴로 남기지 않는다(자기 매칭 방지).
+          if grep -nE '\$\{\{[[:space:]]*sec' .github/workflows/backup_state.yml; then
+            echo "::error::PROBE 워크플로에 비밀 컨텍스트 참조가 남아 있습니다"
+            exit 1
+          fi
+          echo "PROBE: 비밀 컨텍스트 참조 0건 확인"
+
+      - name: fixture .state.json 생성 및 원본 SHA-256 기록
+        id: fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f .state.json .nhplug_expiry.json
+          # 결정적(deterministic) fixture — 바이트가 항상 같다.
+          printf '%s' '{"probe":"e2e-cache-path","schema":1,"T":3.0,"net_invested":1250.0,"pad":"0123456789abcdef0123456789abcdef"}' > .state.json
+          sum=$(sha256sum .state.json | awk '{print $1}')
+          echo "ORIG_SHA256=$sum" >> "$GITHUB_ENV"
+          echo "sha256=${sum}" >> "$GITHUB_OUTPUT"
+          echo "PROBE 원본 fixture sha256=${sum}"
+          cp .state.json /tmp/fixture-original.json
+
+      - name: 캐시 저장 (단일 path = 기존 정상 계약) — 최초 1회만
+        uses: actions/cache/save@v4
+        with:
+          path: .state.json
+          key: ${{ env.PROBE_KEY }}
+
+      - name: ① 복원 준비 (두 파일 모두 제거)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f .state.json .nhplug_expiry.json
+          test ! -e .state.json
+          test ! -e .nhplug_expiry.json
+          echo "PROBE ①: 복원 전 .state.json / .nhplug_expiry.json 제거 완료"
+
+      - name: ① 복원 (단일 path) — HIT 기대
+        id: hit1
         uses: actions/cache/restore@v4
         with:
           path: .state.json
-          key: ${{ matrix.key }}
-          fail-on-cache-miss: true
+          key: ${{ env.PROBE_KEY }}
 
-      - name: Validate and encrypt without printing state
+      - name: ① 검증 (HIT + SHA-256 일치)
         shell: bash
-        env:
-          PASSPHRASE: ${{ secrets.STATE_BACKUP_PASSPHRASE }}
         run: |
           set -euo pipefail
-          test -s .state.json
-          python3 -m json.tool .state.json > /dev/null
-          if [[ -z "$PASSPHRASE" ]]; then
-            echo "::error::STATE_BACKUP_PASSPHRASE is empty or unavailable"
+          hit="${{ steps.hit1.outputs.cache-hit }}"
+          if [ "$hit" != "true" ]; then
+            echo "::error::PROBE ① 실패: 단일 path 복원이 HIT 하지 않았습니다 (cache-hit=${hit})"
             exit 1
           fi
+          test -s .state.json || { echo "::error::PROBE ① 실패: 복원된 파일이 없습니다"; exit 1; }
+          got=$(sha256sum .state.json | awk '{print $1}')
+          if [ "$got" != "${ORIG_SHA256}" ]; then
+            echo "::error::PROBE ① 실패: SHA-256 불일치 (원본=${ORIG_SHA256} 복원=${got})"
+            exit 1
+          fi
+          cmp .state.json /tmp/fixture-original.json
+          echo "PROBE ① 통과: HIT + SHA-256 일치 + 바이트 동일 (${got})"
 
-          printf '%s' "$PASSPHRASE" |
-            gpg --batch --yes --pinentry-mode loopback \
-              --passphrase-fd 0 --symmetric \
-              --cipher-algo AES256 --s2k-digest-algo SHA256 \
-              --output "backup-${{ matrix.label }}.gpg" .state.json
-          test -s "backup-${{ matrix.label }}.gpg"
+      - name: ② 복원 준비 (두 파일 모두 제거)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f .state.json .nhplug_expiry.json
+          test ! -e .state.json
+          echo "PROBE ②: 복원 전 두 파일 제거 완료"
 
-          # 왕복 검증: 방금 만든 암호문을 다시 복호화해 원본과 바이트 단위로 같은지 확인합니다.
-          # (업로드 후 복호화 불가·손상 백업을 뒤늦게 발견하는 일을 막습니다)
-          printf '%s' "$PASSPHRASE" |
-            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
-              --decrypt --output roundtrip.state.json "backup-${{ matrix.label }}.gpg"
-          cmp .state.json roundtrip.state.json
-          rm -f roundtrip.state.json
-
-          # 원본 SHA-256 을 artifact 안의 파일로만 남깁니다 (공개 로그에는 값을 출력하지 않음).
-          # 복구 전 복호화본이 원본과 같은지 대조하는 기준값입니다.
-          sha256sum .state.json | awk '{print $1}' > "backup-${{ matrix.label }}.state.sha256"
-          sha256sum "backup-${{ matrix.label }}.gpg" | awk '{print $1}' > "backup-${{ matrix.label }}.gpg.sha256"
-
-          # 포함 종목만 로그에 표시 (값은 출력하지 않음). 이후 복구는 SOXL 만 수정하고 나머지는 보존해야 합니다.
-          python3 -c "import json;d=json.load(open('.state.json'));print('포함 종목:', sorted(k for k in d if isinstance(d[k], dict)))"
-          echo "왕복 검증 통과: 복호화본 == 원본"
-
-      - name: Upload encrypted snapshot only
-        uses: actions/upload-artifact@v4
+      - name: ② 복원 (복수 path = PR #36 깨진 형태) — MISS 기대
+        id: miss2
+        uses: actions/cache/restore@v4
         with:
-          name: backup-${{ matrix.label }}
           path: |
-            backup-${{ matrix.label }}.gpg
-            backup-${{ matrix.label }}.state.sha256
-            backup-${{ matrix.label }}.gpg.sha256
-          if-no-files-found: error
-          retention-days: 7
+            .state.json
+            .nhplug_expiry.json
+          key: ${{ env.PROBE_KEY }}
+
+      - name: ② 검증 (MISS 확인)
+        shell: bash
+        run: |
+          set -euo pipefail
+          hit="${{ steps.miss2.outputs.cache-hit }}"
+          if [ "$hit" = "true" ]; then
+            echo "::error::PROBE ② 실패: 복수 path 복원이 HIT 했습니다 (version 이 path 에 의존하지 않음 — 원인 가설 반증)"
+            exit 1
+          fi
+          if [ -e .state.json ]; then
+            echo "::error::PROBE ② 실패: MISS 인데 .state.json 이 생성되었습니다"
+            exit 1
+          fi
+          echo "PROBE ② 통과: 복수 path 복원은 MISS (PR #36 회귀 재현)"
+
+      - name: ③ 복원 준비 (두 파일 모두 제거)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f .state.json .nhplug_expiry.json
+          test ! -e .state.json
+          echo "PROBE ③: 복원 전 두 파일 제거 완료"
+
+      - name: ③ 복원 (단일 path = 수정안) — HIT 기대
+        id: hit3
+        uses: actions/cache/restore@v4
+        with:
+          path: .state.json
+          key: ${{ env.PROBE_KEY }}
+
+      - name: ③ 검증 (HIT + SHA-256 일치, ①과 동일 바이트)
+        shell: bash
+        run: |
+          set -euo pipefail
+          hit="${{ steps.hit3.outputs.cache-hit }}"
+          if [ "$hit" != "true" ]; then
+            echo "::error::PROBE ③ 실패: 수정안 단일 path 복원이 HIT 하지 않았습니다 (cache-hit=${hit})"
+            exit 1
+          fi
+          test -s .state.json || { echo "::error::PROBE ③ 실패: 복원된 파일이 없습니다"; exit 1; }
+          got=$(sha256sum .state.json | awk '{print $1}')
+          if [ "$got" != "${ORIG_SHA256}" ]; then
+            echo "::error::PROBE ③ 실패: SHA-256 불일치 (원본=${ORIG_SHA256} 복원=${got})"
+            exit 1
+          fi
+          cmp .state.json /tmp/fixture-original.json
+          echo "PROBE ③ 통과: HIT + SHA-256 일치 + 바이트 동일 (${got})"
+
+      - name: 결과 요약
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### PROBE cache path E2E 결과"
+            echo ""
+            echo "| 단계 | path | 기대 | cache-hit |"
+            echo "|---|---|---|---|"
+            echo "| ① | .state.json | HIT | ${{ steps.hit1.outputs.cache-hit }} |"
+            echo "| ② | .state.json + .nhplug_expiry.json | MISS | ${{ steps.miss2.outputs.cache-hit }} |"
+            echo "| ③ | .state.json | HIT | ${{ steps.hit3.outputs.cache-hit }} |"
+            echo ""
+            echo "원본 SHA-256: \\`${ORIG_SHA256}\\`"
+            echo "probe key: \\`${PROBE_KEY}\\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 정리 (워크스페이스 파일 삭제)
+        if: always()
+        shell: bash
+        run: rm -f .state.json .nhplug_expiry.json /tmp/fixture-original.json
