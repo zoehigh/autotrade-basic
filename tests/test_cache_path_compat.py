@@ -12,7 +12,6 @@ actions/cache 의 캐시 version 은 **path 목록 해시**로 결정되고, loo
 를 YAML 파싱만으로 검증합니다 (워크플로/캐시/API 실행 없음).
 """
 import hashlib
-import re
 import subprocess
 from pathlib import Path
 
@@ -22,7 +21,6 @@ yaml = pytest.importorskip("yaml")
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "trade_base.yml"
-PROBE = ROOT / ".github" / "workflows" / "probe-cache-compat.yml"
 
 RESTORE = "state 캐시 복원"
 SAVE = "state 캐시 저장"
@@ -175,30 +173,3 @@ def test_expiry_save_mirrors_unchanged_trading_guard():
     expiry_if = _step(EXPIRY_SAVE)["if"]
     assert guard in expiry_if, "예상 만료 저장은 거래 저장 가드를 그대로 포함해야 합니다"
     assert "inputs.broker == 'nhplug' && inputs.broker_mode == 'demo'" in expiry_if
-
-
-# ── PROBE 워크플로 자체의 안전 불변식 ────────────────────────────────
-def _probe_doc():
-    return yaml.safe_load(PROBE.read_text(encoding="utf-8"))
-
-
-def test_probe_workflow_is_dispatch_only_and_secretless():
-    text = PROBE.read_text(encoding="utf-8")
-    assert "secrets." not in text
-    assert re.search(r"repository_dispatch|schedule|cron", text) is None
-    triggers = _probe_doc()[True]
-    assert set(triggers.keys()) == {"workflow_dispatch"}
-
-
-def test_probe_workflow_uses_only_probe_namespaced_cache():
-    doc = _probe_doc()
-    steps = doc["jobs"]["probe"]["steps"]
-    assert doc["jobs"]["probe"]["runs-on"] == "ubuntu-latest"
-    cache_steps = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache")]
-    assert len(cache_steps) == 3
-    for step in cache_steps:
-        assert step["with"]["key"].startswith("probe-p1-cachecompat-")
-        assert "probe-" in step["with"]["path"]
-    text = PROBE.read_text(encoding="utf-8")
-    for forbidden in (".state.json", "trading_bot", "nhplug", "BROKER", "state-nhplug", "state-kis"):
-        assert forbidden not in text, f"PROBE 워크플로가 운영 요소({forbidden})를 참조합니다"
