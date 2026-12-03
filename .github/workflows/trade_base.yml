@@ -406,16 +406,28 @@ jobs:
         id: state-cache-restore
         uses: actions/cache/restore@v4
         with:
-          # .state.json 과 NHPlug 예상 만료 북키핑 파일을 **같은 캐시 키**로 함께
-          # 복원합니다. 북키핑 파일이 없는 캐시(구버전/첫 실행)는 fail-soft miss 로
-          # 무시되고 빈 기록에서 시작합니다 (별도 키/전역 파일을 만들지 않음).
-          path: |
-            .state.json
-            .nhplug_expiry.json
+          # actions/cache 의 캐시 version 은 **path 목록 해시**로 결정됩니다. 경로를
+          # 바꾸면 기존 캐시와 version 이 달라져 전부 miss(콜드 스타트)가 됩니다.
+          # 거래 state 는 PR #36 이전과 동일하게 **단일 .state.json** 만 사용합니다.
+          # (NHPlug 예상 만료 북키핑은 아래 별도 캐시 패밀리로 분리 — 경로/키 공유 금지)
+          path: .state.json
           key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
           restore-keys: |
             ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-', vars.NHPLUG_STATE_EPOCH) || format('state-{0}-{1}-', inputs.broker, inputs.broker_mode) }}
             ${{ (inputs.broker == 'kis') && format('state-{0}-', inputs.broker_mode) || '_no-legacy_' }}
+
+      # NHPlug Demo 예상 만료 북키핑은 **별도 캐시 패밀리**로 관리합니다. 거래 state
+      # 캐시와 path/키를 공유하면 actions/cache version 충돌로 서로 miss 가 나므로
+      # 경로(.nhplug_expiry.json)와 키 접두사(expiry-v{EPOCH}-nhplug-demo-)를 분리합니다.
+      # NHPlug Demo 에서만 실행되며, 다른 브로커/모드는 이 파일을 건드리지 않습니다.
+      - name: 예상 만료 북키핑 캐시 복원
+        if: ${{ inputs.broker == 'nhplug' && inputs.broker_mode == 'demo' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .nhplug_expiry.json
+          key: expiry-v${{ vars.NHPLUG_STATE_EPOCH }}-nhplug-demo-${{ github.run_id }}
+          restore-keys: |
+            expiry-v${{ vars.NHPLUG_STATE_EPOCH }}-nhplug-demo-
 
       # 외부 입력(trade_mode / vars.TRADE_MODE / broker_mode / broker / symbols)은 dispatch payload 등 외부에서 올 수
       # 있으므로 셸 스크립트에 `${{ }}` 로 직접 끼워 넣지 않고 env 로만 전달합니다 (셸 주입·출력 주입 방지).
@@ -1304,12 +1316,19 @@ jobs:
         uses: actions/cache/save@v4
         if: ${{ always() && (steps.resolve.outputs.trade_mode == 'LIVE' || steps.resolve.outputs.trade_mode == 'REPAIR') && steps.bot.outcome != 'skipped' && steps.bot.outputs.state_may_change != 'false' }}
         with:
-          # 복원과 같은 path/키 — NHPlug Demo 는 state-v{NHPLUG_STATE_EPOCH}-nhplug-demo-*.
-          # 북키핑 파일이 없으면 state 만 저장됩니다(actions/cache 는 존재하는 경로만 저장).
-          path: |
-            .state.json
-            .nhplug_expiry.json
+          # 복원과 같은 단일 path/키 — NHPlug 예상 만료 북키핑은 별도 캐시 패밀리로 분리.
+          path: .state.json
           key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
+
+      # NHPlug Demo 예상 만료 북키핑 저장 — 거래 state 와 분리된 캐시 패밀리.
+      # 저장 조건은 거래 state 저장 가드와 동일하게 유지하고(복사, 변경 금지),
+      # NHPlug Demo 범위에서만 실행합니다. 다른 브로커는 이 단계를 실행하지 않습니다.
+      - name: 예상 만료 북키핑 캐시 저장
+        uses: actions/cache/save@v4
+        if: ${{ inputs.broker == 'nhplug' && inputs.broker_mode == 'demo' && always() && (steps.resolve.outputs.trade_mode == 'LIVE' || steps.resolve.outputs.trade_mode == 'REPAIR') && steps.bot.outcome != 'skipped' && steps.bot.outputs.state_may_change != 'false' }}
+        with:
+          path: .nhplug_expiry.json
+          key: expiry-v${{ vars.NHPLUG_STATE_EPOCH }}-nhplug-demo-${{ github.run_id }}
 
       - name: state 캐시 저장 생략 안내
         if: ${{ always() && !((steps.resolve.outputs.trade_mode == 'LIVE' || steps.resolve.outputs.trade_mode == 'REPAIR') && steps.bot.outcome != 'skipped' && steps.bot.outputs.state_may_change != 'false') }}
