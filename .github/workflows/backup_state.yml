@@ -28,7 +28,7 @@ permissions:
   actions: read
 
 env:
-  PROBE_KEY: probe-e2e-cachepath-${{ github.run_id }}
+  PROBE_KEY: probe-e2e-cachepath-${{ github.run_id }}-${{ github.run_attempt }}
   PROBE_BRANCH: refs/heads/verify/e2e-cache-path-probe
 
 jobs:
