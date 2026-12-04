@@ -25,6 +25,13 @@ from test_kis_demo_odno_reuse_general_orders import (  # noqa: E402,F401
     N, _kis_demo, _meta, _new_row, _old_row,
 )
 
+# 시장 시계 고정: 새 주문 세션(2026-11-24)의 애프터아워가 끝난 다음 날 프리장 전
+# (2026-11-25 04:30 ET). 정산 대상 2026-11-24, 실행 대상 2026-11-25.
+pytestmark = [
+    pytest.mark.usefixtures("pinned_market_clock"),
+    pytest.mark.market_clock("2026-11-25T09:30:00+00:00"),
+]
+
 @pytest.fixture(autouse=True)
 def _kis_demo_env(monkeypatch):
     """정산 근거(Evidence)는 환경변수의 브로커 모드를 기록하므로, 실행 환경(.env/CI)과 무관하게 KIS 모의로 고정합니다."""

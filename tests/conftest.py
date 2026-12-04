@@ -234,6 +234,52 @@ def _force_broker_env(request):
     importlib.reload(config)
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "market_clock(at_utc): pinned_market_clock fixture 가 고정할 시각 (ISO 8601, 시간대 포함)",
+    )
+
+
+@pytest.fixture
+def pinned_market_clock(request, monkeypatch):
+    """미국 시장 시계(`broker.market_utils` 의 현재 시각)를 테스트 데이터의 거래 세션에 고정합니다.
+
+    정산 대상 세션·애프터아워 종료 판정은 `now` 를 받지 않으면 `market_utils` 가 실제 시계로
+    계산합니다. 그래서 테스트 데이터 날짜에 맞춘 테스트도 실행 시각(예: 미국 애프터아워 중)에 따라
+    `after_hours_not_ended` 로 보류돼 결과가 달라집니다. 이 fixture 는 그 시계만 고정하며,
+    게이트 자체는 그대로 동작합니다 (게이트 검증 테스트는 `now` 를 명시해 이 fixture 와 무관합니다).
+
+    opt-in 전용 (autouse 아님): 실제 시계로 날짜를 만들어 비교하는 테스트가 있어 전역 고정은 하지
+    않습니다. 사용하는 모듈에서 시각을 함께 지정합니다::
+
+        pytestmark = [
+            pytest.mark.usefixtures("pinned_market_clock"),
+            pytest.mark.market_clock("2026-10-26T09:30:00+00:00"),
+        ]
+    """
+    from datetime import datetime
+
+    import broker.market_utils as market_utils
+
+    marker = request.node.get_closest_marker("market_clock")
+    if marker is None or not marker.args:
+        pytest.fail("pinned_market_clock 에는 @pytest.mark.market_clock(<ISO 시각>) 이 필요합니다")
+    pinned = datetime.fromisoformat(marker.args[0])
+    if pinned.tzinfo is None:
+        pytest.fail("market_clock 시각에는 시간대가 있어야 합니다 (예: +00:00)")
+
+    class _PinnedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return pinned.astimezone().replace(tzinfo=None)
+            return pinned.astimezone(tz)
+
+    monkeypatch.setattr(market_utils, "datetime", _PinnedDatetime)
+    return pinned
+
+
 @pytest.fixture
 def fixtures_dir():
     """응답 fixture 디렉터리 경로."""
