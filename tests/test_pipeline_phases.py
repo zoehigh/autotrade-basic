@@ -40,6 +40,13 @@ from broker.base import Balance, OrderResult, PurchaseAmount, ReadOnlyBroker
 from broker.market_utils import us_session_in_progress
 from state import canonical_state_hash
 
+# 시장 시계 고정: `_fixed_now()` 와 같은 2026-10-26(월) 05:30 ET
+# (정산 대상 2026-10-23, 실행 대상 2026-10-26). 실행 시각과 무관하게 같은 세션을 봅니다.
+pytestmark = [
+    pytest.mark.usefixtures("pinned_market_clock"),
+    pytest.mark.market_clock("2026-10-26T09:30:00+00:00"),
+]
+
 
 # ── 공통 헬퍼 ─────────────────────────────────────────────────────
 
@@ -2335,16 +2342,21 @@ class TestSettlementIdPersistence:
         state_module.save_state("TQQQ", deepcopy(state))
 
         broker = _make_broker(balance_qty=10, history=[buyer])
+        started = datetime.now(timezone.utc).replace(microsecond=0)
         settled = pipeline.settle_positions(
             ReadOnlyBroker(broker), _symbol_config()
         )
+        finished = datetime.now(timezone.utc)
         assert settled.halt_reason is None
 
         # 실제 파일을 다시 읽어 필드가 남았는지 확인합니다.
         reloaded = state_module.load_state("TQQQ")
         assert reloaded["last_settlement_id"] == "run-test"
         assert reloaded["last_settlement_evidence"].endswith(".json")
-        assert reloaded["last_settlement_committed_at_utc"].startswith("2026-")
+        # 확정 시각은 이번 정산 중에 기록된 UTC 시각이어야 합니다 (연도 고정 없이 의미만 확인).
+        committed_at = datetime.fromisoformat(reloaded["last_settlement_committed_at_utc"])
+        assert committed_at.utcoffset() == timedelta(0)
+        assert started <= committed_at <= finished
 
         # 저장된 id 로 PREVIEW/EXECUTE 재계산용 SettledState 가 만들어져야 합니다.
         rebuilt = pipeline.settled_from_state(_symbol_config())
