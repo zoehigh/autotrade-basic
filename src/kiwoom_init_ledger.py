@@ -160,7 +160,9 @@ class GitRefLedger:
     """git ref 비강제(non-force) push CAS 어댑터 — **구현만 있고 활성화는 차단**.
 
     기록 1개 = 커밋 1개 (트리에는 `entry.json` 하나만). push 는 fast-forward 만 가능하므로
-    같은 head 에서 동시에 두 기록이 올라가면 하나만 성공합니다. 자동 재시도는 없습니다.
+    읽은 커밋 OID 를 정확한 부모로 쓰고 쓰기 직전 원격 head 가 그 OID 인지 재확인합니다(경합/재작성/롤백 거절).
+    자동 재시도는 없습니다. 한계: 보호 설정 없이 force 로 **앞선 유효 접두 이력으로 롤백**된 뒤 새로 읽는 것은
+    코드로 구별할 수 없으므로 force/삭제 차단 보호가 활성화 필수 조건입니다.
     `production_backend` 는 항상 False 입니다: 보호 설정/권한 E2E(main 등 다른 브랜치 쓰기 거부
     포함)는 이 저장소 밖에서 별도 승인으로 검증되어야 하며, 환경변수로 선언할 수 없습니다.
     활성화 조건은 docs/kiwoom-demo-state-epoch.md 참고.
@@ -173,6 +175,7 @@ class GitRefLedger:
             raise LedgerError("원장 ref 가 허용되지 않습니다")
         self.remote, self.ref, self.workdir, self.timeout = remote, ref, str(workdir), timeout
         self._run = runner or self._default_run
+        self._read_oid = self._read_tip = None
 
     def _default_run(self, args, input_text=None):
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "ledger",
@@ -193,12 +196,31 @@ class GitRefLedger:
             self._git("init", "-q")
 
     def read_raw(self):
+        """원격 head 를 읽고 **그 커밋 OID 를 토큰으로 보관**합니다 (append 는 이 OID 를 정확한 부모로 씀).
+
+        원격 ref 는 재작성될 수 있으므로 로컬 ref 의 fast-forward 가정에 기대지 않습니다. 매번 head 를 새로
+        받아 선형(부모 ≤ 1, 루트 1개) 이력과 트리 모양을 직접 검사하고, 내용은 핀된 genesis 부터 검증됩니다.
+        """
         self._ensure_repo()
-        # 강제(+) 없는 fetch: 이력이 재작성(non-ff)되면 실패 → fail-closed
-        self._git("fetch", "-q", "--no-tags", self.remote, f"{self.ref}:refs/ledger/head")
-        commits = self._git("rev-list", "--first-parent", "--reverse", "refs/ledger/head").split()
+        self._read_oid = self._read_tip = None
+        self._git("fetch", "-q", "--no-tags", self.remote, self.ref)
+        head = self._git("rev-parse", "FETCH_HEAD").strip()
+        parents = {}
+        for line in self._git("rev-list", "--parents", head).splitlines():
+            commit_id, *parent_ids = line.split()
+            if len(parent_ids) > 1:
+                raise LedgerError("원장 이력에 병합 커밋(부모 2개 이상)이 있습니다")
+            parents[commit_id] = parent_ids[0] if parent_ids else None
+        chain, cursor = [], head
+        while cursor is not None:
+            if cursor not in parents or cursor in chain:
+                raise LedgerError("원장 이력이 선형 조상 사슬이 아닙니다")
+            chain.append(cursor)
+            cursor = parents[cursor]
+        if len(chain) != len(parents):
+            raise LedgerError("원장 이력이 선형 조상 사슬이 아닙니다")
         entries = []
-        for commit_id in commits:
+        for commit_id in reversed(chain):
             tree = self._git("ls-tree", "-r", "--name-only", commit_id).split()
             if tree != ["entry.json"]:
                 raise LedgerError("원장 커밋 트리에 entry.json 외 파일이 있습니다")
@@ -206,15 +228,24 @@ class GitRefLedger:
                 entries.append(json.loads(self._git("show", f"{commit_id}:entry.json")))
             except ValueError as error:
                 raise LedgerError("원장 entry.json 이 JSON 이 아닙니다") from error
+        self._read_oid = head
+        self._read_tip = entries[-1].get("hash") if entries and isinstance(entries[-1], dict) else None
         return entries
 
     def append_raw(self, entry, expected_head):
         self._ensure_repo()
+        oid, tip = self._read_oid, self._read_tip
+        self._read_oid = self._read_tip = None  # 토큰은 1회용 — 결과와 무관하게 재사용 불가
+        if expected_head and (not oid or tip != expected_head):
+            raise LedgerError("직전 읽기 토큰(커밋 OID)이 없거나 head 와 다릅니다 — 다시 읽어야 합니다")
+        if expected_head:
+            # 쓰기 전 사전 확인(쓰기 없음): 읽은 뒤 원격이 재작성/롤백/전진했으면 거절
+            remote_head = self._git("ls-remote", self.remote, self.ref).split()
+            if remote_head[:1] != [oid]:
+                raise AppendRejected("원격 head 가 읽은 시점과 다릅니다 (재작성/롤백/경합)")
         blob = self._git("hash-object", "-w", "--stdin", input_text=json.dumps(entry, sort_keys=True)).strip()
         tree = self._git("mktree", input_text=f"100644 blob {blob}\tentry.json\n").strip()
-        args = ["commit-tree", tree, "-m", f"ledger {entry['seq']}"]
-        if expected_head:
-            args += ["-p", self._git("rev-parse", "refs/ledger/head").strip()]
+        args = ["commit-tree", tree, "-m", f"ledger {entry['seq']}"] + (["-p", oid] if expected_head else [])
         commit_id = self._git(*args).strip()
         try:
             result = self._run(["push", "--porcelain", self.remote, f"{commit_id}:{self.ref}"], None)

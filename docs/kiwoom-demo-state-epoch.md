@@ -46,19 +46,24 @@ REPAIR 에는 생성 경로를 추가하지 않았습니다. NHPlug Demo 와 다
 ### 단계와 원자적 소모
 | 단계 | 실행 | 원장 기록 | 하는 일 |
 |---|---|---|---|
-| `init` | 쓰기 잡 A | `INIT_STARTED` | 서명된 승인 검증 → 기록(소모) → T=0 state 설치. 비공개 manifest 를 **기록 전에** 생성 |
-| `install` | 쓰기 잡 B(**새 러너**) | `INSTALLED` | 복원한 state 의 정확한 스냅샷 해시가 manifest·공개 커밋먼트와 같음을 증명 |
-| `handoff` | 쓰기 잡 C(**새 러너**) | `HANDOFF_CONSUMED` | 초기 스냅샷 소모 후 state 를 `HANDED_OFF` 표식(원장 기록 해시+HMAC 증명)으로 교체 |
+| `init` | 쓰기 잡 A (`ops/kiwoom_init_cli.py init`) | `INIT_STARTED` | 서명된 승인 검증 → 기록(소모) → T=0 state 설치. 비공개 manifest 를 **기록 전에**, 성공 영수증(`started`)을 설치 검증 **후에** 생성 |
+| `install` | 쓰기 잡 B(**새 러너**, `install`) | `INSTALLED` | `started` 영수증 + 복원 state 의 정확한 스냅샷 해시가 manifest·공개 커밋먼트와 같음을 증명 → 기록, 성공 후 `installed` 영수증 |
+| 첫 핸드오프 | **전용 첫 SETTLE 호출**(`LIVE`+`RUN_PHASE=SETTLE`+`KIWOOM_FIRST_HANDOFF_MANIFEST`) | `HANDOFF_CONSUMED` | **같은 호출 안에서** `installed` 영수증·복원본 해시를 확인하고 소모 기록. 성공이 확인되면 **프로세스 메모리 안의** 능력으로 초기 state 를 채택하고 HANDED_OFF 표식을 달아 진행 결과와 함께 저장 |
+- **핸드오프된 T=0 스냅샷은 어디에도 저장되지 않습니다.** 첫 호출이 진행(정산 커밋)하지 못하면 state 는 INITIAL 로 남고 원장은 이미 소모된 상태 → 정기 잡은 모두 거부, 수동 복구만 (환불 없음).
+- 단계 이동은 **긍정적 영수증**으로만: 앞 호출이 성공 반환한 뒤에만 비공개로 기록(HMAC). 응답 유실/결과 불명(`AppendAmbiguous`, CLI 3)이면 이력에 기록이 보여도 영수증이 없어 다음 단계를 거부하며, 조회로 성공 재해석하지 않습니다.
 - 초기 state: T=0, 보유/순투입/시드 0, 빈 원장·주문 메타, 리버스 비활성, fence 없음, 현재 `account_guard`(신뢰 설정에서 독립 계산한 기대 가드와 일치해야 함).
-- 정기 잡은 읽기 전용(`ReadOnlyLedger`): `HANDED_OFF` 표식 + 원장 이력 4개(마지막 `HANDOFF_CONSUMED`)의 해시/세대 ID 일치 + 증명이 맞을 때만 통과.
-  `INITIAL` 표식(초기 스냅샷)은 핸드오프 전·후, 어떤 캐시 이름으로 복원돼도 거부합니다.
+- **정기 잡 게이트(`adopt_regular_state`, 읽기 전용)** — state 를 채택하는 모든 지점(SETTLE, plan 승인 `_approve_plan_file`, `settled_from_state`,
+  EXECUTE 의 `_reload_approved_plan`·`_skip_approved_plan`·`_execute_approved_plan`) 과 **매 `broker.place_order` 직전**에 적용됩니다.
+  통과 조건: ① HANDED_OFF 표식(원장 HANDOFF_CONSUMED 해시·세대 ID 일치, 종목별 HMAC 증명) ② **진행된 내용**(`last_settlement_id`/`last_updated` 있음 또는 T/원장 등이 초기가 아님).
+  **초기 내용은 표식이 유효해도 항상 거부**하므로 초기/핸드오프 스냅샷의 복원·이식·재생이 통하지 않습니다. 원장 읽기 실패도 중단.
+  진행된 이전 state 로의 롤백은 일반 캐시 롤백 위험이며 별도 스냅샷 원장은 범위 밖입니다.
 - 세대 ID 는 운영자 승인에 들어 있는 무작위 값입니다 (지문 비밀값·인증키·run ID 와 무관).
 - **승인 서명은 운영자 Ed25519 개인키**(러너에 없음), 러너는 공개키(`KIWOOM_INIT_APPROVER_PUBKEY`)로 검증만 하고
   계좌 지문(HMAC 비밀값)은 별개 체계입니다. 승인은 원장 genesis 핀·ledger_id·namespace·계좌 지문 커밋먼트(`scope_salt`)·종목·만료에 묶입니다.
 - 원장 1개 = 초기화 1회: 같은 승인/다른 승인 모두 재초기화 불가 (환불/재초기화 없음). 새 계좌·새 epoch = 새 원장 + 새 genesis 핀.
-- 쓰기는 한 번만 시도하고 재시도하지 않습니다. 결과 불명(`AppendAmbiguous`, CLI 종료 코드 3)이나 중간 크래시는 그 세대를 멈춘 채 남기며,
-  나중에 이력에서 내 기록이 보여도 성공으로 재해석하지 않습니다. 복구는 **별도 승인된 수동 절차**만 (코드 경로 없음).
-- 환경변수: `KIWOOM_INIT_APPROVER_PUBKEY`, `KIWOOM_INIT_APPROVAL`, `KIWOOM_INIT_LEDGER_GENESIS`(공개 값). 보호 설정이 검증됐다고 선언하는 변수는 **없습니다**.
+- 쓰기는 한 번만 시도하고 재시도하지 않습니다. 복구는 **별도 승인된 수동 절차**만 (코드 경로 없음).
+- 환경변수: `KIWOOM_INIT_APPROVER_PUBKEY`, `KIWOOM_INIT_APPROVAL`, `KIWOOM_INIT_LEDGER_GENESIS`(공개 값), `KIWOOM_FIRST_HANDOFF_MANIFEST`(경로 요청일 뿐 — 능력은 소모 성공 시에만 생김).
+  보호 설정이 검증됐다고 선언하는 변수는 **없습니다**.
 
 ### 공개 원장 (`src/kiwoom_init_ledger.py`)
 공개 기록에는 **무작위 ID · salt 커밋먼트 · 이력 링크(prev/hash)** 만 있습니다 (화이트리스트 필드, 지문/계좌/키/잔고/전략/승인/salt 없음).
@@ -67,7 +72,7 @@ REPAIR 에는 생성 경로를 추가하지 않았습니다. NHPlug Demo 와 다
 |---|---|---|
 | `BlockedLedger` | False | **기본 — 전부 거부(활성화 하드 차단)** |
 | `LocalFileLedger` | False | 테스트/로컬 모델 전용 (O_EXCL, 같은 호스트) |
-| `GitRefLedger` | False | git ref 비강제 push CAS 어댑터 — **구현만, 운영 비활성** (로컬 bare 저장소로만 오프라인 검증) |
+| `GitRefLedger` | False | git ref 비강제 push CAS 어댑터 — **구현만, 운영 비활성** (로컬 bare 저장소로만 오프라인 검증). 읽은 커밋 OID 를 1회용 토큰으로 보관해 정확한 부모로 쓰고 쓰기 전 원격 head 재확인, 읽을 때 선형(부모≤1)·트리(`entry.json` 만) 검사 |
 `set_ledger()` 는 `allow_non_production=True` 없이는 비운영 백엔드를 주입하지 않으며, 이 저장소에는 `production_backend=True` 인 백엔드가 없습니다.
 
 ### 실제 백엔드 활성화 조건 (이 저장소 밖, 별도 승인 후 코드 변경으로만)
@@ -78,6 +83,8 @@ REPAIR 에는 생성 경로를 추가하지 않았습니다. NHPlug Demo 와 다
 환경변수 토글만으로 (a)~(c) 를 주장할 수 없습니다. 쓰기 잡용 워크플로(전용 Environment·최소 권한)도 이 저장소에는 없습니다.
 
 ### 잔여 위험/한계
-- 로컬 manifest 재사용 금지(O_EXCL)는 같은 디렉터리 안에서만 막습니다. 다른 러너에서의 재시도는 원장 이력 상태 머신과 승인 만료로 막습니다.
+- force 로 **앞선 유효 접두 이력으로 롤백**된 원장은 새로 읽으면 유효해 보여 코드로 구별 불가 → force/삭제 차단 보호가 활성화 필수 조건입니다.
+- 첫 SETTLE 호출이 LIVE 에서 state 저장(정산 커밋)까지 가는지는 오프라인에서 게이트까지만 검증했습니다 (못 가면 안전하게 멈추고 수동 복구).
+- 로컬 manifest/영수증 재사용 금지(O_EXCL)는 같은 디렉터리 안에서만 막습니다. 다른 러너에서의 재시도는 원장 이력 상태 머신과 승인 만료로 막습니다.
 - `HANDED_OFF` 표식은 지문 비밀값 HMAC 증명입니다 (비밀값 보유자는 위조 가능). 계좌 라벨이 실제 계좌 신원을 증명하지 않는다는 한계는 그대로입니다.
 - 초기 state 가 정기 첫 실행의 정산 경로(`last_settlement_id` 없음 등)에서 어떻게 동작하는지는 이 오프라인 구현에서 게이트까지만 검증했습니다.

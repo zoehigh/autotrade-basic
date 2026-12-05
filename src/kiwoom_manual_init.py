@@ -1,17 +1,20 @@
-"""Kiwoom Demo 수동 초기화 (주문 없음) + 일반 실행 게이트.
+"""Kiwoom Demo 수동 초기화 (주문 없음) + 정기 실행 게이트.
 
 정기 거래(DRY/LIVE)는 state 를 **만들지 않습니다**. 없음/손상/불일치는 모두 중단이고, 새 state 는
 이 모듈의 전용 단계(`ops/kiwoom_init_cli.py`)로만 만들어집니다 (REPAIR 에 생성 경로 없음).
 
 단계 (공개 원장 이력과 1:1):  INIT_STARTED → INSTALLED → HANDOFF_CONSUMED
-  initialize : 서명된 승인 검증 → 원장에 INIT_STARTED(소모) → T=0 초기 state 설치 (비공개 manifest 기록)
-  install    : **새 러너**가 복원한 state 의 해시가 manifest/공개 커밋먼트와 정확히 같음을 증명 → INSTALLED
-  handoff    : 같은 증명 후 HANDOFF_CONSUMED 로 초기 스냅샷을 소모하고 state 를 HANDED_OFF 표식으로 교체
-일반 실행은 HANDED_OFF 표식 + 원장의 HANDOFF_CONSUMED 가 맞을 때만 진행합니다 (읽기 전용).
-초기 스냅샷은 핸드오프 후 어떤 캐시 이름으로 복원돼도 표식(INITIAL)이 거부합니다.
+  initialize : 서명된 승인 검증 → 원장에 INIT_STARTED(소모) → T=0 초기 state 설치 (비공개 manifest·영수증)
+  install    : **새 러너**가 복원한 state 해시가 manifest/공개 커밋먼트와 정확히 같음을 증명 → INSTALLED
+  첫 핸드오프: 전용 첫 SETTLE 호출(`consume_first_handoff`)이 **같은 호출 안에서** HANDOFF_CONSUMED 를 기록하고,
+              성공이 확인된 경우에만 **프로세스 메모리 안의** 능력(capability)으로 초기 state 를 채택해 진행합니다.
+              핸드오프된 T=0 스냅샷은 어디에도 저장되지 않습니다.
+정기 잡(읽기 전용)은 ① HANDED_OFF 표식 + 원장 HANDOFF_CONSUMED 일치 ② **진행된(초기 내용이 아닌) state** 일 때만
+통과합니다. 초기 내용(T=0·빈 원장·정산 없음)은 표식이 맞아도 항상 거부합니다 (복원/이식/재생 방지).
 
-모든 쓰기는 한 번만 시도하고 재시도하지 않습니다. 쓰기 결과가 불분명하거나 중간에 죽으면 그 세대는
-멈춘 채 남고 (환불/재초기화 없음) 별도 승인된 수동 복구만 가능합니다.
+단계 사이는 **긍정적 영수증**(앞 단계 호출이 성공 반환한 뒤에만 비공개로 기록)으로만 넘어갑니다.
+쓰기 결과가 불분명(손실된 응답 포함)하면 영수증이 없으므로 다음 단계는 이력에 기록이 보여도 거부합니다
+(조회로 재해석하지 않음). 환불/재초기화 없음 — 별도 승인된 수동 복구만.
 승인 서명(운영자 Ed25519 개인키)은 러너의 지문 계산(HMAC 비밀값)과 서로 다른 키 체계입니다.
 """
 
@@ -103,12 +106,9 @@ def _initial_record(generation_id):
     return state._state_record(record)
 
 
-def initial_record_problems(record, generation_id) -> list[str]:
-    """T=0·보유 0·순투입 0·빈 원장·리버스 비활성·fence 없음 + INITIAL 표식."""
+def initial_content_problems(record) -> list[str]:
+    """거래 내용이 '초기(T=0)' 인지 — 문제 목록이 비어 있으면 초기 내용입니다 (표식과 무관)."""
     problems = []
-    marker = record.get("init_generation") or {}
-    if marker != {"generation_id": generation_id, "phase": PHASE_INITIAL}:
-        problems.append("초기 세대 표식이 다릅니다")
     zero = {"T": 0, "net_invested": 0, "position_qty": 0, "effective_seed": 0}
     empty = ("settlement_ledger", "sell_t_effects", "orders_meta", "reverse_mode",
              "balance_mismatch", "additional_loc_odno", "close_prices")
@@ -120,6 +120,14 @@ def initial_record_problems(record, generation_id) -> list[str]:
         problems.append("주문 fence 가 있습니다")
     if record.get("last_updated") or record.get("last_settlement_id"):
         problems.append("워터마크/정산 id 가 비어 있지 않습니다")
+    return problems
+
+
+def initial_record_problems(record, generation_id) -> list[str]:
+    """설치 직후 레코드: 초기 내용 + INITIAL 표식."""
+    problems = initial_content_problems(record)
+    if (record.get("init_generation") or {}) != {"generation_id": generation_id, "phase": PHASE_INITIAL}:
+        problems.append("초기 세대 표식이 다릅니다")
     return problems
 
 
@@ -181,6 +189,48 @@ def _restored_snapshot(env, manifest, history, upto_event):
     return all_states, digest
 
 
+# ── 단계 영수증 (앞 단계 호출이 **성공 반환한 뒤에만** 기록) ───────────────
+def _secret(env) -> bytes:
+    value = str(env.get("ACCOUNT_FINGERPRINT_SECRET", "")).strip()
+    if not value:
+        raise InitBlocked("ACCOUNT_FINGERPRINT_SECRET 가 없습니다")
+    return value.encode("utf-8")
+
+
+def _mac(env, *parts) -> str:
+    return hmac.new(_secret(env), "|".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _receipt_path(manifest_path, stage):
+    return f"{manifest_path}.{stage}.receipt"
+
+
+def _write_receipt(env, manifest_path, stage, generation_id, entry):
+    """성공이 확인된 호출만 영수증을 만듭니다. 불명/실패/크래시는 영수증이 없어 다음 단계가 거부됩니다."""
+    body = {"stage": stage, "entry_hash": entry["hash"],
+            "mac": _mac(env, "receipt-v1", stage, generation_id, entry["hash"])}
+    fd = os.open(_receipt_path(manifest_path, stage), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(body, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _require_receipt(env, manifest_path, stage, generation_id, entry):
+    try:
+        with open(_receipt_path(manifest_path, stage), "r", encoding="utf-8") as f:
+            body = json.load(f)
+        ok = (body["stage"] == stage and body["entry_hash"] == entry["hash"]
+              and hmac.compare_digest(body["mac"], _mac(env, "receipt-v1", stage, generation_id, entry["hash"])))
+    except (OSError, ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise InitBlocked(
+            f"{stage} 성공 영수증이 없거나 원장 기록과 맞지 않습니다 — 이력에 기록이 보여도 성공으로 "
+            "재해석하지 않습니다 (별도 승인된 수동 복구 필요)"
+        )
+
+
 # ── 전용 쓰기 단계 ───────────────────────────────────────────────
 def initialize(env, ledger, manifest_path, symbols, *, now=None):
     """1단계. 승인 소모(INIT_STARTED) 후 T=0 state 를 설치합니다. 주문/브로커 호출 없음."""
@@ -216,63 +266,81 @@ def initialize(env, ledger, manifest_path, symbols, *, now=None):
     state._write_all_states_atomic(all_states)
     if snapshot_hash(state._read_all_states()) != digest:
         raise InitBlocked("설치된 state 가 기대 스냅샷과 다릅니다")
+    _write_receipt(env, manifest_path, "started", generation_id, entry)
     return entry
 
 
 def install(env, ledger, manifest_path):
-    """2단계(새 러너). 복원본 해시 증명 후 INSTALLED 기록."""
+    """2단계(새 러너). INIT_STARTED 영수증 + 복원본 해시 증명 후 INSTALLED 기록."""
     _require_kiwoom_demo()
     manifest = _read_manifest(manifest_path)
     pin = str(env.get(GENESIS_PIN_ENV, "")).strip().lower()
     history = ledger.read(pin)
     if len(history) != 2:
         raise InitBlocked("INSTALLED 는 INIT_STARTED 직후에만 기록할 수 있습니다")
+    _require_receipt(env, manifest_path, "started", manifest["generation_id"], history[1])
     _, digest = _restored_snapshot(env, manifest, history, ledger_mod.STARTED)
     entry = ledger_mod.new_entry(
         ledger_mod.INSTALLED, history[-1], commitment=ledger_mod.commit(manifest["salt"], "installed", digest),
         generation_id=manifest["generation_id"],
     )
     ledger.append(entry, pin, history)
+    _write_receipt(env, manifest_path, "installed", manifest["generation_id"], entry)
     return entry
 
 
-def _handoff_proof(env, generation_id, entry_hash) -> str:
-    secret = str(env.get("ACCOUNT_FINGERPRINT_SECRET", "")).strip()
-    if not secret:
-        raise InitBlocked("ACCOUNT_FINGERPRINT_SECRET 가 없습니다")
-    return hmac.new(secret.encode("utf-8"), f"{_PROOF_DOMAIN}|{generation_id}|{entry_hash}".encode("utf-8"),
-                    hashlib.sha256).hexdigest()
+# ── 첫 핸드오프: 같은 호출 안의 소모 + 메모리 능력 ──────────────────────
+FIRST_HANDOFF_MANIFEST_ENV = "KIWOOM_FIRST_HANDOFF_MANIFEST"
+_first_handoff = None  # 프로세스 메모리 전용 능력 — consume 성공 시에만 설정, 저장/전달 불가
 
 
-def handoff(env, ledger, manifest_path):
-    """3단계(새 러너). 초기 스냅샷을 소모(HANDOFF_CONSUMED)하고 state 를 HANDED_OFF 로 교체."""
+def _handoff_proof(env, generation_id, entry_hash, symbol) -> str:
+    return _mac(env, _PROOF_DOMAIN, generation_id, entry_hash, str(symbol).upper())
+
+
+def consume_first_handoff(env, manifest_path, *, backend=None):
+    """전용 첫 SETTLE 호출 전용. 초기 스냅샷을 소모(HANDOFF_CONSUMED)하고 메모리 능력을 만듭니다.
+
+    성공 반환이 확인된 경우에만 능력이 생깁니다. 불명/거절/예외면 능력 없음 (재시도 없음).
+    """
+    global _first_handoff
     _require_kiwoom_demo()
+    if _first_handoff is not None:
+        raise InitBlocked("이 프로세스에서 이미 첫 핸드오프가 소모되었습니다")
+    ledger = ledger_mod.WritableLedger(backend or ledger_mod.get_ledger())
     manifest = _read_manifest(manifest_path)
     pin = str(env.get(GENESIS_PIN_ENV, "")).strip().lower()
     history = ledger.read(pin)
     if len(history) != 3:
-        raise InitBlocked("HANDOFF 는 INSTALLED 직후에만 기록할 수 있습니다")
-    all_states, digest = _restored_snapshot(env, manifest, history, ledger_mod.INSTALLED)
-    if ledger_mod.commit(manifest["salt"], "installed", digest) != history[-1]["commitment"]:
+        raise InitBlocked("첫 핸드오프는 INSTALLED 직후에만 소모할 수 있습니다")
+    _require_receipt(env, manifest_path, "installed", manifest["generation_id"], history[2])
+    _, digest = _restored_snapshot(env, manifest, history, ledger_mod.INSTALLED)
+    if ledger_mod.commit(manifest["salt"], "installed", digest) != history[2]["commitment"]:
         raise InitBlocked("INSTALLED 커밋먼트가 복원본과 다릅니다")
-    generation_id = manifest["generation_id"]
     entry = ledger_mod.new_entry(
         ledger_mod.HANDOFF, history[-1], commitment=ledger_mod.commit(manifest["salt"], "handoff", digest),
-        generation_id=generation_id,
+        generation_id=manifest["generation_id"],
     )
-    ledger.append(entry, pin, history)  # 단일 소모 — 이후 실패해도 환불 없음
-    for record in all_states.values():
-        record["init_generation"] = {
-            "generation_id": generation_id, "phase": PHASE_HANDED_OFF, "handoff_entry": entry["hash"],
-            "proof": _handoff_proof(env, generation_id, entry["hash"]),
-        }
-    state._write_all_states_atomic(all_states)
+    ledger.append(entry, pin, history)  # 단일 소모 — 예외면 능력 없음, 환불 없음
+    _first_handoff = {"generation_id": manifest["generation_id"], "entry_hash": entry["hash"],
+                      "symbols": set(manifest["symbols"])}
     return entry
 
 
-# ── 일반 실행 게이트 (읽기 전용) ─────────────────────────────────
-def assert_regular_run_state(symbol, loaded_state, *, env=None, ledger=None):
-    """정기 DRY/LIVE 가 state 를 쓰기 전에 호출 — 핸드오프된 정당한 state 만 통과."""
+# ── 정기 실행 게이트 (읽기 전용 원장; 첫 핸드오프 호출만 예외) ─────────────────
+def _handed_off_marker(env, symbol, generation_id, entry_hash):
+    return {"generation_id": generation_id, "phase": PHASE_HANDED_OFF, "handoff_entry": entry_hash,
+            "proof": _handoff_proof(env, generation_id, entry_hash, symbol)}
+
+
+def adopt_regular_state(symbol, loaded_state, *, allow_first_handoff=False, env=None, backend=None):
+    """state 를 채택(읽기/계획/승인/주문)하기 전 항상 통과해야 하는 게이트.
+
+    - 없음/손상/표식 없음/초기 내용 → 거부 (표식이 유효해도 초기 내용은 거부)
+    - 진행된 state + 유효 HANDED_OFF 표식 + 원장 HANDOFF_CONSUMED 일치 → 통과
+    - `allow_first_handoff` (전용 첫 SETTLE) 에서만: INITIAL 초기 state 를 **같은 호출 안에서** 소모 후
+      메모리 능력으로 채택하고 loaded_state 에 HANDED_OFF 표식을 달아 진행 저장되게 합니다.
+    """
     env = os.environ if env is None else env
     symbol = str(symbol).upper()
     if loaded_state.get("_state_unavailable"):
@@ -281,14 +349,39 @@ def assert_regular_run_state(symbol, loaded_state, *, env=None, ledger=None):
             "만들지 않습니다. 수동 초기화/복구 절차를 사용하세요"
         )
     marker = loaded_state.get("init_generation")
-    if not isinstance(marker, dict) or marker.get("phase") != PHASE_HANDED_OFF:
-        raise InitBlocked(f"{symbol} state 에 핸드오프 완료 표식이 없습니다 (초기 스냅샷/레거시 state 거부)")
+    if not isinstance(marker, dict):
+        raise InitBlocked(f"{symbol} state 에 초기화 세대 표식이 없습니다 (레거시 state 거부)")
+    is_initial = not initial_content_problems(loaded_state)
+    if marker.get("phase") == PHASE_INITIAL:
+        if not (allow_first_handoff and is_initial):
+            raise InitBlocked(f"{symbol} 초기 스냅샷은 정기 실행에서 채택할 수 없습니다 (전용 첫 핸드오프 호출만)")
+        manifest_path = str(env.get(FIRST_HANDOFF_MANIFEST_ENV, "")).strip()
+        if _first_handoff is None:
+            if not manifest_path:
+                raise InitBlocked(f"{symbol} 첫 핸드오프 manifest 가 지정되지 않았습니다")
+            consume_first_handoff(env, manifest_path, backend=backend)
+        cap = _first_handoff
+        if marker.get("generation_id") != cap["generation_id"] or symbol not in cap["symbols"]:
+            raise InitBlocked(f"{symbol} 세대가 이 호출의 첫 핸드오프 능력과 다릅니다")
+        loaded_state["init_generation"] = _handed_off_marker(env, symbol, cap["generation_id"], cap["entry_hash"])
+        return
+    if marker.get("phase") != PHASE_HANDED_OFF:
+        raise InitBlocked(f"{symbol} state 표식 단계가 올바르지 않습니다")
+    if is_initial:
+        raise InitBlocked(f"{symbol} 핸드오프 표식이 있어도 초기 내용 state 는 거부합니다 (복원/이식/재생 방지)")
     pin = str(env.get(GENESIS_PIN_ENV, "")).strip().lower()
-    history = ledger_mod.ReadOnlyLedger(ledger or ledger_mod.get_ledger()).read(pin)
+    history = ledger_mod.ReadOnlyLedger(backend or ledger_mod.get_ledger()).read(pin)
     last = history[-1]
     if len(history) != 4 or last["event"] != ledger_mod.HANDOFF or last["hash"] != marker.get("handoff_entry") \
             or last["generation_id"] != marker.get("generation_id"):
         raise InitBlocked(f"{symbol} state 표식이 원장의 HANDOFF_CONSUMED 와 맞지 않습니다")
-    expected = _handoff_proof(env, last["generation_id"], last["hash"])
+    expected = _handoff_proof(env, last["generation_id"], last["hash"], symbol)
     if not hmac.compare_digest(expected, str(marker.get("proof", ""))):
         raise InitBlocked(f"{symbol} 핸드오프 표식 증명이 맞지 않습니다")
+
+
+def require_regular_state(symbol, loaded_state, *, allow_first_handoff=False):
+    """Kiwoom Demo 일 때만 게이트를 적용 (그 외 브로커/모드는 아무것도 하지 않음)."""
+    broker, mode = state._namespace_context()
+    if (broker.lower(), mode.lower()) == ("kiwoom", "demo"):
+        adopt_regular_state(symbol, loaded_state, allow_first_handoff=allow_first_handoff)

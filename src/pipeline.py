@@ -1763,6 +1763,7 @@ def _approve_plan_file(
 
     symbol = plan_data.get("symbol", "")
     state = _tb().load_state(symbol)
+    _assert_kiwoom_regular_state(symbol, state)
     assert_no_pending_fence(state, symbol)
     actual_hash = canonical_state_hash(state)
     if plan_data.get("state_hash") != actual_hash:
@@ -2992,7 +2993,11 @@ def _settle_positions(
     print("\n[Step 1] T값 로드 중...")
 
     state = tb.load_state(symbol)
-    _assert_kiwoom_regular_state(symbol, state)  # Kiwoom Demo: 핸드오프된 state 만 (DRY/LIVE 공통)
+    # Kiwoom Demo: 핸드오프된 진행 state 만 (DRY/LIVE 공통). 첫 핸드오프 소모는 LIVE+SETTLE 전용 호출에서만.
+    _assert_kiwoom_regular_state(
+        symbol, state,
+        first_handoff=(tb.TRADE_MODE == "LIVE" and os.getenv("RUN_PHASE", "").strip().upper() == "SETTLE"),
+    )
     # 정산 대상/실행 대상 세션을 state 에 바인딩합니다. PREVIEW/APPROVE/EXECUTE 는
     # 이 값으로 세션을 검증하므로 KST 아침↔저녁 실행의 ET 날짜 차이를 흡수합니다.
     state["settled_session"] = settled_session
@@ -3928,14 +3933,11 @@ def _authorize_namespaced_bootstrap(symbol, state_unavailable, *, consume=True):
     )
 
 
-def _assert_kiwoom_regular_state(symbol, loaded_state):
-    """Kiwoom Demo 정기 실행: 없음/손상/미핸드오프/초기 스냅샷 state 는 중단 (읽기 전용 원장 확인)."""
+def _assert_kiwoom_regular_state(symbol, loaded_state, *, first_handoff=False):
+    """Kiwoom Demo state 채택 게이트 (그 외 브로커는 무동작). first_handoff 는 전용 첫 SETTLE 만."""
     import kiwoom_manual_init
-    import state_bootstrap
 
-    broker, broker_mode = _namespace_context()
-    if state_bootstrap.is_gated(broker, broker_mode):
-        kiwoom_manual_init.assert_regular_run_state(symbol, loaded_state)
+    kiwoom_manual_init.require_regular_state(symbol, loaded_state, allow_first_handoff=first_handoff)
 
 
 def settled_from_state(symbol_config, state=None, *, settlement_run_id=None):
@@ -3946,6 +3948,7 @@ def settled_from_state(symbol_config, state=None, *, settlement_run_id=None):
     """
     symbol = symbol_config["symbol"]
     state = state if state is not None else _tb().load_state(symbol)
+    _assert_kiwoom_regular_state(symbol, state)
     if state.get("_state_unavailable"):
         raise RuntimeError(
             f"{symbol} 상태를 확인할 수 없습니다: {state.get('_state_unavailable')}"

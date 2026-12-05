@@ -3,7 +3,8 @@
 
   init MANIFEST      승인 소모(INIT_STARTED) + T=0 state 설치, 비공개 manifest 생성
   install MANIFEST   (새 러너) 복원 state 해시 증명 후 INSTALLED
-  handoff MANIFEST   (새 러너) 초기 스냅샷 소모(HANDOFF_CONSUMED) + state 를 HANDED_OFF 로 교체
+  (첫 핸드오프는 CLI 가 아니라 전용 첫 SETTLE 호출이 같은 호출 안에서 소모합니다 —
+   KIWOOM_FIRST_HANDOFF_MANIFEST 지정, docs/kiwoom-demo-state-epoch.md)
   sign KEY_FILE PAYLOAD_FILE   운영자 오프라인 승인 서명 (개인키 파일은 러너에 두지 않음)
 
 종료 코드: 0 성공 / 1 차단(아무것도 소모 안 됐거나 수동 확인 필요) / 2 사용법 / 3 쓰기 결과 불명(재시도 금지).
@@ -28,8 +29,8 @@ def main(argv=None, env=None):
         key = bytes.fromhex(Path(argv[1]).read_text(encoding="utf-8").strip())
         print(mi.sign_approval(key, json.loads(Path(argv[2]).read_text(encoding="utf-8"))))
         return 0
-    if cmd not in ("init", "install", "handoff") or len(argv) != 2:
-        print("usage: kiwoom_init_cli.py init|install|handoff MANIFEST | sign KEY_FILE PAYLOAD_FILE")
+    if cmd not in ("init", "install") or len(argv) != 2:
+        print("usage: kiwoom_init_cli.py init|install MANIFEST | sign KEY_FILE PAYLOAD_FILE")
         return 2
     try:
         import config
@@ -39,7 +40,7 @@ def main(argv=None, env=None):
             symbols = [c["symbol"] for c in config.SYMBOLS]
             mi.initialize(env, ledger, argv[1], symbols)
         else:
-            getattr(mi, cmd)(env, ledger, argv[1])
+            mi.install(env, ledger, argv[1])
     except lm.AppendAmbiguous as error:
         print(f"[수동 초기화][불명] {error} — 재시도 금지, 원장 상태를 수동 확인하세요")
         return 3

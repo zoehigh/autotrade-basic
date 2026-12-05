@@ -93,9 +93,6 @@ class World:
     def install(self):
         return mi.install(self.env, self.ledger, self.manifest)
 
-    def handoff(self):
-        return mi.handoff(self.env, self.ledger, self.manifest)
-
     def history(self):
         return lm.validate_history(self.backend.read_raw(), self.genesis["hash"])
 
@@ -104,18 +101,35 @@ class World:
 
     def run_gate(self, symbol="TQQQ"):
         lm.set_ledger(self.backend, allow_non_production=True)
-        mi.assert_regular_run_state(symbol, state.load_state(symbol))
+        mi.adopt_regular_state(symbol, state.load_state(symbol))
+
+    def first_run(self, progress=True, symbols=SYMBOLS):
+        """전용 첫 SETTLE 호출 모델: 같은 호출 안에서 소모 → 메모리 능력 → (진행 시) 진행 state 저장."""
+        mi._first_handoff = None
+        lm.set_ledger(self.backend, allow_non_production=True)
+        self.mp.setenv(mi.FIRST_HANDOFF_MANIFEST_ENV, self.manifest)
+        try:
+            for sym in symbols:
+                st = state.load_state(sym)
+                mi.adopt_regular_state(sym, st, allow_first_handoff=True)
+                if progress:
+                    st["last_settlement_id"] = "settle-1"
+                    st["last_updated"] = "2026-12-07T00:00:00+00:00"
+                    state.save_state(sym, st)
+        finally:
+            mi._first_handoff = None  # 프로세스 종료 = 능력 소멸
 
     def full_flow(self):
         self.init()
         self.install()
-        self.handoff()
+        self.first_run()
 
 
 @pytest.fixture
 def world(monkeypatch, tmp_path):
     w = World(monkeypatch, tmp_path)
     yield w
+    mi._first_handoff = None
     lm.set_ledger(None)
 
 
@@ -237,10 +251,10 @@ def test_full_flow_and_initial_contents(world):
         assert rec["account_guard"] == world.guard
     assert [e["event"] for e in world.history()] == ["GENESIS", "INIT_STARTED"]
     world.install()
-    world.handoff()
+    world.first_run()
     assert [e["event"] for e in world.history()] == ["GENESIS", "INIT_STARTED", "INSTALLED", "HANDOFF_CONSUMED"]
     for rec in world.all_states().values():
-        assert rec["init_generation"]["phase"] == "HANDED_OFF"
+        assert rec["init_generation"]["phase"] == "HANDED_OFF" and rec["last_settlement_id"]
     world.run_gate("TQQQ")
     world.run_gate("SOXL")
 
@@ -288,7 +302,7 @@ def test_regular_run_never_creates_state(world, monkeypatch):
     lm.set_ledger(world.backend, allow_non_production=True)
     for unavailable in ("missing", "symbol_missing", "corrupt"):
         with pytest.raises(RuntimeError, match="만들지 않습니다"):
-            mi.assert_regular_run_state("TQQQ", {"_state_unavailable": unavailable})
+            mi.adopt_regular_state("TQQQ", {"_state_unavailable": unavailable})
     assert not Path(state._STATE_FILE).exists()
     # 실제 load_state 경로: missing 은 파일을 만들지 않고 게이트가 거부
     with pytest.raises(RuntimeError):
@@ -299,38 +313,145 @@ def test_regular_run_never_creates_state(world, monkeypatch):
         pipeline._assert_kiwoom_regular_state("TQQQ", state.load_state("TQQQ"))
 
 
-def test_gate_is_called_right_after_load_state_for_all_modes():
-    src = (ROOT / "src" / "pipeline.py").read_text(encoding="utf-8")
-    i = src.index("    state = tb.load_state(symbol)\n    _assert_kiwoom_regular_state(symbol, state)")
-    assert "TRADE_MODE" not in src[i:i + 200]  # DRY/LIVE 공통
+def test_gate_is_wired_at_every_adoption_point_and_last_order_boundary():
+    pipe = (ROOT / "src" / "pipeline.py").read_text(encoding="utf-8")
+    exe = (ROOT / "src" / "pipeline_execute.py").read_text(encoding="utf-8")
+    assert "    state = tb.load_state(symbol)\n    # Kiwoom Demo: 핸드오프된 진행 state 만" in pipe
+    assert "state = _tb().load_state(symbol)\n    _assert_kiwoom_regular_state(symbol, state)" in pipe
+    assert "state if state is not None else _tb().load_state(symbol)\n    _assert_kiwoom_regular_state(symbol, state)" in pipe
+    assert exe.count("_assert_kiwoom_regular_state(") == 4  # reload/skip/execute + 주문 직전
+    assert "_assert_kiwoom_regular_state(symbol, state)\n                        result = broker.place_order(" in exe
+    # 첫 핸드오프 소모는 LIVE+SETTLE 호출에서만 허용
+    assert 'first_handoff=(tb.TRADE_MODE == "LIVE" and os.getenv("RUN_PHASE", "").strip().upper() == "SETTLE")' in pipe
+
+
+def test_standalone_paths_reject_even_with_valid_evidence(world, monkeypatch):
+    import pipeline_execute as pe
+
+    world.full_flow()
+    lm.set_ledger(None)  # 백엔드 장애/기본 차단
+    good = state.load_state("TQQQ")
+    monkeypatch.setattr(pipeline, "evidence_file_for_run", lambda *a, **k: "/tmp/valid-evidence.json")
+    cfg = {"symbol": "TQQQ", "exchange": "NAS", "splits": 20, "seed": 1}
+    # settled_from_state — 유효 Evidence 가 있어도 게이트가 먼저
+    for label, bad in {"legacy": {"T": 3.0, "last_settlement_id": "s1"},
+                       "initial": {**mi._initial_record("a" * 32), "last_settlement_id": ""}}.items():
+        with pytest.raises(RuntimeError):
+            pipeline.settled_from_state(cfg, bad)
+    with pytest.raises(lm.LedgerError, match="하드 차단"):
+        pipeline.settled_from_state(cfg, good)  # 유효 표식이어도 원장 읽기 실패 = 중단
+    # _reload_approved_plan / _skip_approved_plan / _execute_approved_plan
+    approval = {"consumed": True, "symbol": "TQQQ", "exchange": "NAS", "_path": "/tmp/a.json"}
+    monkeypatch.setattr(pe, "load_approval", lambda *a, **k: dict(approval))
+    monkeypatch.setattr(pe, "approval_execution_blockers", lambda *a, **k: [])
+    monkeypatch.setattr(trading_bot, "TRADE_MODE", "LIVE")
+    monkeypatch.setenv("RUN_PHASE", "EXECUTE")
+    broker = type("B", (), {"place_order": lambda *a, **k: pytest.fail("주문 호출 금지")})()
+    for bad, exc, msg in (({"T": 1.0}, RuntimeError, "세대 표식이 없습니다"),
+                          (good, lm.LedgerError, "하드 차단")):
+        monkeypatch.setattr(trading_bot, "load_state", lambda sym, b=bad: b)
+        with pytest.raises(exc, match=msg):
+            pe._reload_approved_plan("/tmp/a.json")
+        window = type("W", (), {"reason": "x"})()
+        with pytest.raises(exc, match=msg):
+            pe._skip_approved_plan(dict(approval), None, window, state_override=bad)
+        with pytest.raises(exc, match=msg):
+            pe._execute_approved_plan(broker, dict(approval), state_override=bad, pre_market_waited=True, now=None)
 
 
 def test_legacy_or_unmarked_state_rejected(world):
     state.save_state("TQQQ", {"T": 3.0})  # 마커 없는 레거시 state
     lm.set_ledger(world.backend, allow_non_production=True)
-    with pytest.raises(RuntimeError, match="핸드오프 완료 표식"):
-        mi.assert_regular_run_state("TQQQ", state.load_state("TQQQ"))
+    with pytest.raises(RuntimeError, match="세대 표식이 없습니다"):
+        mi.adopt_regular_state("TQQQ", state.load_state("TQQQ"))
 
 
 def test_default_backend_blocks_regular_run(world):
     world.full_flow()
     lm.set_ledger(None)
     with pytest.raises(lm.LedgerError, match="하드 차단"):
-        mi.assert_regular_run_state("TQQQ", state.load_state("TQQQ"))
+        mi.adopt_regular_state("TQQQ", state.load_state("TQQQ"))
 
 
-def test_initial_snapshot_rejected_before_and_after_handoff_even_if_renamed(world, tmp_path):
+def test_initial_snapshot_rejected_before_and_after_handoff_even_if_renamed(world):
     world.init()
-    initial_copy = (Path(state._STATE_FILE)).read_text(encoding="utf-8")
+    initial_copy = Path(state._STATE_FILE).read_text(encoding="utf-8")
     world.install()
-    with pytest.raises(RuntimeError, match="핸드오프 완료 표식"):
-        world.run_gate()  # 핸드오프 전 일반 거래 금지
-    world.handoff()
+    with pytest.raises(RuntimeError, match="초기 스냅샷"):
+        world.run_gate()  # 일반 잡은 핸드오프 전 초기 스냅샷 거부 (첫 핸드오프는 전용 호출만)
+    world.first_run()
     world.run_gate()
     # 핸드오프 후 초기 스냅샷을 (다른 캐시 이름/경로로) 복원해도 거부
     Path(state._STATE_FILE).write_text(initial_copy, encoding="utf-8")
-    with pytest.raises(RuntimeError, match="핸드오프 완료 표식"):
+    with pytest.raises(RuntimeError, match="초기 스냅샷"):
         world.run_gate()
+    # 전용 호출 표식 없이는 첫 핸드오프도 불가 + 이미 소모된 뒤에는 전용 호출로도 재소모 불가
+    with pytest.raises(mi.InitBlocked, match="직후"):
+        world.first_run()
+
+
+def test_valid_marker_transplanted_onto_initial_content_is_rejected(world):
+    world.full_flow()
+    progressed = world.all_states()
+    marker = progressed["TQQQ"]["init_generation"]
+    for sym in SYMBOLS:  # 초기 내용에 유효한 HANDED_OFF 표식 이식
+        rec = dict(progressed[sym])
+        rec.update({"T": 0.0, "last_settlement_id": "", "last_updated": "", "init_generation": marker})
+        progressed[sym] = rec
+    Path(state._STATE_FILE).write_text(json.dumps(progressed), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="초기 내용"):
+        world.run_gate()
+
+
+def test_marker_proof_is_symbol_bound(world):
+    world.full_flow()
+    data = world.all_states()
+    data["SOXL"]["init_generation"] = data["TQQQ"]["init_generation"]
+    Path(state._STATE_FILE).write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="증명"):
+        world.run_gate("SOXL")
+
+
+def test_first_handoff_without_consuming_progress_stays_blocked_for_manual_recovery(world):
+    world.init()
+    world.install()
+    world.first_run(progress=False)  # 소모 성공 + 진행 저장 없음(주문/정산 없음)
+    assert world.history()[-1]["event"] == "HANDOFF_CONSUMED"
+    assert world.all_states()["TQQQ"]["init_generation"]["phase"] == "INITIAL"
+    with pytest.raises(RuntimeError, match="초기 스냅샷"):
+        world.run_gate()
+    with pytest.raises(mi.InitBlocked, match="직후"):
+        mi.consume_first_handoff(world.env, world.manifest, backend=world.backend)
+
+
+def test_capability_is_memory_only_and_not_granted_without_dedicated_call(world, monkeypatch):
+    world.init()
+    world.install()
+    lm.set_ledger(world.backend, allow_non_production=True)
+    monkeypatch.delenv(mi.FIRST_HANDOFF_MANIFEST_ENV, raising=False)
+    st = state.load_state("TQQQ")
+    with pytest.raises(mi.InitBlocked, match="manifest"):
+        mi.adopt_regular_state("TQQQ", st, allow_first_handoff=True)
+    with pytest.raises(mi.InitBlocked, match="초기 스냅샷"):
+        mi.adopt_regular_state("TQQQ", st)  # allow_first_handoff 없으면 manifest 가 있어도 불가
+    assert mi._first_handoff is None and len(world.history()) == 3
+    # 소모 후 새 프로세스(능력 소멸)는 같은 초기 state 를 다시 채택할 수 없다
+    world.first_run(progress=False)
+    mi._first_handoff = None
+    monkeypatch.setenv(mi.FIRST_HANDOFF_MANIFEST_ENV, world.manifest)
+    with pytest.raises(mi.InitBlocked):
+        mi.adopt_regular_state("TQQQ", state.load_state("TQQQ"), allow_first_handoff=True)
+
+
+def test_first_handoff_requires_exact_restored_snapshot_and_dedicated_trade_phase(world, monkeypatch):
+    world.init()
+    world.install()
+    data = world.all_states()
+    data["TQQQ"]["T"] = 2.0
+    Path(state._STATE_FILE).write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(mi.InitBlocked, match="정확히|초기"):
+        world.first_run()
+    assert len(world.history()) == 3 and mi._first_handoff is None
 
 
 def test_forged_marker_without_proof_rejected(world):
@@ -364,12 +485,12 @@ def test_replay_same_approval_or_run_rejected(world):
     world.install()
     with pytest.raises(mi.InitBlocked, match="직후"):
         world.install()  # INSTALLED 재기록 불가
-    world.handoff()
+    world.first_run()
     with pytest.raises(mi.InitBlocked, match="직후"):
-        world.handoff()  # 핸드오프 1회만
+        mi.consume_first_handoff(world.env, world.manifest, backend=world.backend)  # 핸드오프 1회만
+    world.approve()
     with pytest.raises(mi.InitBlocked):
-        world.approve()  # 새 승인이어도 원장은 재초기화 불가
-        world.init(manifest=str(world.tmp / "manifest3.json"))
+        world.init(manifest=str(world.tmp / "manifest3.json"))  # 새 승인이어도 원장은 재초기화 불가
 
 
 def test_existing_state_blocks_initialization(world):
@@ -482,48 +603,82 @@ def test_install_requires_exact_restored_snapshot(world):
         world.install()
 
 
-def test_install_ambiguous_then_handoff_cannot_skip(world):
+def test_install_ambiguous_lost_response_blocks_next_stage_even_if_record_is_visible(world):
     world.init()
-    flaky(world, "ambiguous_landed")
+    flaky(world, "ambiguous_landed")  # INSTALLED 가 실제로 기록됐지만 응답이 유실됨
     with pytest.raises(lm.AppendAmbiguous):
         world.install()
     world.backend = lm.LocalFileLedger(world.tmp / "ledger")
     world.ledger = lm.WritableLedger(world.backend)
+    assert world.history()[-1]["event"] == "INSTALLED"
+    assert not Path(world.manifest + ".installed.receipt").exists()
     with pytest.raises(mi.InitBlocked, match="직후"):
-        world.install()  # 이미 보이는 INSTALLED 를 내 성공으로 재해석하지 않고 재기록도 불가
-    # 핸드오프는 INSTALLED 이후이므로 진행 가능하나 복원본 증명이 별도로 필요 (여기서는 성공 경로 확인)
-    world.handoff()
-    world.run_gate()
+        world.install()  # 재기록 불가
+    with pytest.raises(mi.InitBlocked, match="영수증"):
+        world.first_run()  # 이력 조회로 재해석하지 않고 다음 단계 거부
+    assert len(world.history()) == 3 and mi._first_handoff is None
+    assert world.all_states()["TQQQ"]["init_generation"]["phase"] == "INITIAL"
 
 
-def test_handoff_ambiguous_and_crash_keep_initial_state_blocked(world, monkeypatch):
+def test_init_ambiguous_landed_without_receipt_blocks_install(world):
+    flaky(world, "ambiguous_landed")
+    with pytest.raises(lm.AppendAmbiguous):
+        world.init()
+    world.backend = lm.LocalFileLedger(world.tmp / "ledger")
+    world.ledger = lm.WritableLedger(world.backend)
+    # 운영자가 state 를 수동으로 만들어 놓아도 영수증이 없으면 install 불가
+    mi_states = {s: mi._initial_record(world.approval_payload["generation_id"]) for s in SYMBOLS}
+    state._write_all_states_atomic(mi_states)
+    with pytest.raises(mi.InitBlocked, match="영수증"):
+        world.install()
+
+
+def test_receipt_forgery_with_wrong_secret_or_entry_rejected(world):
+    world.init()
+    receipt = Path(world.manifest + ".started.receipt")
+    body = json.loads(receipt.read_text())
+    body["mac"] = "0" * 64
+    receipt.write_text(json.dumps(body))
+    with pytest.raises(mi.InitBlocked, match="영수증"):
+        world.install()
+
+
+def test_first_handoff_ambiguous_grants_no_capability_and_stops(world):
     world.init()
     world.install()
     flaky(world, "ambiguous_landed")
     with pytest.raises(lm.AppendAmbiguous):
-        world.handoff()
+        world.first_run()
+    assert mi._first_handoff is None
     assert world.all_states()["TQQQ"]["init_generation"]["phase"] == "INITIAL"
     world.backend = lm.LocalFileLedger(world.tmp / "ledger")
-    world.ledger = lm.WritableLedger(world.backend)
     with pytest.raises(mi.InitBlocked, match="직후"):
-        world.handoff()
-    with pytest.raises(RuntimeError, match="핸드오프 완료 표식"):
-        world.run_gate()  # 초기 스냅샷은 소모된 뒤 영구 거부 — 수동 복구만
+        world.first_run()  # 이력에 보이는 소모를 성공으로 재해석하지 않음
+    with pytest.raises(RuntimeError, match="초기 스냅샷"):
+        world.run_gate()
 
 
-def test_handoff_state_write_crash_is_stuck(world, monkeypatch):
+def test_first_handoff_lost_and_rejected_append_grant_nothing(world):
     world.init()
     world.install()
-    real_write = state._write_all_states_atomic
+    for mode, exc in (("ambiguous_lost", lm.AppendAmbiguous), ("reject", lm.AppendRejected)):
+        flaky(world, mode)
+        with pytest.raises(exc):
+            world.first_run()
+        assert mi._first_handoff is None
+    assert len(world.history()) == 3
+
+
+def test_progress_save_crash_after_consume_is_stuck(world, monkeypatch):
+    world.init()
+    world.install()
     monkeypatch.setattr(state, "_write_all_states_atomic", lambda s: (_ for _ in ()).throw(OSError("crash")))
     with pytest.raises(OSError):
-        world.handoff()
+        world.first_run()
     assert world.history()[-1]["event"] == "HANDOFF_CONSUMED"
-    monkeypatch.setattr(state, "_write_all_states_atomic", real_write)
-    with pytest.raises(RuntimeError, match="핸드오프 완료 표식"):
+    monkeypatch.undo()
+    with pytest.raises(RuntimeError):
         world.run_gate()
-    with pytest.raises(mi.InitBlocked):
-        world.handoff()
 
 
 # ── 이력 검증 ────────────────────────────────────────────────────
@@ -588,7 +743,8 @@ def test_regular_code_has_no_write_access_to_ledger():
     # REPAIR 경로에 생성 fallback 없음
     for rel in ("trading_bot.py", "src/pipeline.py"):
         src = (ROOT / rel).read_text(encoding="utf-8")
-        assert src.count("kiwoom_manual_init.") == src.count("kiwoom_manual_init.assert_regular_run_state")
+        assert src.count("kiwoom_manual_init.") == src.count("kiwoom_manual_init.require_regular_state")
+        assert "consume_first_handoff" not in src
 
 
 # ── git ref 비강제 CAS 어댑터 (로컬 bare 저장소) ──────────────────
@@ -619,13 +775,49 @@ def test_git_ledger_roundtrip_and_cas(gitenv):
     e1 = lm.new_entry(lm.STARTED, ha[-1], commitment="c" * 64, generation_id="d" * 32, approval_id="e" * 32)
     e2 = lm.new_entry(lm.STARTED, hb[-1], commitment="c" * 64, generation_id="d" * 32, approval_id="e" * 32)
     a.append_raw(e1, ha[-1]["hash"])
-    with pytest.raises(lm.AppendRejected):  # 같은 head 에서 두 번째는 비강제 push 가 거절
+    with pytest.raises(lm.AppendRejected):  # 같은 head 에서 두 번째는 사전 확인/비강제 push 가 거절
         b.append_raw(e2, hb[-1]["hash"])
     assert [e["event"] for e in lm.validate_history(b.read_raw(), pin)] == ["GENESIS", "INIT_STARTED"]
 
 
+def test_git_ledger_append_needs_fresh_one_shot_read_token(gitenv):
+    a = gitenv["make"]("wa")
+    pin = gitenv["genesis"]["hash"]
+    h = lm.validate_history(a.read_raw(), pin)
+    e = lm.new_entry(lm.STARTED, h[-1], commitment="c" * 64, generation_id="d" * 32, approval_id="e" * 32)
+    a.append_raw(e, h[-1]["hash"])
+    e2 = lm.new_entry(lm.INSTALLED, e, commitment="c" * 64, generation_id="d" * 32)
+    with pytest.raises(lm.LedgerError, match="토큰"):
+        a.append_raw(e2, e["hash"])  # 토큰은 1회용: 읽지 않고 재사용 불가
+    fresh = gitenv["make"]("wnever-read")
+    with pytest.raises(lm.LedgerError, match="토큰"):
+        fresh.append_raw(e2, e["hash"])
+
+
+def _force_remote(gitenv, build):
+    """공격자 저장소에서 `build(repo)` 로 만든 history 를 원격 ref 에 force push."""
+    other = gitenv["tmp"] / f"attacker-{secrets.token_hex(4)}"
+    _git("init", "-q", str(other), cwd=gitenv["tmp"])
+    build(other)
+    subprocess.run(["git", "push", "-f", str(gitenv["bare"]), f"HEAD:{gitenv['ref']}"], cwd=other,
+                   check=True, capture_output=True)
+
+
+def _commit_entry(repo, entry, extra_files=()):
+    (repo / "entry.json").write_text(json.dumps(entry, sort_keys=True), encoding="utf-8")
+    for name in extra_files:
+        (repo / name).write_text("x", encoding="utf-8")
+    _git("add", "-A", cwd=repo)
+    subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", entry["event"]],
+                   cwd=repo, check=True, capture_output=True)
+
+
+def _next_entry(prev, event=lm.STARTED, **over):
+    return lm.new_entry(event, prev, commitment="c" * 64, generation_id="d" * 32, approval_id="e" * 32, **over) \
+        if event == lm.STARTED else lm.new_entry(event, prev, commitment="c" * 64, generation_id="d" * 32)
+
+
 def test_git_ledger_end_to_end_with_manual_init(world, gitenv):
-    # genesis 는 gitenv 의 것이 아니라 world 것을 새로 올린다 (별도 bare)
     bare = world.tmp / "e2e.git"
     _git("init", "--bare", "-q", str(bare), cwd=world.tmp)
     git = lm.GitRefLedger(str(bare), "refs/heads/kiwoom-init-ledger/test", world.tmp / "gw")
@@ -636,28 +828,61 @@ def test_git_ledger_end_to_end_with_manual_init(world, gitenv):
     world.run_gate()
 
 
-def test_git_ledger_detects_rewritten_history_and_extra_files(gitenv):
-    reader = gitenv["make"]("wr")
+def test_git_ledger_rejects_extra_files_merges_and_nonlinear_history(gitenv):
     pin = gitenv["genesis"]["hash"]
-    lm.validate_history(reader.read_raw(), pin)
-    other = gitenv["tmp"] / "attacker"
-    _git("init", "-q", str(other), cwd=gitenv["tmp"])
-    (other / "entry.json").write_text(json.dumps(gitenv["genesis"]), encoding="utf-8")
-    (other / "extra.txt").write_text("x", encoding="utf-8")
-    _git("add", ".", cwd=other)
-    subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "x"], cwd=other,
-                   check=True, capture_output=True)
-    subprocess.run(["git", "push", "-f", str(gitenv["bare"]), f"HEAD:{gitenv['ref']}"], cwd=other,
-                   check=True, capture_output=True)
-    with pytest.raises(lm.LedgerError):  # 강제 재작성(non-ff fetch) 거부
-        reader.read_raw()
-    fresh = gitenv["make"]("wfresh")
+    g = gitenv["genesis"]
+
+    def with_extra(repo):
+        _commit_entry(repo, g, extra_files=["extra.txt"])
+
+    _force_remote(gitenv, with_extra)
     with pytest.raises(lm.LedgerError, match="entry.json 외"):
-        fresh.read_raw()
+        gitenv["make"]("w1").read_raw()
+
+    def merge(repo):
+        _commit_entry(repo, g)
+        _git("checkout", "-q", "-b", "side", cwd=repo)
+        _commit_entry(repo, _next_entry(g))
+        _git("checkout", "-q", "-", cwd=repo)
+        _commit_entry(repo, _next_entry(g))
+        subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", "merge", "-q", "--no-ff", "-s", "ours",
+                        "side", "-m", "m"], cwd=repo, check=True, capture_output=True)
+
+    _force_remote(gitenv, merge)
+    with pytest.raises(lm.LedgerError, match="병합"):
+        gitenv["make"]("w2").read_raw()
+    del pin
+
+
+def test_git_ledger_rewrite_or_rollback_after_read_is_rejected_at_append(gitenv):
+    pin, g = gitenv["genesis"]["hash"], gitenv["genesis"]
+    a = gitenv["make"]("wa")
+    # 먼저 정당한 2번째 기록을 올려 둔다
+    h = lm.validate_history(a.read_raw(), pin)
+    e1 = _next_entry(h[-1])
+    a.append_raw(e1, h[-1]["hash"])
+    # (1) 읽은 뒤 같은 genesis·entry.json 만 있는 **다른 유효 이력**으로 재작성
+    h = lm.validate_history(a.read_raw(), pin)
+    alt = _next_entry(g)  # 같은 genesis, 다른 nonce 의 2번째 기록
+    def rewrite(repo):
+        _commit_entry(repo, g)
+        _commit_entry(repo, alt)
+    _force_remote(gitenv, rewrite)
+    e2 = _next_entry(e1, lm.INSTALLED)
+    with pytest.raises(lm.AppendRejected, match="head"):
+        a.append_raw(e2, h[-1]["hash"])
+    # (2) 읽은 뒤 genesis 만 남기는 롤백
+    h = lm.validate_history(a.read_raw(), pin)
+    _force_remote(gitenv, lambda repo: _commit_entry(repo, g))
+    with pytest.raises(lm.AppendRejected, match="head"):
+        a.append_raw(_next_entry(h[-1], lm.INSTALLED), h[-1]["hash"])
+    # 새로 읽으면 짧은 유효 접두로 보임 → 코드로는 구별 불가(보호 설정이 필수 조건, 문서화됨)
+    assert len(lm.validate_history(gitenv["make"]("wfresh").read_raw(), pin)) == 1
 
 
 def test_git_ledger_append_never_retries_and_classifies_failures(tmp_path):
     calls = []
+    oid = "a" * 40
 
     def runner_factory(push_behavior):
         def run(args, input_text=None):
@@ -666,11 +891,12 @@ def test_git_ledger_append_never_retries_and_classifies_failures(tmp_path):
                 if isinstance(push_behavior, Exception):
                     raise push_behavior
                 return push_behavior
-            return subprocess.CompletedProcess(args, 0, stdout="x\n", stderr="")
+            out = f"{oid}\trefs/kiwoom-init/l\n" if args[0] == "ls-remote" else "x\n"
+            return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
         return run
 
-    entry = lm.new_entry(lm.STARTED, lm.new_entry(lm.GENESIS, None, commitment="a" * 64, ledger_id="b" * 32),
-                         commitment="c" * 64, generation_id="d" * 32, approval_id="e" * 32)
+    genesis = lm.new_entry(lm.GENESIS, None, commitment="a" * 64, ledger_id="b" * 32)
+    entry = lm.new_entry(lm.STARTED, genesis, commitment="c" * 64, generation_id="d" * 32, approval_id="e" * 32)
     cases = [
         (subprocess.TimeoutExpired("git", 1), lm.AppendAmbiguous),
         (subprocess.CompletedProcess([], 1, stdout="", stderr="! [rejected] (non-fast-forward)"), lm.AppendRejected),
@@ -679,9 +905,11 @@ def test_git_ledger_append_never_retries_and_classifies_failures(tmp_path):
     for behavior, expected in cases:
         calls.clear()
         led = lm.GitRefLedger("r", "refs/kiwoom-init/l", tmp_path, runner=runner_factory(behavior))
+        led._read_oid, led._read_tip = oid, genesis["hash"]
         with pytest.raises(expected):
-            led.append_raw(entry, "h" * 64)
+            led.append_raw(entry, genesis["hash"])
         assert calls.count("push") == 1  # 자동 재시도 없음
+        assert led._read_oid is None  # 토큰 소진
 
 
 @pytest.mark.parametrize("ref", ["refs/heads/main", "refs/heads/develop", "refs/heads/other", "main", "refs/tags/x"])
@@ -704,7 +932,8 @@ def test_cli_full_flow_with_injected_test_backend_and_ambiguous_code(world, monk
     lm.set_ledger(world.backend, allow_non_production=True)
     assert cli.main(["init", world.manifest], world.env) == 0
     assert cli.main(["install", world.manifest], world.env) == 0
-    assert cli.main(["handoff", world.manifest], world.env) == 0
+    assert cli.main(["handoff", world.manifest], world.env) == 2  # 핸드오프 CLI 없음 (전용 첫 SETTLE 호출)
+    world.first_run()
     world.run_gate()
     # 서명 서브커맨드
     keyf, payf = tmp_path / "k", tmp_path / "p.json"
