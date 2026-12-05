@@ -512,10 +512,51 @@ def test_tampered_or_malformed_grant_rejected(boot):
         _authorize()
 
 
-def test_retry_same_run_resumes_crash_between_claim_and_first_order(boot):
+def test_same_run_reentry_after_consumed_claim_fails_closed(boot):
     boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    assert _authorize() is True  # claim 후 첫 주문 전에 크래시했다고 가정
-    assert _authorize() is True  # 같은 run 재시도는 이어서 가능
+    assert _authorize() is True  # claim 후 첫 주문 전/후 크래시했다고 가정
+    with pytest.raises(state_bootstrap.BootstrapBlocked, match="재진입하지"):
+        _authorize()  # 같은 run_id·같은 grant 라도 재진입 금지 (수동 복구)
+
+
+def test_preflight_check_does_not_consume_claim(boot):
+    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
+    pipeline._authorize_namespaced_bootstrap("TQQQ", "missing", consume=False)
+    assert boot["store"].read(f"v2-kiwoom-demo/{boot['fp']}/TQQQ") is None
+    pipeline._authorize_namespaced_bootstrap("TQQQ", "missing")  # 실제 소모 1회
+    with pytest.raises(state_bootstrap.BootstrapBlocked):
+        pipeline._authorize_namespaced_bootstrap("TQQQ", "missing", consume=False)
+
+
+def test_concurrent_same_run_processes_have_single_winner(boot):
+    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
+    results, barrier = [], threading.Barrier(6)
+
+    def worker():
+        barrier.wait()
+        try:
+            results.append(pipeline_authorize("TQQQ", "missing", RUN))
+        except state_bootstrap.BootstrapBlocked:
+            results.append(None)
+
+    ts = [threading.Thread(target=worker) for _ in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert results.count(True) == 1 and results.count(None) == 5
+
+
+def test_nhplug_demo_is_not_gated_by_bootstrap(monkeypatch):
+    state_bootstrap.set_claim_store(None)
+    monkeypatch.delenv("BOOTSTRAP_GRANT", raising=False)
+    monkeypatch.setattr(config, "BROKER", "nhplug")
+    monkeypatch.setattr(config, "BROKER_MODE", "demo")
+    monkeypatch.setattr(config, "NHPLUG_STATE_EPOCH", "2")
+    assert not state_bootstrap.is_gated("nhplug", "demo")
+    assert pipeline._authorize_namespaced_bootstrap("TQQQ", "missing") is None
+    assert pipeline._authorize_namespaced_bootstrap("TQQQ", "corrupt") is None
+    assert state_bootstrap.authorize_first_initialization(
+        "TQQQ", "missing", broker="nhplug", broker_mode="demo", account_id="", run_id=""
+    ) is True
 
 
 def test_lost_cache_after_claim_does_not_reinitialize_in_new_run(boot):
@@ -528,7 +569,7 @@ def test_lost_cache_after_claim_does_not_reinitialize_in_new_run(boot):
     with pytest.raises(state_bootstrap.BootstrapBlocked, match="이미 소모"):
         _authorize(run="1002")
     with pytest.raises(state_bootstrap.BootstrapBlocked, match="이미 소모"):
-        _authorize(run=RUN)  # 같은 run 이라도 다른 grant 는 거부
+        _authorize(run=RUN)  # 같은 run 이라도 거부
 
 
 def test_claims_are_per_symbol_and_per_namespace(boot):

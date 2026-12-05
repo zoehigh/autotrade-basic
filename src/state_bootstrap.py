@@ -6,7 +6,7 @@ Actions 캐시는 7일 미사용 시 퇴출되고 miss 가 날 수 있습니다.
 보유 0 + 이력 0 이면 T=0 LIVE 허용" 규칙은 운영 중 캐시가 사라져도, 브로커 이력이
 짧거나 비어 보이면 조용히 사이클을 처음부터 다시 시작할 수 있습니다.
 
-계약 (네임스페이스가 있는 브로커/모드 = NHPlug/Kiwoom Demo 에서만 적용)
+계약 (Kiwoom Demo 에서만 적용 — NHPlug Demo 와 다른 브로커는 기존 동작 그대로)
 -------------------------------------------------------------------
 1. state 가 없을 때(missing/symbol_missing) LIVE 첫 주문은 **운영자가 서명한
    첫 초기화 승인(grant)** 이 있을 때만 가능합니다. 캐시 miss 단독으로는 불가합니다.
@@ -16,8 +16,10 @@ Actions 캐시는 7일 미사용 시 퇴출되고 miss 가 날 수 있습니다.
 3. grant 는 **캐시와 독립된 내구성 claim 저장소**에서 1회 소모됩니다. claim 은
    원자적 create-if-absent 여야 하며, 첫 주문 **이전에** 기록됩니다. 캐시를 잃어도
    claim 이 남으므로 다른 실행은 같은 grant/종목으로 다시 초기화할 수 없습니다.
-4. 같은 run_id 의 재시도(크래시 후 재실행)만 이어서 허용하며, 이때도 호출부의
-   보유 0 + 이력 0 확인은 그대로 유지됩니다.
+4. **소모된 claim 은 같은 run_id 라도 재진입을 허용하지 않습니다.** 재실행·동시
+   동일 run 프로세스·지연된 브로커 이력이 주문 중복을 만들 수 있고, 정확한
+   트랜잭션/멱등성 증명(내구성 주문 기록)이 이 계약에는 없기 때문입니다. 크래시 후
+   복구는 수동(운영자 확인 후 새 grant/claim 정리)으로만 합니다.
 5. 내구성 있는 원자적 저장소가 설정되지 않으면 **활성화는 하드 차단**입니다
    (기본 저장소 = BlockedClaimStore). 파일/메모리 저장소는 테스트·로컬 전용이며
    운영 백엔드로 취급하지 않습니다.
@@ -36,6 +38,15 @@ import account_namespace
 GRANT_ENV = "BOOTSTRAP_GRANT"
 _GRANT_DOMAIN = b"autotrade-bootstrap-grant-v1|"
 UNAVAILABLE_STATES = {"missing", "symbol_missing"}
+# 부트스트랩 게이트 대상 — NHPlug Demo 는 기존 규칙(보유 0 + 이력 0)을 유지합니다.
+_GATED_BROKER_MODES = {("kiwoom", "demo")}
+
+
+def is_gated(broker, broker_mode) -> bool:
+    return (
+        str(broker or "").strip().lower(),
+        str(broker_mode or "").strip().lower(),
+    ) in _GATED_BROKER_MODES
 
 
 class BootstrapBlocked(RuntimeError):
@@ -146,17 +157,19 @@ def _now():
 
 
 def authorize_first_initialization(
-    symbol, state_unavailable, *, broker, broker_mode, account_id, run_id, now=None
+    symbol, state_unavailable, *, broker, broker_mode, account_id, run_id, now=None,
+    consume=True,
 ):
     """첫 초기화(T=0 LIVE) 허용 여부를 판정하고 claim 을 소모합니다.
 
-    네임스페이스가 없는 브로커/모드는 기존 동작 그대로 True 를 반환합니다
-    (이 함수는 아무것도 막지 않음). 그 외에는 모든 조건이 맞아야 하며,
+    Kiwoom Demo 가 아니면 기존 동작 그대로 True 를 반환합니다 (아무것도 막지 않음).
+    `consume=False` 는 preflight 용 사전 점검으로 claim 을 만들지 않으며, 이미
+    소모된 claim 이 있으면 거부합니다. 그 외에는 모든 조건이 맞아야 하며,
     하나라도 어긋나면 BootstrapBlocked 를 올립니다.
     """
-    namespace = account_namespace.namespace_for(broker, broker_mode)
-    if not namespace:
+    if not is_gated(broker, broker_mode):
         return True
+    namespace = account_namespace.namespace_for(broker, broker_mode)
     symbol = str(symbol).upper()
     if state_unavailable not in UNAVAILABLE_STATES:
         raise BootstrapBlocked(
@@ -193,14 +206,19 @@ def authorize_first_initialization(
     key = f"{namespace}/{account_id}/{symbol}"
     record = {"grant_id": grant_id, "run_id": run_id, "symbol": symbol, "namespace": namespace}
     store = get_claim_store()
+    existing = store.read(key)
+    if existing is not None:
+        raise BootstrapBlocked(
+            f"{symbol} 첫 초기화 claim 이 이미 소모되었습니다 — 같은 run 이라도 재진입하지 "
+            "않습니다 (주문 중복 방지, 수동 복구 필요). 캐시가 유실되었더라도 자동 "
+            "재초기화하지 않습니다"
+        )
+    if not consume:
+        return True
     try:
         store.create(key, record)
-        return True
-    except ClaimExists as existing:
-        prior = existing.record or {}
-        if prior.get("grant_id") == grant_id and prior.get("run_id") == run_id:
-            return True  # 같은 run 의 재시도 — 호출부 보유/이력 0 확인이 계속 적용됩니다
+    except ClaimExists:
         raise BootstrapBlocked(
-            f"{symbol} 첫 초기화 claim 이 이미 소모되었습니다 (다른 run/grant) — "
-            "캐시가 유실되었더라도 자동 재초기화하지 않습니다"
+            f"{symbol} 첫 초기화 claim 을 다른 프로세스가 먼저 소모했습니다 — 중단합니다"
         ) from None
+    return True

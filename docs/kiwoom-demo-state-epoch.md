@@ -24,7 +24,10 @@ Kiwoom Demo 는 계좌번호가 없어 **`ACCOUNT_FINGERPRINT_SECRET` + `KIWOOM_
 1. state `missing/symbol_missing` 만 대상 (`corrupt`·가드 불일치는 거부, 복구는 REPAIR).
 2. 운영자가 서명한 `BOOTSTRAP_GRANT`(namespace·계좌 지문·종목·만료 바인딩, HMAC) 필요.
 3. 캐시와 독립된 **내구성 claim 저장소**에서 `namespace/지문/종목` 키를 원자적 create-if-absent 로 소모.
-   claim 은 첫 주문 이전. 같은 run_id 재시도만 이어가며(보유 0·이력 0 확인 유지), 다른 run/grant 는 거부.
+   claim 은 첫 주문 이전. **소모된 claim 은 같은 run_id 라도 재진입 거부** (재실행·동시 프로세스·지연된
+   브로커 이력으로 주문이 중복될 수 있고 내구성 멱등성 증명이 없음) — 크래시 후에는 수동 복구만.
+   preflight 는 claim 을 소모하지 않고 점검만 합니다.
+   게이트는 **Kiwoom Demo 에서만** 적용되며 NHPlug Demo 는 기존 규칙을 그대로 씁니다.
 4. 저장소 미설정 시 기본 `BlockedClaimStore` 가 모든 초기화를 막습니다 = **활성화 하드 차단**.
    `FileClaimStore` 는 테스트/로컬 전용이며 운영 백엔드가 아닙니다.
 

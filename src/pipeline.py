@@ -3912,15 +3912,15 @@ def settle_positions(broker, symbol_config, *, persist=True, now=None):
         return settled
 
 
-def _authorize_namespaced_bootstrap(symbol, state_unavailable):
-    """네임스페이스 브로커(NHPlug/Kiwoom Demo)의 첫 초기화는 승인+claim 이 있을 때만.
+def _authorize_namespaced_bootstrap(symbol, state_unavailable, *, consume=True):
+    """Kiwoom Demo 의 첫 초기화는 승인+claim 이 있을 때만 (NHPlug Demo 포함 그 외는 기존 규칙).
 
-    그 외 브로커는 기존 규칙(보유 0 + 이력 0)을 그대로 씁니다.
+    consume=False 는 preflight 사전 점검(claim 미소모)입니다.
     """
     import state_bootstrap
 
     broker, broker_mode = _namespace_context()
-    if not account_namespace.namespace_for(broker, broker_mode):
+    if not state_bootstrap.is_gated(broker, broker_mode):
         return
     state_bootstrap.authorize_first_initialization(
         symbol,
@@ -3929,6 +3929,7 @@ def _authorize_namespaced_bootstrap(symbol, state_unavailable):
         broker_mode=broker_mode,
         account_id=account_namespace.current_account_guard().get("account_id", ""),
         run_id=os.getenv("RUN_ID") or os.getenv("GITHUB_RUN_ID", ""),
+        consume=consume,
     )
 
 
