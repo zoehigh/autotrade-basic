@@ -303,6 +303,8 @@ def load_state(symbol):
         "settlement_report": settlement_report,
         "account_guard": state.get("account_guard") or account_guard,
         "_net_invested_missing": net_invested_missing,
+        # Kiwoom Demo 수동 초기화 세대 마커 (없으면 키 자체를 만들지 않음)
+        **({"init_generation": state["init_generation"]} if state.get("init_generation") else {}),
     }
 
 
@@ -373,6 +375,9 @@ def _state_record(state_dict):
     guard = _current_account_guard()
     if guard:
         record["account_guard"] = guard
+    # Kiwoom Demo 수동 초기화 세대 마커 — 일반 저장 경로가 지우지 않도록 그대로 보존합니다.
+    if state_dict.get("init_generation"):
+        record["init_generation"] = state_dict["init_generation"]
     return record
 
 

@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -22,7 +21,6 @@ for _path in (ROOT, ROOT / "src", ROOT / "ops"):
 import kiwoom_guard  # noqa: E402
 import kiwoom_trusted_guard as tg  # noqa: E402
 import pipeline  # noqa: E402
-import state_bootstrap  # noqa: E402
 import verify_run  # noqa: E402
 
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -299,76 +297,3 @@ def test_non_kiwoom_repair_steps_are_conditioned_out():
                       ("apply", "Kiwoom Demo 복원본 가드·출처 재검증 (복구 전)"),
                       ("backup", "Kiwoom Demo 복원본이 preview 검증본과 같은지 확인")):
         assert _step(job, name)["if"] == "${{ inputs.broker == 'kiwoom' }}"
-
-
-# ── claim 저장소: 진실한 메타데이터와 프로세스 간 동작 ───────────────
-def test_claim_store_metadata_is_truthful(tmp_path):
-    f = state_bootstrap.FileClaimStore(tmp_path)
-    assert (f.production_backend, f.crash_durable, f.process_atomic) == (False, False, True)
-    assert not hasattr(f, "durable")
-    b = state_bootstrap.BlockedClaimStore()
-    assert (b.production_backend, b.crash_durable, b.process_atomic) == (False, False, False)
-    assert isinstance(state_bootstrap.get_claim_store(), state_bootstrap.BlockedClaimStore)
-
-
-def test_non_production_store_requires_explicit_opt_in(tmp_path):
-    f = state_bootstrap.FileClaimStore(tmp_path)
-    try:
-        with pytest.raises(state_bootstrap.BootstrapBlocked, match="allow_non_production"):
-            state_bootstrap.set_claim_store(f)
-        assert isinstance(state_bootstrap.get_claim_store(), state_bootstrap.BlockedClaimStore)
-        state_bootstrap.set_claim_store(f, allow_non_production=True)
-        assert state_bootstrap.get_claim_store() is f
-    finally:
-        state_bootstrap.set_claim_store(None)
-
-
-_WORKER = r"""
-import os, sys
-sys.path.insert(0, os.environ["SRC"])
-import state_bootstrap as sb, kiwoom_trusted_guard as tg
-store = sb.FileClaimStore(os.environ["STORE_DIR"])
-sb.set_claim_store(store, allow_non_production=True)
-guard = tg.expected_guard(os.environ)
-import account_namespace
-try:
-    sb.authorize_first_initialization(
-        "TQQQ", "missing", broker="kiwoom", broker_mode="demo",
-        account_id=guard["account_id"], run_id=os.environ["RUN_ID"])
-    print("WON")
-except sb.BootstrapBlocked:
-    print("BLOCKED")
-"""
-
-
-def test_subprocess_same_run_concurrency_has_single_winner(tmp_path):
-    """실제 별도 프로세스 8개가 같은 run_id·같은 grant 로 동시에 초기화 시도 — 승자 1개."""
-    guard = tg.expected_guard(BASE_ENV)
-    env = {
-        "PATH": "/usr/bin:/bin", "SRC": str(ROOT / "src"), "STORE_DIR": str(tmp_path / "claims"),
-        "BROKER": "kiwoom", "BROKER_MODE": "demo", "TQQQ_SEED": "1", "SOXL_SEED": "1",
-        "RUN_ID": "same-run", "HOME": str(tmp_path), "PYTHON_DOTENV_DISABLED": "1",
-        "PYTHONPATH": str(ROOT / "src"), **BASE_ENV,
-    }
-    os.environ["ACCOUNT_FINGERPRINT_SECRET"] = BASE_ENV["ACCOUNT_FINGERPRINT_SECRET"]
-    try:
-        env["BOOTSTRAP_GRANT"] = state_bootstrap.sign_grant({
-            "namespace": guard["namespace"], "account_id": guard["account_id"],
-            "symbols": ["TQQQ"], "grant_id": "g-sub",
-            "expires_at_utc": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
-        })
-    finally:
-        del os.environ["ACCOUNT_FINGERPRINT_SECRET"]
-    procs = [
-        subprocess.Popen([sys.executable, "-c", _WORKER], env=env, cwd=str(tmp_path),
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        for _ in range(8)
-    ]
-    outs = [p.communicate(timeout=60) for p in procs]
-    assert all(p.returncode == 0 for p in procs), outs
-    results = [o[0].strip().splitlines()[-1] for o in outs]
-    assert results.count("WON") == 1 and results.count("BLOCKED") == 7, results
-    # 소모된 claim 은 새 프로세스(같은 run)도 막는다
-    again = subprocess.run([sys.executable, "-c", _WORKER], env=env, cwd=str(tmp_path),
-                           capture_output=True, text=True, timeout=60)
-    assert again.stdout.strip().splitlines()[-1] == "BLOCKED"

@@ -1,7 +1,7 @@
 # Kiwoom Demo state epoch · 신뢰 가드 · 첫 초기화 부트스트랩
 
 NHPlug Demo 와 같은 `account_namespace` 계약을 Kiwoom Demo 에 적용합니다.
-병합만으로는 활성화되지 않습니다 (`KIWOOM_STATE_EPOCH` 미설정 = fail-closed, claim 저장소 없음 = 초기화 차단).
+병합만으로는 활성화되지 않습니다 (`KIWOOM_STATE_EPOCH` 미설정 = fail-closed, 원장 백엔드 없음 = 초기화 차단).
 
 ## 네임스페이스
 - 캐시 키 `state-v<KIWOOM_STATE_EPOCH>-kiwoom-demo-<run_id>`, restore-keys 는 같은 epoch 접두사 하나뿐
@@ -36,25 +36,71 @@ Kiwoom Demo 는 계좌번호가 없어 **`ACCOUNT_FINGERPRINT_SECRET` + `KIWOOM_
 - 한계: 이 비교는 **현재 설정된** epoch/라벨과의 일치만 증명합니다. 워크플로 실행 자체는 이 저장소의
   오프라인 fixture 로 검증했고 실제 Actions 에서는 실행하지 않았습니다.
 
-## 첫 초기화 계약 (`src/state_bootstrap.py`) — Kiwoom Demo 에만 적용 (NHPlug Demo 는 기존 규칙)
-캐시 miss 는 T=0 권한이 아닙니다. 첫 LIVE 주문 전에:
-1. state `missing/symbol_missing` 만 대상 (`corrupt`·가드 불일치는 거부, 복구는 REPAIR).
-2. 운영자가 서명한 `BOOTSTRAP_GRANT`(namespace·계좌 지문·종목·만료 바인딩, HMAC) 필요.
-3. 캐시와 독립된 claim 저장소에서 `namespace/지문/종목` 키를 원자적 create-if-absent 로 소모. claim 은 첫 주문 이전.
-   **소모된 claim 은 같은 run_id 라도 재진입 거부** (재실행·동시 프로세스·지연된 브로커 이력으로 주문이
-   중복될 수 있고 내구성 멱등성 증명이 없음) — 크래시 후에는 수동 복구만. preflight 는 소모하지 않고 점검만 합니다.
-4. 기본 `BlockedClaimStore` 가 모든 초기화를 막습니다 = **활성화 하드 차단**. 이 저장소에는 운영 백엔드가 없습니다.
+## 수동 초기화 + 소모 기록 (Phase1B3) — Kiwoom Demo 에만 적용
+**정기 DRY/LIVE 는 state 를 절대 만들지 않습니다.** 없음/손상/종목 누락/가드 불일치/레거시(표식 없음)/초기 스냅샷은
+모두 중단입니다 (`pipeline._assert_kiwoom_regular_state`, `load_state` 직후, DRY·LIVE 공통).
+이전의 `BOOTSTRAP_GRANT`+claim 자동 초기화는 제거되었고 `state_bootstrap` 은 항상 차단만 합니다.
+새 계좌의 첫 state 는 **주문 없는 전용 수동 단계**(`ops/kiwoom_init_cli.py`, 코드 `src/kiwoom_manual_init.py`)로만 만듭니다.
+REPAIR 에는 생성 경로를 추가하지 않았습니다. NHPlug Demo 와 다른 브로커는 불변.
 
-### claim 저장소 구분 (정직한 메타데이터)
-| 저장소 | production_backend | crash_durable | process_atomic | 용도 |
-|---|---|---|---|---|
-| `BlockedClaimStore` | False | False | False | 기본 — 전부 거부 |
-| `FileClaimStore` | False | False | True | **테스트/로컬 모델 전용** (O_EXCL, 같은 호스트 프로세스 간 원자성만) |
-스레드 테스트는 프로세스/크래시 내구성의 증거가 아닙니다. 프로세스 간 동시성은 subprocess 테스트로 확인합니다.
-비운영 저장소는 `set_claim_store(..., allow_non_production=True)` 없이는 주입되지 않습니다.
+### 단계와 원자적 소모
+각 변경 단계는 **ATTEMPT 표식 → (이력 재확인) → 변경 기록** 두 번의 확정 쓰기입니다. 쓰기는 자동 재시도하지 않습니다.
+| 단계 | 실행 | 원장 기록 | 하는 일 |
+|---|---|---|---|
+| `init` | 쓰기 잡 A (`ops/kiwoom_init_cli.py init`) | `INIT_ATTEMPT` → `INIT_STARTED` | 서명된 승인 검증 → 기록(소모) → T=0 state 설치. 비공개 manifest 는 변경 기록 **전에**, 성공 영수증(`started`)은 설치 검증 **후에** 생성 |
+| `install` | 쓰기 잡 B(**새 러너**, `install`) | `INSTALL_ATTEMPT` → `INSTALLED` | `started` 영수증 + 복원 state 의 정확한 스냅샷 해시가 manifest·공개 커밋먼트와 같음을 증명 → 기록, 성공 후 `installed` 영수증 |
+| 첫 핸드오프 | **전용 진입점** `ops/kiwoom_first_handoff.py MANIFEST` (`TRADE_MODE=LIVE`+`RUN_PHASE=SETTLE`) | `HANDOFF_ATTEMPT` → `HANDOFF_CONSUMED` | `installed` 영수증·복원본 해시 확인 → 소모. 성공 반환이 확인되면 **그 프로세스 메모리 안의** 단일 사용 능력이 생기고, 같은 프로세스의 첫 SETTLE(`trading_bot.main`)이 종목당 1회 채택·HANDED_OFF 표식 저장 |
+- **정기 파이프라인은 원장에 쓰지 않습니다**: `pipeline*.py`/`trading_bot.py` 에는 쓰기 API(`WritableLedger`, `consume_first_handoff`) 참조가 없고(정적 테스트),
+  DRY·일반 SETTLE·`persist=False`·다른 phase 는 능력이 없거나 조건이 안 맞아 초기 state 를 채택하지 못하며 쓰기 호출 0 입니다(백엔드 호출 계수 테스트).
+  능력은 환경변수/파일/캐시로 전달할 수 없고 소모 성공 시에만 같은 프로세스 메모리에 생깁니다.
+- **핸드오프된 T=0 스냅샷은 어디에도 저장되지 않습니다.** 첫 SETTLE 이 정산을 저장하지 못하면(보류·일부 종목 실패 등) state 는 INITIAL 로 남고
+  원장은 소모된 채 → 정기 잡은 모두 거부, 전용 진입점도 재실행 불가 → **별도 승인된 수동 복구만** (환불 없음). 실제 `pipeline.settle_positions` 합성 브로커 테스트로
+  (전 종목 저장 → 새 프로세스 읽기 전용 채택 / 잔고 보류 / 일부 종목만 저장) 확인했습니다.
+- 단계 이동은 **긍정적 영수증**으로만: 앞 호출이 성공 반환한 뒤에만 비공개로 기록(HMAC). 응답 유실/결과 불명(`AppendAmbiguous`, 종료 코드 3)이면 이력에 기록이 보여도 영수증이 없어 다음 단계를 거부하며, 조회로 성공 재해석하지 않습니다.
+- 초기 state: T=0, 보유/순투입/시드 0, 빈 원장·주문 메타, 리버스 비활성, fence 없음, 현재 `account_guard`(신뢰 설정에서 독립 계산한 기대 가드와 일치해야 함).
+- **정기 잡 게이트(`adopt_regular_state`, 읽기 전용)** — state 를 채택하는 모든 지점(SETTLE, plan 승인 `_approve_plan_file`, `settled_from_state`,
+  EXECUTE 의 `_reload_approved_plan`·`_skip_approved_plan`·`_execute_approved_plan`) 과 **매 `broker.place_order` 직전**에 적용됩니다.
+  통과 조건: ① HANDED_OFF 표식(원장 HANDOFF_CONSUMED 해시·세대 ID 일치, 종목별 HMAC 증명) ② **진행된 내용**(`last_settlement_id`/`last_updated` 있음 또는 T/원장 등이 초기가 아님).
+  **초기 내용은 표식이 유효해도 항상 거부**하므로 초기/핸드오프 스냅샷의 복원·이식·재생이 통하지 않습니다. 원장 읽기 실패도 중단.
+  진행된 이전 state 로의 롤백은 일반 캐시 롤백 위험이며 별도 스냅샷 원장은 범위 밖입니다.
+- 세대 ID 는 운영자 승인에 들어 있는 무작위 값입니다 (지문 비밀값·인증키·run ID 와 무관).
+- **승인 서명은 운영자 Ed25519 개인키**(러너에 없음), 러너는 공개키(`KIWOOM_INIT_APPROVER_PUBKEY`)로 검증만 하고
+  계좌 지문(HMAC 비밀값)은 별개 체계입니다. 승인은 원장 genesis 핀·ledger_id·namespace·계좌 지문 커밋먼트(`scope_salt`)·종목·만료에 묶입니다.
+- 원장 1개 = 초기화 1회: 같은 승인/다른 승인 모두 재초기화 불가 (환불/재초기화 없음). 새 계좌·새 epoch = 새 원장 + 새 genesis 핀.
+- 환경변수: `KIWOOM_INIT_APPROVER_PUBKEY`, `KIWOOM_INIT_APPROVAL`, `KIWOOM_INIT_LEDGER_GENESIS`(공개 값). 보호 설정/능력을 선언하는 변수는 **없습니다**.
 
-### 운영 백엔드 적합성 (저장소 밖에서 운영자가 충족·승인)
-(a) 원자적 create-if-absent(경쟁 시 승자 1개), (b) 러너·Actions 캐시·아티팩트와 독립한 내구성(삭제/만료 없음),
-(c) 쓰기 후 읽기 일관성, (d) 접근 통제·감사 기록, (e) 저장소 어댑터가 위 FileClaimStore 와 같은 오프라인
-적합성 케이스(단일 승자, 소모 후 재진입 거부, 손상 기록 fail-closed)를 통과. 설정 절차는 증거 디렉터리
-`OPERATOR_SETUP.md` 에 있으며 이 저장소는 그 설정을 하지 않습니다.
+### ⚠ 미충족 요구 (사용자 결정 필요) — "기록되지 않은 채 결과 불명" 쓰기의 새 프로세스 재시도 금지
+**보장되는 것**: ATTEMPT 가 확정된 뒤 변경 쓰기가 유실/불명/거절되면 이력에 ATTEMPT 만 남아 새 프로세스가 같은 승인으로 변경을 다시 시도할 수 없습니다(init/install/첫 핸드오프 모두, 테스트됨).
+같은 프로세스 안에서는 어떤 쓰기도 재시도하지 않고, 능력/영수증은 성공 반환이 확인된 뒤에만 생깁니다. 모든 쓰기는 CAS 라 단계당 최대 1회 소모(무결성)가 유지됩니다.
+**보장되지 않는 것**: **ATTEMPT 쓰기 자체**가 원장에 기록되지 않은 채 결과 불명(예: 타임아웃)이면 이력은 그대로이므로, 새 프로세스가 같은(아직 유효한) 승인으로 처음부터 다시 시도할 수 있습니다.
+- 불가능성 추적: P1 이 ATTEMPT push 후 타임아웃 → 원장 불변, P1 소멸. 유일한 공유 상태는 원장뿐이고 P2 의 시점에서 이 상황은 "아무도 시도한 적 없음"과 구별되지 않습니다.
+  로컬 저널은 러너와 함께 사라지고(새 러너), 또 다른 원격 기록을 앞에 두면 그 첫 쓰기에서 같은 모호성이 반복됩니다(무한 후퇴).
+- 이때 소모/변경/능력 부여는 일어나지 않았으므로 새 프로세스의 시작은 "첫 시도"와 같고 무결성은 깨지지 않습니다. 다만 "자동 재시도는 수동 복구 없이는 불가" 를 문자 그대로 만족하지는 못합니다. **재시도 안전성을 주장하지 않습니다.**
+- 후보 해법(미구현): 러너가 프로세스 로컬 무작위 챌린지를 만들고 운영자가 그 챌린지에 묶인 승인에 **쓰기 전에** 서명, 메모리에서 먼저 소진 처리 → 새 프로세스는 새 챌린지가 필요해 수동 승인이 강제됩니다. 그러나
+  (1) 쓰기 직전 실행 중인 러너와의 **대화형 승인 채널**이 필요한데 GitHub Actions job 에는 실행 중 사람 입력 경로가 없고(Environment 승인은 job 시작 전), 로컬 attended 실행은 Actions 캐시에 state 를 저장할 수 없어
+  현재의 "새 러너가 캐시를 복원해 증명" 설계와 충돌합니다. (2) 운영 모델 변경이라 범위 결정이 필요합니다. 키 보관(자동 서명 불가)에도 의존합니다.
+- 결정 옵션: **A)** 현 상태 수용(소모 전 상태의 재시도는 허용, 승인 만료를 짧게 운영). **B)** attended 로컬 라이브-챌린지 프로토콜 + 캐시 전달 방식 재설계. **C)** 승인 최대 수명 코드 강제(경감일 뿐 해결 아님).
+
+### 공개 원장 (`src/kiwoom_init_ledger.py`)
+공개 기록에는 **무작위 ID · salt 커밋먼트 · 이력 링크(prev/hash)** 만 있습니다 (화이트리스트 필드, 지문/계좌/키/잔고/전략/승인/salt 없음).
+검증은 핀된 genesis 부터 전체 이력(링크·해시·순서·필드·세대 일관성)을 매번 다시 합니다. 기록마다 호출별 새 nonce.
+| 백엔드 | production_backend | 용도 |
+|---|---|---|
+| `BlockedLedger` | False | **기본 — 전부 거부(활성화 하드 차단)** |
+| `LocalFileLedger` | False | 테스트/로컬 모델 전용 (O_EXCL, 같은 호스트) |
+| `GitRefLedger` | False | git ref 비강제 push CAS 어댑터 — **구현만, 운영 비활성** (로컬 bare 저장소로만 오프라인 검증). 읽은 커밋 OID 를 1회용 토큰으로 보관해 정확한 부모로 쓰고 쓰기 전 원격 head 재확인, 읽을 때 선형(부모≤1)·트리(`entry.json` 만) 검사 |
+`set_ledger()` 는 `allow_non_production=True` 없이는 비운영 백엔드를 주입하지 않으며, 이 저장소에는 `production_backend=True` 인 백엔드가 없습니다.
+
+### 실제 백엔드 활성화 조건 (이 저장소 밖, 별도 승인 후 코드 변경으로만)
+(a) 전용 ref(`refs/heads/kiwoom-init-ledger/*` 또는 `refs/kiwoom-init/*`) 만 쓰기 허용하고 main/develop/다른 브랜치·태그 쓰기를
+**실제 권한으로 거부**하며 force push·삭제·ref 재작성 차단(보호 규칙), (b) init/handoff 쓰기 잡만 쓰기 자격을 갖고 정기 잡은 읽기 전용 자격,
+(c) 위 보호와 권한을 **실제 E2E**(허용 ref 쓰기 성공 + main/타 브랜치 쓰기 거부 + 비강제 CAS 경쟁 단일 승자 + 삭제/force 거부)로 확인,
+(d) 원장 genesis 생성과 핀 기록은 운영자가 따로 수행, (e) E2E 증거를 승인한 뒤에야 어댑터의 `production_backend` 를 코드로 바꾸는 별도 PR.
+환경변수 토글만으로 (a)~(c) 를 주장할 수 없습니다. 쓰기 잡용 워크플로(전용 Environment·최소 권한)도 이 저장소에는 없습니다.
+
+### 잔여 위험/한계
+- force 로 **앞선 유효 접두 이력으로 롤백**된 원장은 새로 읽으면 유효해 보여 코드로 구별 불가 → force/삭제 차단 보호가 활성화 필수 조건입니다.
+- 첫 SETTLE 호출이 LIVE 에서 state 저장(정산 커밋)까지 가는지는 오프라인에서 게이트까지만 검증했습니다 (못 가면 안전하게 멈추고 수동 복구).
+- 로컬 manifest/영수증 재사용 금지(O_EXCL)는 같은 디렉터리 안에서만 막습니다. 다른 러너에서의 재시도는 원장 이력 상태 머신과 승인 만료로 막습니다.
+- `HANDED_OFF` 표식은 지문 비밀값 HMAC 증명입니다 (비밀값 보유자는 위조 가능). 계좌 라벨이 실제 계좌 신원을 증명하지 않는다는 한계는 그대로입니다.
+- 초기 state 가 정기 첫 실행의 정산 경로(`last_settlement_id` 없음 등)에서 어떻게 동작하는지는 이 오프라인 구현에서 게이트까지만 검증했습니다.

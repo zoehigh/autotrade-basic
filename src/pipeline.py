@@ -1763,6 +1763,7 @@ def _approve_plan_file(
 
     symbol = plan_data.get("symbol", "")
     state = _tb().load_state(symbol)
+    _assert_kiwoom_regular_state(symbol, state)
     assert_no_pending_fence(state, symbol)
     actual_hash = canonical_state_hash(state)
     if plan_data.get("state_hash") != actual_hash:
@@ -2992,6 +2993,11 @@ def _settle_positions(
     print("\n[Step 1] T값 로드 중...")
 
     state = tb.load_state(symbol)
+    # Kiwoom Demo: 핸드오프된 진행 state 만 (DRY/LIVE 공통). 첫 핸드오프 채택은 LIVE+SETTLE+persist 호출에서, 전용 진입점이 만든 메모리 능력이 있을 때만(원장 쓰기 없음).
+    _assert_kiwoom_regular_state(
+        symbol, state,
+        first_handoff=(persist and tb.TRADE_MODE == "LIVE" and os.getenv("RUN_PHASE", "").strip().upper() == "SETTLE"),
+    )
     # 정산 대상/실행 대상 세션을 state 에 바인딩합니다. PREVIEW/APPROVE/EXECUTE 는
     # 이 값으로 세션을 검증하므로 KST 아침↔저녁 실행의 ET 날짜 차이를 흡수합니다.
     state["settled_session"] = settled_session
@@ -3913,9 +3919,9 @@ def settle_positions(broker, symbol_config, *, persist=True, now=None):
 
 
 def _authorize_namespaced_bootstrap(symbol, state_unavailable, *, consume=True):
-    """Kiwoom Demo 의 첫 초기화는 승인+claim 이 있을 때만 (NHPlug Demo 포함 그 외는 기존 규칙).
+    """Kiwoom Demo 는 정기 실행에서 state 를 만들지 않습니다 — 항상 차단 (그 외 브로커는 기존 규칙).
 
-    consume=False 는 preflight 사전 점검(claim 미소모)입니다.
+    consume 인자는 호출부 호환용이며 아무것도 소모하지 않습니다.
     """
     import state_bootstrap
 
@@ -3923,14 +3929,15 @@ def _authorize_namespaced_bootstrap(symbol, state_unavailable, *, consume=True):
     if not state_bootstrap.is_gated(broker, broker_mode):
         return
     state_bootstrap.authorize_first_initialization(
-        symbol,
-        state_unavailable,
-        broker=broker,
-        broker_mode=broker_mode,
-        account_id=account_namespace.current_account_guard().get("account_id", ""),
-        run_id=os.getenv("RUN_ID") or os.getenv("GITHUB_RUN_ID", ""),
-        consume=consume,
+        symbol, state_unavailable, broker=broker, broker_mode=broker_mode
     )
+
+
+def _assert_kiwoom_regular_state(symbol, loaded_state, *, first_handoff=False):
+    """Kiwoom Demo state 채택 게이트 (그 외 브로커는 무동작). first_handoff 는 전용 첫 SETTLE 만."""
+    import kiwoom_manual_init
+
+    kiwoom_manual_init.require_regular_state(symbol, loaded_state, allow_first_handoff=first_handoff)
 
 
 def settled_from_state(symbol_config, state=None, *, settlement_run_id=None):
@@ -3941,6 +3948,7 @@ def settled_from_state(symbol_config, state=None, *, settlement_run_id=None):
     """
     symbol = symbol_config["symbol"]
     state = state if state is not None else _tb().load_state(symbol)
+    _assert_kiwoom_regular_state(symbol, state)
     if state.get("_state_unavailable"):
         raise RuntimeError(
             f"{symbol} 상태를 확인할 수 없습니다: {state.get('_state_unavailable')}"

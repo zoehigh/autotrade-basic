@@ -16,6 +16,7 @@ from broker.market_utils import (
 from state import FILL_MARKER_VERSION, mask_odno
 
 from pipeline import (
+    _assert_kiwoom_regular_state,
     _approval_lock,
     _atomic_write_json,
     _claim_approval_locked,
@@ -141,6 +142,7 @@ def _reload_approved_plan(path, now=None):
             "승인 파일이 consumed=true 가 아닙니다 — 승인 선점 없이 주문할 수 없습니다."
         )
     state = _tb().load_state(approval.get("symbol", ""))
+    _assert_kiwoom_regular_state(approval.get("symbol", ""), state)
     problems = verify_approval(
         approval,
         state,
@@ -491,6 +493,7 @@ def _skip_approved_plan(approval_or_id, approvals_dir, window, state_override=No
     state = (
         state_override if state_override is not None else _tb().load_state(symbol)
     )
+    _assert_kiwoom_regular_state(symbol, state)
     problems = verify_approval(approval, state, check_time=False)
     if problems:
         raise RuntimeError(
@@ -584,6 +587,7 @@ def _execute_approved_plan(
     symbol = approval.get("symbol", "")
     exchange = approval.get("exchange", "")
     state = state_override if state_override is not None else tb.load_state(symbol)
+    _assert_kiwoom_regular_state(symbol, state)
 
     problems = verify_approval(approval, state, now=effective_now)
     if problems:
@@ -842,6 +846,8 @@ def _execute_approved_plan(
                                     f"주문 전 intent checkpoint 실패: {intent_error}"
                                 ) from intent_error
 
+                        # 마지막 주문 경계: 매 주문 직전에 다시 게이트 (원장/표식/초기 내용 재확인)
+                        _assert_kiwoom_regular_state(symbol, state)
                         result = broker.place_order(
                             symbol,
                             order_exchange_code,
