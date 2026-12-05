@@ -33,6 +33,7 @@ from broker.base import (
     OrderNotAcceptedError,
     ReadOnlyBroker,
 )
+import pipeline as _pipeline
 from pipeline import (
     SettledState,
     _session_ymd,
@@ -4131,6 +4132,10 @@ def _main_locked():
                     # 첫 실행 부트스트랩: state가 없어도 보유 0 + 이력 0이면 LIVE 허용
                     _pf_symbol = cfg["symbol"]
                     _pf_exchange = cfg["exchange"]
+                    # NHPlug/Kiwoom Demo: 캐시 miss 만으로 T=0 첫 주문 불가 — 승인+claim 필요
+                    _pipeline._authorize_namespaced_bootstrap(
+                        _pf_symbol, preflight_state.get("_state_unavailable")
+                    )
                     try:
                         _pf_balance = broker.get_balance(_pf_symbol, _pf_exchange)
                         _pf_qty = _pf_balance.quantity if _pf_balance else 0

@@ -33,6 +33,11 @@ jobs:
           set -euo pipefail
           case "$CACHE_KEY" in
             state-v[1-9]-nhplug-demo-[0-9]*|state-v[1-9][0-9]-nhplug-demo-[0-9]*) ;;
+            state-v[1-9]-kiwoom-demo-[0-9]*|state-v[1-9][0-9]-kiwoom-demo-[0-9]*) ;;
+            state-kiwoom-demo-*)
+              echo "::error::옛 캐시 네임스페이스($CACHE_KEY)는 계좌 가드가 없어 사용할 수 없습니다. state-v<KIWOOM_STATE_EPOCH>-kiwoom-demo-<run_id> 로 바꾸세요."
+              exit 1
+              ;;
             state-nhplug-demo-*)
               echo "::error::옛 캐시 네임스페이스($CACHE_KEY)는 계좌 가드가 없어 사용할 수 없습니다. state-v<NHPLUG_STATE_EPOCH>-nhplug-demo-<run_id> 로 백업 대상을 바꾸세요."
               exit 1
