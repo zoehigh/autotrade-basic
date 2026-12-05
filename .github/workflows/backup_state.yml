@@ -6,6 +6,11 @@ name: Backup state caches (encrypted)
 # 옛 state-nhplug-demo-* 키는 계좌 가드가 없어 이 워크플로가 명시적으로 거부합니다.
 on:
   workflow_dispatch:
+    inputs:
+      kiwoom_cache_key:
+        description: 'Kiwoom Demo 백업 대상 캐시 키 (state-v<KIWOOM_STATE_EPOCH>-kiwoom-demo-<run_id>) — 비우면 Kiwoom 백업 안 함'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -13,6 +18,7 @@ permissions:
 
 jobs:
   backup:
+    if: ${{ inputs.kiwoom_cache_key == '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -33,6 +39,10 @@ jobs:
           set -euo pipefail
           case "$CACHE_KEY" in
             state-v[1-9]-nhplug-demo-[0-9]*|state-v[1-9][0-9]-nhplug-demo-[0-9]*) ;;
+            state-v*-kiwoom-demo-* | state-kiwoom-demo-*)
+              echo "::error::Kiwoom Demo 캐시는 이 매트릭스 잡이 아니라 backup_kiwoom 잡(kiwoom-demo Environment, 현재 epoch·계좌 가드 대조)으로만 백업합니다."
+              exit 1
+              ;;
             state-nhplug-demo-*)
               echo "::error::옛 캐시 네임스페이스($CACHE_KEY)는 계좌 가드가 없어 사용할 수 없습니다. state-v<NHPLUG_STATE_EPOCH>-nhplug-demo-<run_id> 로 백업 대상을 바꾸세요."
               exit 1
@@ -96,4 +106,75 @@ jobs:
             backup-${{ matrix.label }}.state.sha256
             backup-${{ matrix.label }}.gpg.sha256
           if-no-files-found: error
+          retention-days: 7
+
+  # Kiwoom Demo 전용 백업 — 복원 **전에** 현재 epoch 와 키를 대조하고, 암호화·업로드 **전에**
+  # state 의 account_guard 를 현재 신뢰 설정(epoch+라벨+지문 비밀값에서 독립 계산)과 대조합니다.
+  # 브로커 자격증명은 쓰지 않습니다. 라벨은 운영자가 정하는 값이라 실제 브로커 계좌 신원을
+  # 증명하지는 않습니다(API 호출 없음).
+  backup_kiwoom:
+    if: ${{ inputs.kiwoom_cache_key != '' }}
+    runs-on: ubuntu-latest
+    environment: kiwoom-demo
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 현재 epoch 와 캐시 키 대조 (복원 전)
+        shell: bash
+        env:
+          CACHE_KEY: ${{ inputs.kiwoom_cache_key }}
+          KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${KIWOOM_STATE_EPOCH:-}" =~ ^[1-9][0-9]?$ ]]; then
+            echo "::error::KIWOOM_STATE_EPOCH(1~99 정수)가 필요합니다 — 복원 전에 중단합니다."
+            exit 1
+          fi
+          if [[ ! "$CACHE_KEY" =~ ^state-v${KIWOOM_STATE_EPOCH}-kiwoom-demo-[0-9]+$ ]]; then
+            echo "::error::캐시 키가 현재 epoch(v${KIWOOM_STATE_EPOCH}) 형식이 아닙니다. 다른 epoch/옛 키는 백업하지 않습니다."
+            exit 1
+          fi
+
+      - name: Restore the exact snapshot
+        uses: actions/cache/restore@v4
+        with:
+          path: .state.json
+          key: ${{ inputs.kiwoom_cache_key }}
+          fail-on-cache-miss: true
+
+      - name: 계좌 가드 대조 후 암호화 (state 값은 출력하지 않음)
+        shell: bash
+        env:
+          PASSPHRASE: ${{ secrets.STATE_BACKUP_PASSPHRASE }}
+          KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIWOOM_ACCOUNT_BINDING: ${{ vars.KIWOOM_ACCOUNT_BINDING }}
+          BROKER_ACCOUNT_BINDING: ${{ vars.BROKER_ACCOUNT_BINDING }}
+        run: |
+          set -euo pipefail
+          test -s .state.json
+          python3 -m json.tool .state.json > /dev/null
+          # 암호화·업로드 전에 모든 종목 가드를 현재 기대값과 대조합니다 (불일치 시 여기서 중단).
+          python3 ops/kiwoom_guard.py check-state .state.json
+          if [[ -z "$PASSPHRASE" ]]; then
+            echo "::error::STATE_BACKUP_PASSPHRASE is empty or unavailable"
+            exit 1
+          fi
+          printf '%s' "$PASSPHRASE" |
+            gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --symmetric \
+              --cipher-algo AES256 --s2k-digest-algo SHA256 \
+              --output "backup-kiwoom-demo.gpg" .state.json
+          test -s "backup-kiwoom-demo.gpg"
+          printf '%s' "$PASSPHRASE" |
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --decrypt --output roundtrip.state.json "backup-kiwoom-demo.gpg"
+          cmp .state.json roundtrip.state.json
+          rm -f roundtrip.state.json
+
+      - name: Upload encrypted backup only
+        uses: actions/upload-artifact@v4
+        with:
+          name: state-backup-kiwoom-demo-${{ github.run_id }}
+          path: backup-kiwoom-demo.gpg
           retention-days: 7

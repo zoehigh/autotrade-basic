@@ -934,7 +934,28 @@ def _broker_identity():
         raw_account = ""
 
     display = _mask_account_id(raw_account)
-    if not raw_account:
+    if account_namespace.requires_explicit_binding(broker_name, broker_mode):
+        # Kiwoom Demo: 계좌번호가 없으므로 지문은 **운영자가 명시한 계좌 바인딩 라벨**
+        # + 서버 비밀값(HMAC)으로만 만듭니다. 자격증명 해시 폴백은 쓰지 않습니다 —
+        # 같은 계좌의 키 갱신(자격증명 변경)과 새 계좌를 구분할 수 없기 때문입니다.
+        # 비밀값/라벨이 없으면 DRY/LIVE 모두 fail-closed (DRY 기본 키로 다른 지문이
+        # 만들어져 LIVE 와 어긋나는 것도 막습니다).
+        if not os.getenv(ACCOUNT_FINGERPRINT_SECRET_ENV, "").strip():
+            raise RuntimeError(
+                f"{broker_name} {broker_mode} 는 {ACCOUNT_FINGERPRINT_SECRET_ENV} 가 "
+                "필수입니다 (DRY/LIVE 동일 지문 계약) — 중단합니다."
+            )
+        binding = _account_binding_label(broker_name)
+        if not binding:
+            raise RuntimeError(
+                f"{broker_name} {broker_mode} 는 계좌 바인딩이 필수입니다 — "
+                f"{broker_name.upper()}_ACCOUNT_BINDING (또는 {ACCOUNT_BINDING_ENV}) 에 "
+                "계좌 식별 라벨을 설정하세요. 키 갱신은 같은 라벨을 유지하고, 새 계좌는 "
+                "새 라벨과 새 epoch 를 사용합니다."
+            )
+        raw_account = f"binding:{binding}"
+        display = _mask_account_id(binding)
+    elif not raw_account:
         binding = _account_binding_label(broker_name)
         if binding:
             raw_account = f"binding:{binding}"
@@ -3206,6 +3227,7 @@ def _settle_positions(
     # state 파일이 없/손상/미등록이어도, 실제 보유와 이력이 모두 비어 있으면
     # 첫 실행으로 간주해 T=0 LIVE 진행을 허용합니다. 그 외는 기존처럼 차단합니다.
     if tb.TRADE_MODE == "LIVE" and state_unavailable:
+        _authorize_namespaced_bootstrap(symbol, state_unavailable)
         history_filled = sum(
             1 for o in order_history
             if int(float(o.get("ft_ccld_qty", "0") or 0)) > 0
@@ -3888,6 +3910,27 @@ def settle_positions(broker, symbol_config, *, persist=True, now=None):
                 return settled
         settled.evidence_id = settlement_run_id
         return settled
+
+
+def _authorize_namespaced_bootstrap(symbol, state_unavailable, *, consume=True):
+    """Kiwoom Demo 의 첫 초기화는 승인+claim 이 있을 때만 (NHPlug Demo 포함 그 외는 기존 규칙).
+
+    consume=False 는 preflight 사전 점검(claim 미소모)입니다.
+    """
+    import state_bootstrap
+
+    broker, broker_mode = _namespace_context()
+    if not state_bootstrap.is_gated(broker, broker_mode):
+        return
+    state_bootstrap.authorize_first_initialization(
+        symbol,
+        state_unavailable,
+        broker=broker,
+        broker_mode=broker_mode,
+        account_id=account_namespace.current_account_guard().get("account_id", ""),
+        run_id=os.getenv("RUN_ID") or os.getenv("GITHUB_RUN_ID", ""),
+        consume=consume,
+    )
 
 
 def settled_from_state(symbol_config, state=None, *, settlement_run_id=None):

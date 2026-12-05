@@ -63,6 +63,34 @@ else:
     NHPLUG_STATE_EPOCH = _raw_nhplug_state_epoch.strip()
 
 
+# ── Kiwoom Demo state epoch ──────────────────────────────────────────────────
+# NHPlug Demo 와 같은 계약입니다: 명시적 epoch 로만 state 네임스페이스
+# (state-v<epoch>-kiwoom-demo-*)가 정해지고, 미설정/형식 오류는 브로커/캐시/API 를
+# 건드리기 전에 fail-closed 로 중단합니다. epoch 값은 하드코딩하지 않습니다.
+# Kiwoom Real 과 다른 브로커는 이 값을 읽지 않습니다 (기존 동작 불변).
+def parse_kiwoom_state_epoch(raw) -> str:
+    """KIWOOM_STATE_EPOCH 를 검증해 정규화된 문자열로 반환합니다 (규칙은 NHPlug 와 동일)."""
+    text = "" if raw is None else str(raw)
+    if not text:
+        raise ValueError(
+            "KIWOOM_STATE_EPOCH 가 설정되지 않았습니다 — Kiwoom Demo 는 명시적 "
+            "state epoch(1~99)가 필요합니다 (병합만으로는 활성화되지 않음)"
+        )
+    if not _NHPLUG_STATE_EPOCH_RE.fullmatch(text):
+        raise ValueError(
+            "KIWOOM_STATE_EPOCH 형식 오류 — 1~99 의 0 으로 시작하지 않는 정수여야 "
+            "합니다 (예: 2)"
+        )
+    return text
+
+
+_raw_kiwoom_state_epoch = os.getenv("KIWOOM_STATE_EPOCH", "")
+if BROKER == "kiwoom" and BROKER_MODE == "demo":
+    KIWOOM_STATE_EPOCH = parse_kiwoom_state_epoch(_raw_kiwoom_state_epoch)
+else:
+    KIWOOM_STATE_EPOCH = _raw_kiwoom_state_epoch.strip()
+
+
 # 메리츠증권 Open API 운영 서버 기본 주소 (공식 예제 기본값).
 # MERITZ_BASE_URL 미설정·빈 값이면 이 주소를 사용합니다.
 MERITZ_DEFAULT_BASE_URL = "https://openapi.imeritz.com:9443"
