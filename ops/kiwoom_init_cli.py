@@ -3,8 +3,7 @@
 
   init MANIFEST      승인 소모(INIT_STARTED) + T=0 state 설치, 비공개 manifest 생성
   install MANIFEST   (새 러너) 복원 state 해시 증명 후 INSTALLED
-  (첫 핸드오프는 CLI 가 아니라 전용 첫 SETTLE 호출이 같은 호출 안에서 소모합니다 —
-   KIWOOM_FIRST_HANDOFF_MANIFEST 지정, docs/kiwoom-demo-state-epoch.md)
+  (첫 핸드오프는 이 CLI 가 아니라 전용 진입점 ops/kiwoom_first_handoff.py 가 소모합니다)
   sign KEY_FILE PAYLOAD_FILE   운영자 오프라인 승인 서명 (개인키 파일은 러너에 두지 않음)
 
 종료 코드: 0 성공 / 1 차단(아무것도 소모 안 됐거나 수동 확인 필요) / 2 사용법 / 3 쓰기 결과 불명(재시도 금지).

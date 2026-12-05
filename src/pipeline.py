@@ -2993,10 +2993,10 @@ def _settle_positions(
     print("\n[Step 1] T값 로드 중...")
 
     state = tb.load_state(symbol)
-    # Kiwoom Demo: 핸드오프된 진행 state 만 (DRY/LIVE 공통). 첫 핸드오프 소모는 LIVE+SETTLE 전용 호출에서만.
+    # Kiwoom Demo: 핸드오프된 진행 state 만 (DRY/LIVE 공통). 첫 핸드오프 채택은 LIVE+SETTLE+persist 호출에서, 전용 진입점이 만든 메모리 능력이 있을 때만(원장 쓰기 없음).
     _assert_kiwoom_regular_state(
         symbol, state,
-        first_handoff=(tb.TRADE_MODE == "LIVE" and os.getenv("RUN_PHASE", "").strip().upper() == "SETTLE"),
+        first_handoff=(persist and tb.TRADE_MODE == "LIVE" and os.getenv("RUN_PHASE", "").strip().upper() == "SETTLE"),
     )
     # 정산 대상/실행 대상 세션을 state 에 바인딩합니다. PREVIEW/APPROVE/EXECUTE 는
     # 이 값으로 세션을 검증하므로 KST 아침↔저녁 실행의 ET 날짜 차이를 흡수합니다.

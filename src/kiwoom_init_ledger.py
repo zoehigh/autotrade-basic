@@ -4,7 +4,7 @@
 지문/계좌/키/잔고/전략/승인(grant)/salt 는 절대 넣지 않습니다 (`_FIELDS` 화이트리스트가
 검증 단계에서 강제). salt 와 원문 해시는 비공개 manifest 에만 있습니다.
 
-이력 모양: GENESIS → INIT_STARTED → INSTALLED → HANDOFF_CONSUMED (각각 최대 1회, 한 세대).
+이력 모양: GENESIS → [INIT_ATTEMPT → INIT_STARTED] → [INSTALL_ATTEMPT → INSTALLED] → [HANDOFF_ATTEMPT → HANDOFF_CONSUMED] (각 1회, 한 세대).
 원장 1개 = 초기화 1회. 재초기화/환불 경로는 없습니다 (새 계좌·새 epoch = 새 원장 + 새 genesis 핀).
 
 백엔드는 `read_raw()` 와 `append_raw()` 두 개뿐입니다. 쓰기는 자동 재시도하지 않고, 결과가
@@ -22,15 +22,22 @@ import subprocess
 import tempfile
 
 GENESIS, STARTED, INSTALLED, HANDOFF = "GENESIS", "INIT_STARTED", "INSTALLED", "HANDOFF_CONSUMED"
-_ORDER = [GENESIS, STARTED, INSTALLED, HANDOFF]
+# 변경 단계마다 앞에 ATTEMPT 표식을 먼저 확정 기록합니다. 표식이 확정된 뒤 변경 쓰기가 유실/불명이면 이력에
+# ATTEMPT 만 남아 다음 프로세스가 같은 승인으로 변경을 다시 시도할 수 없습니다 (수동 복구만).
+INIT_ATTEMPT, INSTALL_ATTEMPT, HANDOFF_ATTEMPT = "INIT_ATTEMPT", "INSTALL_ATTEMPT", "HANDOFF_ATTEMPT"
+_ORDER = [GENESIS, INIT_ATTEMPT, STARTED, INSTALL_ATTEMPT, INSTALLED, HANDOFF_ATTEMPT, HANDOFF]
 _ALLOWED_REF_PREFIXES = ("refs/heads/kiwoom-init-ledger/", "refs/kiwoom-init/")
 _HEX = re.compile(r"^[0-9a-f]{32,64}$")
 # 공개 필드 화이트리스트 — 여기 없는 키가 있으면 이력 전체를 거부합니다.
+_BASE = {"seq", "prev", "event", "nonce", "hash"}
 _FIELDS = {
-    GENESIS: {"seq", "prev", "event", "ledger_id", "nonce", "commitment", "hash"},
-    STARTED: {"seq", "prev", "event", "generation_id", "approval_id", "nonce", "commitment", "hash"},
-    INSTALLED: {"seq", "prev", "event", "generation_id", "nonce", "commitment", "hash"},
-    HANDOFF: {"seq", "prev", "event", "generation_id", "nonce", "commitment", "hash"},
+    GENESIS: _BASE | {"ledger_id", "commitment"},
+    INIT_ATTEMPT: _BASE | {"generation_id", "approval_id"},
+    STARTED: _BASE | {"generation_id", "approval_id", "commitment"},
+    INSTALL_ATTEMPT: _BASE | {"generation_id"},
+    INSTALLED: _BASE | {"generation_id", "commitment"},
+    HANDOFF_ATTEMPT: _BASE | {"generation_id"},
+    HANDOFF: _BASE | {"generation_id", "commitment"},
 }
 
 
@@ -59,16 +66,17 @@ def commit(salt: str, label: str, value: str) -> str:
     return hashlib.sha256(f"{label}|{salt}|{value}".encode("utf-8")).hexdigest()
 
 
-def new_entry(event, prev_entry, *, commitment, **fields) -> dict:
+def new_entry(event, prev_entry, *, commitment=None, **fields) -> dict:
     """호출마다 새 무작위 nonce 를 가진 기록 (재사용/재시도 시 같은 기록이 생기지 않음)."""
     entry = {
         "seq": 0 if prev_entry is None else prev_entry["seq"] + 1,
         "prev": "" if prev_entry is None else prev_entry["hash"],
         "event": event,
         "nonce": secrets.token_hex(16),
-        "commitment": commitment,
         **fields,
     }
+    if commitment is not None:
+        entry["commitment"] = commitment
     entry["hash"] = entry_hash(entry)
     return entry
 
@@ -97,7 +105,7 @@ def validate_history(entries, pinned_genesis_hash) -> list:
         if entry["prev"] != (prev["hash"] if prev else ""):
             raise LedgerError("원장 prev 링크 불일치")
         for key in ("commitment", "nonce"):
-            if not _HEX.fullmatch(entry[key]):
+            if key in entry and not _HEX.fullmatch(entry[key]):
                 raise LedgerError(f"원장 {key} 형식 오류")
         if prev is not None:
             for key in ("generation_id", "approval_id"):
