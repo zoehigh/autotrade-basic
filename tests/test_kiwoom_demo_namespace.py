@@ -245,12 +245,12 @@ def test_repair_save_key_is_kiwoom_epoch_scoped():
     assert "state-v2-kiwoom" not in text
 
 
-def test_backup_workflow_accepts_kiwoom_epoch_keys_and_rejects_legacy(tmp_path):
+def test_backup_matrix_job_refuses_kiwoom_keys_and_keeps_nhplug_rules(tmp_path):
     doc = _workflow("backup_state.yml")
     step = next(s for s in doc["jobs"]["backup"]["steps"] if s.get("name") == "Refuse legacy cache namespace")
-    for ok in ("state-v2-kiwoom-demo-1", "state-v12-kiwoom-demo-9", "state-v2-nhplug-demo-1"):
+    for ok in ("state-v2-nhplug-demo-1", "state-v12-nhplug-demo-9"):
         assert _run_step(tmp_path, step, CACHE_KEY=ok)[0] == 0, ok
-    for bad in ("state-kiwoom-demo-1", "state-kis-demo-1", "state-v0-kiwoom-demo-1"):
+    for bad in ("state-kiwoom-demo-1", "state-v2-kiwoom-demo-1", "state-kis-demo-1"):
         assert _run_step(tmp_path, step, CACHE_KEY=bad)[0] != 0, bad
 
 
@@ -424,7 +424,7 @@ RUN = "1001"
 def boot(monkeypatch, tmp_path):
     fp = _activate(monkeypatch)
     store = state_bootstrap.FileClaimStore(tmp_path / "claims")
-    state_bootstrap.set_claim_store(store)
+    state_bootstrap.set_claim_store(store, allow_non_production=True)
     monkeypatch.setenv("RUN_ID", RUN)
     yield {"fp": fp, "store": store, "mp": monkeypatch}
     state_bootstrap.set_claim_store(None)
@@ -528,7 +528,7 @@ def test_preflight_check_does_not_consume_claim(boot):
         pipeline._authorize_namespaced_bootstrap("TQQQ", "missing", consume=False)
 
 
-def test_concurrent_same_run_processes_have_single_winner(boot):
+def test_thread_model_concurrent_same_run_has_single_winner(boot):  # 스레드 모델 — 실제 프로세스 테스트는 subprocess 버전
     boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
     results, barrier = [], threading.Barrier(6)
 
@@ -582,7 +582,7 @@ def test_claims_are_per_symbol_and_per_namespace(boot):
     assert pipeline_authorize("TQQQ", "missing", "2001") is True
 
 
-def test_concurrent_initialization_has_single_winner(boot):
+def test_thread_model_concurrent_initialization_has_single_winner(boot):  # 스레드 모델 — 프로세스/크래시 내구성 증거 아님
     boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
     results, barrier = [], threading.Barrier(8)
 

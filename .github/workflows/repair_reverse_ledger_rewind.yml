@@ -137,6 +137,9 @@ jobs:
       mode: ${{ steps.mode.outputs.mode }}
       want_apply: ${{ steps.mode.outputs.want_apply }}
       want_backup: ${{ steps.mode.outputs.want_backup }}
+      # Kiwoom 만: 가드를 검증한 복원본의 SHA 와 기대 가드 요약 (apply/backup 이 같은 값에 묶임)
+      kiwoom_state_sha: ${{ steps.kiwoom_guard.outputs.state_sha }}
+      kiwoom_digest: ${{ steps.kiwoom_guard.outputs.digest }}
     steps:
       # 실행 범위를 **가장 먼저** 정합니다 — 이후 입력 검증과 봇 미리보기 실행 여부가 이 값에 달려 있습니다.
       # (BACKUP 은 복구 대상이 없는 정상 state 에서도 돌아야 하므로 봇의 복구 미리보기를 건너뜁니다.)
@@ -285,6 +288,23 @@ jobs:
             echo "$IN_FILE_SHA  .state.json" | sha256sum -c -
           fi
 
+      # Kiwoom Demo: 복원본의 account_guard 를 **현재 신뢰 설정(epoch+라벨+지문 비밀값)에서 독립
+      # 계산한 기대값**과 대조합니다 (state 자체에서 도출하지 않음). 통과한 복원본의 SHA 와 기대 가드
+      # 요약을 출력해 backup/apply 가 같은 바이트·같은 기대값에 묶이게 합니다.
+      - name: Kiwoom Demo 가드 대조 (출처 기록)
+        id: kiwoom_guard
+        if: ${{ inputs.broker == 'kiwoom' }}
+        env:
+          KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIWOOM_ACCOUNT_BINDING: ${{ vars.KIWOOM_ACCOUNT_BINDING }}
+          BROKER_ACCOUNT_BINDING: ${{ vars.BROKER_ACCOUNT_BINDING }}
+        run: |
+          set -euo pipefail
+          python3 ops/kiwoom_guard.py check-state .state.json
+          echo "state_sha=$(sha256sum .state.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          python3 ops/kiwoom_guard.py emit | grep -E '^digest=' >> "$GITHUB_OUTPUT"
+
       # BACKUP 은 복구를 하지 않으므로 봇의 복구 미리보기를 실행하지 않습니다.
       # (미리보기는 복구 대상이 있어야 성공해서, 정상 state 에서 실행하면 백업 전에 실패합니다.)
       - name: 미리보기 (저장 없음)
@@ -293,6 +313,10 @@ jobs:
         env:
           BROKER: ${{ inputs.broker }}
           BROKER_MODE: demo
+          # Kiwoom 신뢰 가드 입력 — 지문 비밀값/바인딩 라벨만 (브로커 자격증명 아님). Kiwoom 에서만 값이 있습니다.
+          ACCOUNT_FINGERPRINT_SECRET: ${{ inputs.broker == 'kiwoom' && secrets.ACCOUNT_FINGERPRINT_SECRET || '' }}
+          KIWOOM_ACCOUNT_BINDING: ${{ inputs.broker == 'kiwoom' && vars.KIWOOM_ACCOUNT_BINDING || '' }}
+          BROKER_ACCOUNT_BINDING: ${{ inputs.broker == 'kiwoom' && vars.BROKER_ACCOUNT_BINDING || '' }}
           TRADE_MODE: REPAIR
           NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
           KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
@@ -416,6 +440,17 @@ jobs:
           path: .state.json
           key: ${{ inputs.restore_key }}
           fail-on-cache-miss: true
+
+      # Kiwoom Demo: 암호화 전에 복원본이 preview 가 가드를 검증한 바이트와 같은지 확인합니다
+      # (이 잡은 시크릿·저장소 코드를 쓰지 않으므로 SHA 로 출처에 묶음).
+      - name: Kiwoom Demo 복원본이 preview 검증본과 같은지 확인
+        if: ${{ inputs.broker == 'kiwoom' }}
+        env:
+          PREVIEW_SHA: ${{ needs.preview.outputs.kiwoom_state_sha }}
+        run: |
+          set -euo pipefail
+          [[ -n "$PREVIEW_SHA" ]] || { echo "::error::preview 의 Kiwoom 가드 검증 SHA 가 없습니다 — 암호화하지 않습니다"; exit 1; }
+          echo "$PREVIEW_SHA  .state.json" | sha256sum -c -
 
       - name: 복원본 SHA-256 확인 후 암호화·왕복 검증 (state 값은 출력하지 않음)
         id: encrypt
@@ -541,7 +576,7 @@ jobs:
 
   apply:
     name: 적용 (복구 + 독립 검증 + 캐시 저장)
-    needs: [approve, backup]
+    needs: [preview, approve, backup]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: ${{ inputs.broker }}-demo
@@ -600,12 +635,42 @@ jobs:
             exit 1
           fi
 
+      # Kiwoom Demo: 승인 대기 중 epoch/계좌 설정이 바뀌었는지 **복원 전에** 확인합니다.
+      # preview 에 묶인 기대 가드 요약과 현재 변수/시크릿에서 새로 계산한 값이 달라야 중단 —
+      # 어느 쪽도 state 에서 도출하지 않습니다. 복구·저장 전에 실패하므로 쓰기가 없습니다.
+      - name: Kiwoom Demo 기대 가드 재확인 (preview 출처, 복원 전)
+        if: ${{ inputs.broker == 'kiwoom' }}
+        env:
+          KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIWOOM_ACCOUNT_BINDING: ${{ vars.KIWOOM_ACCOUNT_BINDING }}
+          BROKER_ACCOUNT_BINDING: ${{ vars.BROKER_ACCOUNT_BINDING }}
+          PREVIEW_DIGEST: ${{ needs.preview.outputs.kiwoom_digest }}
+        run: |
+          set -euo pipefail
+          [[ -n "$PREVIEW_DIGEST" ]] || { echo "::error::preview 출처 요약이 없습니다"; exit 1; }
+          python3 ops/kiwoom_guard.py check-digest "$PREVIEW_DIGEST"
+
       - name: state 캐시 복원 (정확한 키)
         uses: actions/cache/restore@v4
         with:
           path: .state.json
           key: ${{ inputs.restore_key }}
           fail-on-cache-miss: true
+
+      - name: Kiwoom Demo 복원본 가드·출처 재검증 (복구 전)
+        if: ${{ inputs.broker == 'kiwoom' }}
+        env:
+          KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIWOOM_ACCOUNT_BINDING: ${{ vars.KIWOOM_ACCOUNT_BINDING }}
+          BROKER_ACCOUNT_BINDING: ${{ vars.BROKER_ACCOUNT_BINDING }}
+          PREVIEW_SHA: ${{ needs.preview.outputs.kiwoom_state_sha }}
+        run: |
+          set -euo pipefail
+          [[ -n "$PREVIEW_SHA" ]] || { echo "::error::preview 검증 SHA 가 없습니다"; exit 1; }
+          echo "$PREVIEW_SHA  .state.json" | sha256sum -c -
+          python3 ops/kiwoom_guard.py check-state .state.json
 
       - name: 복원본 SHA-256 확인 및 복구 전 사본 보관
         run: |
@@ -618,6 +683,10 @@ jobs:
         env:
           BROKER: ${{ inputs.broker }}
           BROKER_MODE: demo
+          # Kiwoom 신뢰 가드 입력 — 지문 비밀값/바인딩 라벨만 (브로커 자격증명 아님). Kiwoom 에서만 값이 있습니다.
+          ACCOUNT_FINGERPRINT_SECRET: ${{ inputs.broker == 'kiwoom' && secrets.ACCOUNT_FINGERPRINT_SECRET || '' }}
+          KIWOOM_ACCOUNT_BINDING: ${{ inputs.broker == 'kiwoom' && vars.KIWOOM_ACCOUNT_BINDING || '' }}
+          BROKER_ACCOUNT_BINDING: ${{ inputs.broker == 'kiwoom' && vars.BROKER_ACCOUNT_BINDING || '' }}
           TRADE_MODE: REPAIR
           NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
           KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
@@ -710,6 +779,10 @@ jobs:
         env:
           BROKER: ${{ inputs.broker }}
           BROKER_MODE: demo
+          # Kiwoom 신뢰 가드 입력 — 지문 비밀값/바인딩 라벨만 (브로커 자격증명 아님). Kiwoom 에서만 값이 있습니다.
+          ACCOUNT_FINGERPRINT_SECRET: ${{ inputs.broker == 'kiwoom' && secrets.ACCOUNT_FINGERPRINT_SECRET || '' }}
+          KIWOOM_ACCOUNT_BINDING: ${{ inputs.broker == 'kiwoom' && vars.KIWOOM_ACCOUNT_BINDING || '' }}
+          BROKER_ACCOUNT_BINDING: ${{ inputs.broker == 'kiwoom' && vars.BROKER_ACCOUNT_BINDING || '' }}
           TRADE_MODE: REPAIR
           SYMBOLS: ${{ vars.SYMBOLS }}
           TQQQ_SPLITS: ${{ vars.TQQQ_SPLITS }}

@@ -20,9 +20,14 @@ Actions 캐시는 7일 미사용 시 퇴출되고 miss 가 날 수 있습니다.
    동일 run 프로세스·지연된 브로커 이력이 주문 중복을 만들 수 있고, 정확한
    트랜잭션/멱등성 증명(내구성 주문 기록)이 이 계약에는 없기 때문입니다. 크래시 후
    복구는 수동(운영자 확인 후 새 grant/claim 정리)으로만 합니다.
-5. 내구성 있는 원자적 저장소가 설정되지 않으면 **활성화는 하드 차단**입니다
-   (기본 저장소 = BlockedClaimStore). 파일/메모리 저장소는 테스트·로컬 전용이며
-   운영 백엔드로 취급하지 않습니다.
+5. 운영용(production_backend=True) 내구성·원자적 저장소가 설정되지 않으면 **활성화는 하드
+   차단**입니다 (기본 저장소 = BlockedClaimStore, 이 저장소에는 운영 백엔드가 없습니다).
+   `FileClaimStore` 는 **테스트/로컬 원자성 모델**일 뿐입니다: O_EXCL 은 같은 호스트의
+   프로세스 간 원자성만 제공하고, fsync 가 있어도 러너 소멸·디스크 손실·다중 호스트에
+   대한 내구성은 보장하지 않으므로 `crash_durable=False`, `production_backend=False` 로
+   표시하며, 명시적 `allow_non_production=True` 없이는 주입할 수 없습니다.
+   운영 백엔드 적합성 기준(원자적 create-if-absent, 러너/캐시와 독립한 내구성, 읽기 일관성)은
+   docs/kiwoom-demo-state-epoch.md 의 "운영 백엔드 적합성"을 따릅니다.
 """
 
 from __future__ import annotations
@@ -64,7 +69,9 @@ class ClaimExists(Exception):
 class BlockedClaimStore:
     """기본 저장소 — 내구성 백엔드가 없으므로 모든 claim 을 거부합니다."""
 
-    durable = False
+    production_backend = False
+    crash_durable = False
+    process_atomic = False
 
     def create(self, key, record):
         raise BootstrapBlocked(
@@ -77,9 +84,16 @@ class BlockedClaimStore:
 
 
 class FileClaimStore:
-    """O_CREAT|O_EXCL + fsync 기반 로컬 저장소 — 테스트/로컬 전용(운영 백엔드 아님)."""
+    """O_CREAT|O_EXCL 기반 **테스트/로컬 원자성 모델** — 운영 백엔드도, 내구 저장소도 아님.
 
-    durable = True
+    같은 호스트의 프로세스 간 create-if-absent 원자성만 모델링합니다. 러너/디스크 소멸이나
+    다중 호스트에 대한 내구성은 주장하지 않습니다 (스레드 테스트는 프로세스/크래시 내구성의
+    증거가 아니며, 프로세스 간 동작은 subprocess 테스트로 따로 확인합니다).
+    """
+
+    production_backend = False
+    crash_durable = False
+    process_atomic = True
 
     def __init__(self, directory):
         self.directory = str(directory)
@@ -113,10 +127,21 @@ class FileClaimStore:
 _store = BlockedClaimStore()
 
 
-def set_claim_store(store):
-    """claim 저장소를 주입합니다 (테스트/향후 백엔드 어댑터)."""
+def set_claim_store(store, *, allow_non_production=False):
+    """claim 저장소를 주입합니다 (테스트/향후 백엔드 어댑터).
+
+    production_backend 가 아닌 저장소는 `allow_non_production=True` 를 명시해야 하며,
+    운영 코드 경로는 이를 쓰지 않습니다 (기본 = BlockedClaimStore).
+    """
     global _store
-    _store = store if store is not None else BlockedClaimStore()
+    if store is None:
+        _store = BlockedClaimStore()
+        return
+    if not getattr(store, "production_backend", False) and not allow_non_production:
+        raise BootstrapBlocked(
+            "운영 백엔드가 아닌 claim 저장소는 allow_non_production=True 없이 주입할 수 없습니다"
+        )
+    _store = store
 
 
 def get_claim_store():

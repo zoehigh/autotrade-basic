@@ -228,6 +228,10 @@ jobs:
       # SKIPPED = 정산을 **정상적으로** 실행하지 않음 (verify-settlement 제외 대상).
       # ATTEMPTED = SETTLE 실행. 빈 값·그 외는 검증 대상입니다 (fail-closed).
       settlement_status: ${{ steps.bot.outputs.settlement_status }}
+      # Kiwoom Demo 신뢰 기대 가드(비밀 아님: namespace + HMAC 지문) — verify job 이 Evidence 와
+      # 독립적으로 비교합니다. 다른 브로커는 빈 값입니다.
+      kiwoom_guard_namespace: ${{ steps.kiwoom_guard.outputs.namespace }}
+      kiwoom_guard_fingerprint: ${{ steps.kiwoom_guard.outputs.account_fingerprint }}
     steps:
       # ── 실행 단계 정규화 (체크아웃 **이전**) ─────────────────────────────
       # actions/checkout 은 기본값 clean: true 로 `git clean -ffdx && git reset --hard HEAD` 를
@@ -401,6 +405,20 @@ jobs:
             exit 1
           fi
           echo "Kiwoom Demo state epoch 확인: v${epoch}"
+
+      # Kiwoom Demo 신뢰 기대 가드 — epoch + 계좌 바인딩 라벨 + 지문 비밀값에서 **독립 계산**합니다
+      # (브로커 자격증명·API 불필요). 값이 없으면 캐시 복원·봇 실행 전에 중단합니다.
+      - name: Kiwoom Demo 신뢰 기대 가드 계산
+        id: kiwoom_guard
+        if: ${{ inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo' }}
+        env:
+          KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIWOOM_ACCOUNT_BINDING: ${{ vars.KIWOOM_ACCOUNT_BINDING }}
+          BROKER_ACCOUNT_BINDING: ${{ vars.BROKER_ACCOUNT_BINDING }}
+        run: |
+          set -euo pipefail
+          python3 ops/kiwoom_guard.py emit | grep -E '^(namespace|account_fingerprint)=' >> "$GITHUB_OUTPUT"
 
       # self-hosted 러너의 작업 디렉터리는 재사용될 수 있습니다. 캐시 복원 전에
       # 예상 만료 북키핑 파일을 지워, 캐시 miss(또는 다른 네임스페이스 miss)일 때
@@ -1521,4 +1539,6 @@ jobs:
       # 섞지 않고** 나란히 보여주기 위해 전달합니다 (이 job 의 성패는 정산 검증만 나타냅니다).
       order_verify_status: ${{ needs.run-trade.outputs.order_verify_status }}
       order_verify_summary: ${{ needs.run-trade.outputs.order_verify_summary }}
+      expected_namespace: ${{ needs.run-trade.outputs.kiwoom_guard_namespace }}
+      expected_account_fingerprint: ${{ needs.run-trade.outputs.kiwoom_guard_fingerprint }}
       artifact_name: settlement-evidence-${{ github.run_id }}
