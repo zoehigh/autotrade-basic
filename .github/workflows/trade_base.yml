@@ -178,7 +178,7 @@ on:
       # 절대 출력하지 않으며(봇도 echo 하지 않음), GitHub 이 secrets 값 자동 마스킹을 합니다.
       ACCOUNT_FINGERPRINT_SECRET:
         required: false
-      # 첫 초기화 승인(서명 JSON) — 네임스페이스 브로커의 첫 T=0 LIVE 에만 필요, 평시 비워 둠.
+      # (미사용·호출자 호환용) 정기 실행의 자동 첫 초기화는 제거됨 — 봇에 주입하지 않음. docs/kiwoom-demo-state-epoch.md
       BOOTSTRAP_GRANT:
         required: false
 
@@ -633,11 +633,10 @@ jobs:
           # NHPlug Demo state epoch — NHPlug Demo 에서만 필수 (미설정/형식 오류는 fail-closed).
           # 병합만으로는 활성화되지 않으며, 사용자가 이 변수+새 자격증명을 승인해야 합니다.
           NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
-          # Kiwoom Demo state epoch/계좌 바인딩/첫 초기화 승인 — Kiwoom Demo 에서만 필수.
+          # Kiwoom Demo state epoch/계좌 바인딩 — Kiwoom Demo 에서만 필수.
           # 바인딩 라벨은 같은 계좌의 키 갱신 시 유지, 새 계좌는 새 라벨+새 epoch (자동 bump 없음).
           KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
           KIWOOM_ACCOUNT_BINDING: ${{ vars.KIWOOM_ACCOUNT_BINDING }}
-          BOOTSTRAP_GRANT: ${{ secrets.BOOTSTRAP_GRANT }}
           # NHPlug Demo 계좌 가입일 — 예상 만료 알림 전용(YYYY-MM-DD, 비밀 아님).
           # 형식 오류/미설정은 봇이 경고 후 알림만 건너뜁니다 (거래는 계속).
           NHPLUG_SIGNUP_DATE: ${{ vars.NHPLUG_SIGNUP_DATE }}
