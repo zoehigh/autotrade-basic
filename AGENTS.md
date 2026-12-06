@@ -56,6 +56,7 @@ autotrade-basic/
 | 리버스모드·쿼터매수·추가매수·종료 조건·BUY LOC 가격 보정 | `docs/agents/reverse-mode.md` |
 | state 복구·`TRADE_MODE=REPAIR`·`FORCE_T`·`MAX_T`·`STATE_*_ONLY`·복구 워크플로·T 보정 명령 (**이런 작업 전에는 반드시 먼저 읽기**) | `docs/agents/state-repair.md` + `STATE_*_ONLY` 사용 시 `docs/agents/settlement.md`(감사·reconcile·net_invested·만료 모드의 CAS/적용 조건/상호배타 규칙)도 함께 |
 | 주문 접수·취소 로직 수정·주문 fence·이전 세션 잔여 주문 정리·취소 확정·collar probe | `docs/agents/orders.md` |
+| Kiwoom Demo epoch 네임스페이스·계좌 지문·**수동 전환(첫 state 설치, 정기 경로는 state 미생성)** | `docs/kiwoom-demo-state-epoch.md` + `docs/kiwoom-demo-manual-transition.md` |
 | 운영 절차(크론·사이클 인수인계 등) | 기존 `docs/` 문서(`docs/cron-dispatch-guide.md`, `docs/cycle-handover.md`, `docs/marker-correction-runbook.md`) |
 
 한 작업이 여러 유형에 걸치면(예: 리버스 + 정산, 브로커 + 주문) 해당 문서를 **모두** 읽으세요.

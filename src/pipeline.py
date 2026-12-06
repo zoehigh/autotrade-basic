@@ -934,7 +934,28 @@ def _broker_identity():
         raw_account = ""
 
     display = _mask_account_id(raw_account)
-    if not raw_account:
+    if account_namespace.requires_explicit_binding(broker_name, broker_mode):
+        # Kiwoom Demo: 계좌번호가 없으므로 지문은 **운영자가 명시한 계좌 바인딩 라벨**
+        # + 서버 비밀값(HMAC)으로만 만듭니다. 자격증명 해시 폴백은 쓰지 않습니다 —
+        # 같은 계좌의 키 갱신(자격증명 변경)과 새 계좌를 구분할 수 없기 때문입니다.
+        # 비밀값/라벨이 없으면 DRY/LIVE 모두 fail-closed (DRY 기본 키로 다른 지문이
+        # 만들어져 LIVE 와 어긋나는 것도 막습니다).
+        if not os.getenv(ACCOUNT_FINGERPRINT_SECRET_ENV, "").strip():
+            raise RuntimeError(
+                f"{broker_name} {broker_mode} 는 {ACCOUNT_FINGERPRINT_SECRET_ENV} 가 "
+                "필수입니다 (DRY/LIVE 동일 지문 계약) — 중단합니다."
+            )
+        binding = _account_binding_label(broker_name)
+        if not binding:
+            raise RuntimeError(
+                f"{broker_name} {broker_mode} 는 계좌 바인딩이 필수입니다 — "
+                f"{broker_name.upper()}_ACCOUNT_BINDING (또는 {ACCOUNT_BINDING_ENV}) 에 "
+                "계좌 식별 라벨을 설정하세요. 키 갱신은 같은 라벨을 유지하고, 새 계좌는 "
+                "새 라벨과 새 epoch 를 사용합니다."
+            )
+        raw_account = f"binding:{binding}"
+        display = _mask_account_id(binding)
+    elif not raw_account:
         binding = _account_binding_label(broker_name)
         if binding:
             raw_account = f"binding:{binding}"
@@ -3206,6 +3227,7 @@ def _settle_positions(
     # state 파일이 없/손상/미등록이어도, 실제 보유와 이력이 모두 비어 있으면
     # 첫 실행으로 간주해 T=0 LIVE 진행을 허용합니다. 그 외는 기존처럼 차단합니다.
     if tb.TRADE_MODE == "LIVE" and state_unavailable:
+        _authorize_namespaced_bootstrap(symbol, state_unavailable)
         history_filled = sum(
             1 for o in order_history
             if int(float(o.get("ft_ccld_qty", "0") or 0)) > 0
@@ -3888,6 +3910,22 @@ def settle_positions(broker, symbol_config, *, persist=True, now=None):
                 return settled
         settled.evidence_id = settlement_run_id
         return settled
+
+
+def _authorize_namespaced_bootstrap(symbol, state_unavailable, *, consume=True):
+    """Kiwoom Demo 는 정기 실행에서 state 를 만들지 않습니다 — 항상 차단 (그 외 브로커는 기존 규칙).
+
+    새 state 는 수동 전환 절차(docs/kiwoom-demo-manual-transition.md)로만 설치됩니다.
+    `state.load_state` 가 먼저 거부하므로 보통 여기까지 오지 않으며, 이 함수는 이중 방어입니다.
+    consume 인자는 호출부 호환용이며 아무것도 소모하지 않습니다.
+    """
+    broker, broker_mode = _namespace_context()
+    if (str(broker or "").strip().lower(), str(broker_mode or "").strip().lower()) != ("kiwoom", "demo"):
+        return
+    raise RuntimeError(
+        f"[Kiwoom Demo] {symbol} state({state_unavailable}) 를 정기 경로에서 초기화하지 않습니다 — "
+        "수동 전환 절차가 필요합니다"
+    )
 
 
 def settled_from_state(symbol_config, state=None, *, settlement_run_id=None):

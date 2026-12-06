@@ -36,8 +36,8 @@ NHPlug 모의투자(demo)는 같은 GitHub Environment(`nhplug-demo`)를 쓰더�
 
 범위
 ----
-`broker == "nhplug" and broker_mode == "demo"` 에서만 활성화됩니다. 다른 브로커와
-NHPlug real LIVE 동작은 바뀌지 않습니다.
+`nhplug/demo` 와 `kiwoom/demo` 에서만 활성화됩니다(Kiwoom 은 `KIWOOM_STATE_EPOCH`).
+KIS/Meritz 등 다른 브로커와 NHPlug/Kiwoom real 동작은 바뀌지 않습니다.
 """
 
 from __future__ import annotations
@@ -45,6 +45,13 @@ from __future__ import annotations
 # 브로커/모드 → 기본 네임스페이스. epoch 는 NHPlug Demo 에서만 붙습니다.
 _BASE_NAMESPACE_BY_BROKER_MODE = {
     ("nhplug", "demo"): "nhplug-demo",
+    ("kiwoom", "demo"): "kiwoom-demo",
+}
+
+# 네임스페이스 브로커별 (epoch 환경변수 이름, config 속성, config 검증기 이름).
+_EPOCH_SPEC_BY_BROKER = {
+    "nhplug": ("NHPLUG_STATE_EPOCH", "NHPLUG_STATE_EPOCH", "parse_nhplug_state_epoch"),
+    "kiwoom": ("KIWOOM_STATE_EPOCH", "KIWOOM_STATE_EPOCH", "parse_kiwoom_state_epoch"),
 }
 
 # 캐시 키 접두사 — 네임스페이스가 브로커보다 **앞**에 옵니다.
@@ -63,8 +70,16 @@ def _base_namespace(broker, broker_mode) -> str:
     )
 
 
+# 계좌번호가 없어 **명시적 계좌 바인딩 + 지문 비밀값**이 필수인 네임스페이스.
+_EXPLICIT_BINDING_BROKER_MODES = {("kiwoom", "demo")}
+
+
+def requires_explicit_binding(broker, broker_mode) -> bool:
+    return (_normalize(broker), _normalize(broker_mode)) in _EXPLICIT_BINDING_BROKER_MODES
+
+
 def epoch_for(broker, broker_mode):
-    """NHPlug Demo 의 epoch (다른 브로커/real 은 None).
+    """NHPlug/Kiwoom Demo 의 epoch (다른 브로커/real 은 None).
 
     epoch 가 없거나 형식이 틀리면 **기본값으로 대체하지 않고** 중단합니다.
     config 가 이미 검증하지만, 테스트/재로딩 등으로 config 전역이 비어 있을 수
@@ -72,21 +87,20 @@ def epoch_for(broker, broker_mode):
     """
     if not _base_namespace(broker, broker_mode):
         return None
+    env_name, attr, parser_name = _EPOCH_SPEC_BY_BROKER[_normalize(broker)]
     try:
         import config
     except Exception as error:  # pragma: no cover - 설정 로드 실패는 fail-closed
         raise RuntimeError(
-            "NHPLUG_STATE_EPOCH 를 확인할 수 없습니다 — NHPlug Demo 는 "
-            "명시적 state epoch(1~99)가 필요합니다"
+            f"{env_name} 를 확인할 수 없습니다 — 명시적 state epoch(1~99)가 필요합니다"
         ) from error
-    parser = getattr(config, "parse_nhplug_state_epoch", None)
+    parser = getattr(config, parser_name, None)
     if parser is None:  # pragma: no cover - 구버전 config 와의 혼용 방지
         raise RuntimeError(
-            "NHPLUG_STATE_EPOCH 검증기를 찾을 수 없습니다 — NHPlug Demo 는 "
-            "명시적 state epoch(1~99)가 필요합니다"
+            f"{env_name} 검증기를 찾을 수 없습니다 — 명시적 state epoch(1~99)가 필요합니다"
         )
     try:
-        return parser(getattr(config, "NHPLUG_STATE_EPOCH", ""))
+        return parser(getattr(config, attr, ""))
     except ValueError as error:
         raise RuntimeError(str(error)) from error
 

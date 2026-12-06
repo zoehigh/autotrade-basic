@@ -2575,6 +2575,46 @@ def _expected_cycle_seed(evidence, step):
     return expected, problems
 
 
+def _is_kiwoom_demo(broker, broker_mode):
+    return (
+        str(broker or "").strip().lower() == "kiwoom"
+        and str(broker_mode or "").strip().lower() == "demo"
+    )
+
+
+def _resolve_trusted_kiwoom_guard(explicit=None):
+    """신뢰 가능한 현재 기대 가드 — 인자 > EXPECTED_* env(verify job) > 전체 env 계산(거래 job).
+
+    검증 대상 Evidence/스냅샷에서는 절대 도출하지 않습니다. 없으면 None.
+    """
+    if explicit:
+        return explicit
+    ns = os.environ.get("EXPECTED_KIWOOM_NAMESPACE", "").strip()
+    fp = os.environ.get("EXPECTED_KIWOOM_ACCOUNT_FINGERPRINT", "").strip()
+    if ns or fp:
+        if not (ns and fp):
+            return None
+        return {"namespace": ns, "broker": "kiwoom", "broker_mode": "demo", "account_id": fp}
+    try:
+        import kiwoom_trusted_guard
+
+        return kiwoom_trusted_guard.expected_guard(os.environ)
+    except Exception:
+        return None
+
+
+def _kiwoom_guard_problems(evidence, trusted_guard=None):
+    import kiwoom_trusted_guard
+
+    expected = _resolve_trusted_kiwoom_guard(trusted_guard)
+    if not expected:
+        return [
+            "Kiwoom Demo 신뢰 기대 가드(epoch+계좌 지문)가 제공되지 않아 "
+            "account_guard 를 검증할 수 없습니다"
+        ]
+    return kiwoom_trusted_guard.record_problems(evidence.get(account_namespace.GUARD_FIELD), expected)
+
+
 def verify_evidence_file(
     evidence_path,
     broker,
@@ -2586,6 +2626,7 @@ def verify_evidence_file(
     broker_mode=None,
     final_state=None,
     max_t=None,
+    trusted_guard=None,
 ):
     """정산 근거 파일 1개를 **계좌 API 호출 없이** 검증합니다.
 
@@ -2634,7 +2675,11 @@ def verify_evidence_file(
     guard_broker_mode = broker_mode
     if not guard_broker_mode:
         guard_broker_mode = evidence.get("broker_mode")
-    if account_namespace.namespace_for(broker or ev_broker, guard_broker_mode):
+    if _is_kiwoom_demo(broker or ev_broker, guard_broker_mode):
+        # Kiwoom Demo: Evidence 자체가 아니라 **독립적으로 공급된 현재 신뢰 가드**
+        # (epoch+계좌 지문)와 정확히 비교합니다. 없으면 검증 불가(fail-closed).
+        problems.extend(_kiwoom_guard_problems(evidence, trusted_guard))
+    elif account_namespace.namespace_for(broker or ev_broker, guard_broker_mode):
         problems.extend(
             account_namespace.guard_problems(
                 evidence.get(account_namespace.GUARD_FIELD),
@@ -2889,6 +2934,7 @@ def verify_evidence_dir(
     code_version=None,
     broker_mode=None,
     snapshot_path=None,
+    trusted_guard=None,
 ):
     """evidence 디렉터리 전체를 검증합니다 (종목 누락·스냅샷 메타 포함).
 
@@ -2991,6 +3037,7 @@ def verify_evidence_dir(
             code_version=code_version,
             broker_mode=broker_mode,
             final_state=final_state,
+            trusted_guard=trusted_guard,
         )
         if not ok_file:
             problems.extend(f"{path.name}: {p}" for p in file_problems)
