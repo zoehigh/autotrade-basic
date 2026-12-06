@@ -117,11 +117,13 @@ def state_status(state_path, symbols=""):
     return "missing_symbols:" + ",".join(safe)
 
 
-def state_warning(status):
+def state_warning(status, broker="", broker_mode=""):
     """`state_status()` 값을 사람이 읽는 경고 문구로 바꿉니다 (`ok` 면 빈 문자열).
 
     봇을 실행하지 않는 정상 SKIP 에서만 씁니다. 신규 계좌·새 epoch 의 첫 실행과 기존
-    state 유실을 구분할 근거가 없으므로 유실로 단정하지 않습니다.
+    state 유실을 구분할 근거가 없으므로 유실로 단정하지 않습니다. 단, Kiwoom Demo 는 정기
+    실행이 state 를 만들지 않아(수동 전환 절차로만 설치) 첫 실행 부트스트랩이 없으므로
+    state 가 없으면 다음 실행이 중단된다고 안내합니다 (여전히 SKIP 은 실패로 바꾸지 않음).
     """
     if status == "ok":
         return ""
@@ -131,6 +133,11 @@ def state_warning(status):
         detail = f"state 에 설정 종목 기록이 없습니다({status.split(':', 1)[1]})"
     else:
         detail = "state 존재 여부를 확인하지 못했습니다"
+    if (str(broker).strip().lower(), str(broker_mode).strip().lower()) == ("kiwoom", "demo"):
+        return (
+            f"{detail} — Kiwoom Demo 는 정기 실행이 state 를 만들지 않으므로(수동 전환 절차로만 설치) "
+            "다음 실행이 중단됩니다. state 설치와 KIWOOM_STATE_EPOCH 를 확인하세요."
+        )
     return (
         f"{detail} — 신규 계좌·새 epoch 의 첫 실행이면 정상이고, 기존 계좌라면 state 유실일 수 "
         "있습니다. 봇을 실행하지 않아 이번에는 확인하지 못했으며, 다음 실행에서 봇이 브로커 "
@@ -138,7 +145,7 @@ def state_warning(status):
     )
 
 
-def evaluate(now_utc=None, state_path=".state.json", symbols=""):
+def evaluate(now_utc=None, state_path=".state.json", symbols="", broker="", broker_mode=""):
     """게이트 판정 결과를 dict 로 돌려줍니다."""
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)
@@ -163,13 +170,17 @@ def evaluate(now_utc=None, state_path=".state.json", symbols=""):
     }
     status = state_status(state_path, symbols)
     result["state_status"] = status
-    result["state_warning"] = state_warning(status)
+    result["state_warning"] = state_warning(status, broker, broker_mode)
     return result
 
 
 def main():
     try:
-        result = evaluate(symbols=os.getenv("SYMBOLS", ""))
+        result = evaluate(
+            symbols=os.getenv("SYMBOLS", ""),
+            broker=os.getenv("BROKER", ""),
+            broker_mode=os.getenv("BROKER_MODE", ""),
+        )
     except Exception as error:
         print(f"[세션 게이트] 판정 실패: {type(error).__name__}: {error}", file=sys.stderr)
         return 1

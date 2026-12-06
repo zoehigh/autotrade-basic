@@ -216,6 +216,29 @@ def test_state_status_reports_missing_file_and_symbols(tmp_path, content, symbol
     assert (path.read_bytes() if path.exists() else None) == before  # 읽기 전용
 
 
+@pytest.mark.parametrize("status", ["missing_file", "missing_symbols:SOXL"])
+def test_kiwoom_demo_warning_says_next_run_will_stop(status):
+    """Kiwoom Demo 는 첫 실행 부트스트랩이 없어, '신규 계좌면 정상' 이라고 안내하면 안 됩니다."""
+    warning = session_gate.state_warning(status, "Kiwoom", "DEMO")
+    assert "다음 실행이 중단됩니다" in warning and "KIWOOM_STATE_EPOCH" in warning
+    assert "신규 계좌" not in warning and "유실" not in warning
+    assert "\n" not in warning
+    for broker, mode in [("kiwoom", "real"), ("kis", "demo"), ("nhplug", "demo"), ("", "")]:
+        other = session_gate.state_warning(status, broker, mode)
+        assert "신규 계좌·새 epoch 의 첫 실행이면 정상" in other
+    assert session_gate.state_warning("ok", "kiwoom", "demo") == ""
+
+
+def test_gate_cli_passes_broker_to_warning(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SYMBOLS", "TQQQ:NAS,SOXL:NYS")
+    monkeypatch.setenv("BROKER", "kiwoom")
+    monkeypatch.setenv("BROKER_MODE", "demo")
+    assert session_gate.main() == 0
+    out = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("state_warning=") and "다음 실행이 중단됩니다" in line for line in out)
+
+
 @pytest.mark.parametrize(
     "content,symbol",
     [
