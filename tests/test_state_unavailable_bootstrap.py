@@ -6,6 +6,7 @@
 정책 자체는 바꾸지 않습니다 (보유 0·체결 0 인 유실 state 도 신규로 보는 한계는 후속 과제).
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -28,6 +29,19 @@ pytestmark = [
     pytest.mark.usefixtures("pinned_market_clock"),
     pytest.mark.market_clock("2026-10-26T09:30:00+00:00"),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _non_kiwoom_namespace(monkeypatch):
+    """실행 환경(BROKER)과 무관하게 일반 브로커 경로를 고정합니다.
+
+    Kiwoom Demo 는 정기 경로가 state 를 만들지 않아 부트스트랩이 항상 차단되므로(수동 전환 절차)
+    이 파일이 고정하는 '보유·체결 0 이면 T=0 시작' 계약의 대상이 아닙니다.
+    """
+    import config
+
+    monkeypatch.setattr(config, "BROKER", "kis", raising=False)
+    monkeypatch.setattr(config, "BROKER_MODE", "demo", raising=False)
 
 
 def _filled_buy():
@@ -67,6 +81,8 @@ def _settle(io, loaded, broker):
 
 @pytest.mark.parametrize("kind", ["missing", "symbol_missing"])
 def test_no_position_and_no_fills_bootstraps_as_first_run(io, capsys, kind):
+    if (os.getenv("BROKER", "").lower(), os.getenv("BROKER_MODE", "").lower()) == ("kiwoom", "demo"):
+        pytest.skip("Kiwoom Demo 는 정기 경로에서 첫 실행 부트스트랩을 하지 않습니다 (수동 전환 절차)")
     settled = _settle(io, _unavailable_state(kind), _make_broker(balance_qty=0, history=[]))
 
     assert settled.halt_reason is None

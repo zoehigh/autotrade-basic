@@ -247,9 +247,16 @@ def test_gate_cli_passes_broker_to_warning(tmp_path, monkeypatch, capsys):
         ({"TQQQ": {"T": 1.0}}, "TQQQ"),   # 정상
     ],
 )
-def test_state_status_agrees_with_the_bot_loader(content, symbol):
-    """게이트의 종목 판정이 실제 `state.load_state()` 의 `symbol_missing` 판정과 같아야 합니다."""
+def test_state_status_agrees_with_the_bot_loader(content, symbol, monkeypatch):
+    """게이트의 종목 판정이 실제 `state.load_state()` 의 `symbol_missing` 판정과 같아야 합니다.
+
+    Kiwoom Demo 로더는 누락 시 예외로 거부하므로(별도 계약) 일반 브로커 경로로 고정합니다.
+    """
+    import config
     import state as state_module
+
+    monkeypatch.setattr(config, "BROKER", "kis", raising=False)
+    monkeypatch.setattr(config, "BROKER_MODE", "demo", raising=False)
 
     path = Path(state_module._STATE_FILE)
     path.write_text(json.dumps(content), encoding="utf-8")
