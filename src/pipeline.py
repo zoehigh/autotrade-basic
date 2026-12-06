@@ -3913,23 +3913,18 @@ def settle_positions(broker, symbol_config, *, persist=True, now=None):
 
 
 def _authorize_namespaced_bootstrap(symbol, state_unavailable, *, consume=True):
-    """Kiwoom Demo 의 첫 초기화는 승인+claim 이 있을 때만 (NHPlug Demo 포함 그 외는 기존 규칙).
+    """Kiwoom Demo 는 정기 실행에서 state 를 만들지 않습니다 — 항상 차단 (그 외 브로커는 기존 규칙).
 
-    consume=False 는 preflight 사전 점검(claim 미소모)입니다.
+    새 state 는 수동 전환 절차(docs/kiwoom-demo-manual-transition.md)로만 설치됩니다.
+    `state.load_state` 가 먼저 거부하므로 보통 여기까지 오지 않으며, 이 함수는 이중 방어입니다.
+    consume 인자는 호출부 호환용이며 아무것도 소모하지 않습니다.
     """
-    import state_bootstrap
-
     broker, broker_mode = _namespace_context()
-    if not state_bootstrap.is_gated(broker, broker_mode):
+    if (str(broker or "").strip().lower(), str(broker_mode or "").strip().lower()) != ("kiwoom", "demo"):
         return
-    state_bootstrap.authorize_first_initialization(
-        symbol,
-        state_unavailable,
-        broker=broker,
-        broker_mode=broker_mode,
-        account_id=account_namespace.current_account_guard().get("account_id", ""),
-        run_id=os.getenv("RUN_ID") or os.getenv("GITHUB_RUN_ID", ""),
-        consume=consume,
+    raise RuntimeError(
+        f"[Kiwoom Demo] {symbol} state({state_unavailable}) 를 정기 경로에서 초기화하지 않습니다 — "
+        "수동 전환 절차가 필요합니다"
     )
 
 

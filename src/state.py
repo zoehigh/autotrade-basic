@@ -41,6 +41,124 @@ def _current_account_guard():
     return account_namespace.current_account_guard()
 
 
+class KiwoomStateRefused(RuntimeError):
+    """Kiwoom Demo 정기 경로는 state 를 만들지 않습니다 — 없음/손상/종목 누락은 즉시 거부."""
+
+
+def _is_kiwoom_demo():
+    broker, broker_mode = _namespace_context()
+    return (broker.strip().lower(), broker_mode.strip().lower()) == ("kiwoom", "demo")
+
+
+def _refuse_kiwoom_unavailable(symbol, reason):
+    """Kiwoom Demo 는 DRY/LIVE/PREVIEW/APPROVE/EXECUTE 어디서도 기본 T=0 state 를 만들지 않습니다.
+
+    새 state 는 수동 전환 절차(docs/kiwoom-demo-manual-transition.md)로만 설치됩니다.
+    """
+    if _is_kiwoom_demo():
+        raise KiwoomStateRefused(
+            f"[Kiwoom Demo] {symbol} state 를 사용할 수 없습니다({reason}) — 정기 경로는 state 를 "
+            "만들지 않습니다. 수동 전환 절차(docs/kiwoom-demo-manual-transition.md)가 필요합니다"
+        )
+
+
+
+_KIWOOM_NUMBER_FIELDS = ("T", "net_invested", "effective_seed")
+_KIWOOM_STRING_FIELDS = (
+    "last_updated", "cycle_start_date", "last_processed_ordno", "state_version",
+    "last_settlement_id", "last_settlement_evidence", "last_settlement_committed_at_utc",
+    "settled_session", "execution_session",
+)
+_KIWOOM_DICT_FIELDS = (
+    "orders_meta", "balance_mismatch", "reverse_mode", "sell_t_effects", "settlement_ledger",
+    "settlement_report", "account_guard",
+)
+_KIWOOM_LIST_FIELDS = ("additional_loc_odno", "close_prices")
+_KIWOOM_FENCE_FIELDS = ("pending_order_intent", "pending_order_batch")
+
+
+def _strict_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"중복 JSON 키: {key}")
+        out[key] = value
+    return out
+
+
+def _strict_constant(name):
+    raise ValueError(f"허용되지 않는 JSON 상수: {name}")
+
+
+def _load_state_json(f):
+    """Kiwoom Demo 는 중복 키·NaN/Infinity 를 거부하는 엄격 파싱, 다른 브로커는 기존 json.load."""
+    if not _is_kiwoom_demo():
+        return json.load(f)
+    return json.loads(f.read(), object_pairs_hook=_strict_pairs, parse_constant=_strict_constant)
+
+
+def _is_finite_number(value):
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    )
+
+
+def _has_non_finite(value):
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_has_non_finite(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_non_finite(v) for v in value)
+    return False
+
+
+def _kiwoom_record_problems(record):
+    """Kiwoom Demo 운영 state 레코드의 필수 필드/타입/유한성 문제 목록 (기본값으로 채우지 않음).
+
+    `_state_record` 는 모든 필드를 항상 저장하므로 정상적으로 진행된 state 는 전부 통과합니다.
+    필드가 빠졌거나(예: T 누락 → 0 으로 조용히 리셋) 타입이 틀리면 거부합니다.
+    """
+    if not isinstance(record, dict):
+        return ["레코드가 객체가 아닙니다"]
+    problems = []
+    for key in _KIWOOM_NUMBER_FIELDS:
+        if key not in record or not _is_finite_number(record[key]):
+            problems.append(f"{key} 가 없거나 유한한 숫자가 아닙니다")
+    for key in _KIWOOM_STRING_FIELDS:
+        if not isinstance(record.get(key), str):
+            problems.append(f"{key} 가 없거나 문자열이 아닙니다")
+    for key in _KIWOOM_DICT_FIELDS:
+        if not isinstance(record.get(key), dict):
+            problems.append(f"{key} 가 없거나 객체가 아닙니다")
+    for key in _KIWOOM_LIST_FIELDS:
+        if not isinstance(record.get(key), list):
+            problems.append(f"{key} 가 없거나 목록이 아닙니다")
+    for key in _KIWOOM_FENCE_FIELDS:
+        if key not in record or not (record[key] is None or isinstance(record[key], dict)):
+            problems.append(f"{key} 가 없거나 형식이 틀립니다 (null 또는 객체)")
+    if "position_qty" not in record or not (
+        record["position_qty"] is None or _is_finite_number(record["position_qty"])
+    ):
+        problems.append("position_qty 가 없거나 숫자/null 이 아닙니다")
+    if record.get("net_invested_status") not in ("valid", "unresolved"):
+        problems.append("net_invested_status 가 valid/unresolved 가 아닙니다")
+    if _has_non_finite(record):
+        problems.append("NaN/Infinity 값이 있습니다")
+    return problems
+
+
+def _refuse_kiwoom_invalid_record(symbol, record):
+    if not _is_kiwoom_demo():
+        return
+    problems = _kiwoom_record_problems(record)
+    if problems:
+        raise KiwoomStateRefused(
+            f"[Kiwoom Demo] {symbol} state 레코드가 손상되어 정기 경로에서 채택하지 않습니다 "
+            f"(기본값으로 채우지 않음): " + "; ".join(problems[:5])
+        )
+
+
 def _guard_errors(record, symbol=""):
     """state 레코드의 계좌 가드를 현재 실행과 대조한 문제 목록.
 
@@ -152,6 +270,7 @@ def load_state(symbol):
     account_guard = _current_account_guard()
 
     if not os.path.exists(_STATE_FILE):
+        _refuse_kiwoom_unavailable(symbol, "missing")
         print(f"[상태] {symbol} 상태 파일 없음 → T=0으로 시작합니다")
         return {
             "T": 0.0,
@@ -178,8 +297,9 @@ def load_state(symbol):
 
     try:
         with open(_STATE_FILE, "r", encoding="utf-8") as f:
-            all_states = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+            all_states = _load_state_json(f)
+    except (ValueError, OSError) as e:
+        _refuse_kiwoom_unavailable(symbol, "corrupt")
         print(f"[상태] {symbol} 상태 파일 읽기 실패 ({e}) → T=0으로 시작합니다")
         return {
             "T": 0.0,
@@ -193,7 +313,10 @@ def load_state(symbol):
             "_state_unavailable": "corrupt",
         }
 
+    if not isinstance(all_states, dict):
+        _refuse_kiwoom_unavailable(symbol, "corrupt")
     if symbol not in all_states:
+        _refuse_kiwoom_unavailable(symbol, "symbol_missing")
         print(f"[상태] {symbol} 상태 기록 없음 → T=0으로 시작합니다")
         return {
             "T": 0.0,
@@ -228,6 +351,8 @@ def load_state(symbol):
             "[계좌 분리] state 를 이 계좌/네임스페이스에서 채택할 수 없습니다 — "
             + "; ".join(guard_errors)
         )
+    # Kiwoom Demo: 필수 운영 필드/타입/유한성을 기본값 적용 **전에** 검증 (누락 T→0 등 조용한 리셋 금지)
+    _refuse_kiwoom_invalid_record(symbol, state)
     T = float(state.get("T", 0.0))
     last_updated = state.get("last_updated", "")
     cycle_start_date = state.get("cycle_start_date", "")
@@ -312,8 +437,8 @@ def _read_all_states():
         return {}
     try:
         with open(_STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+            return _load_state_json(f)
+    except (ValueError, OSError) as e:
         raise RuntimeError(f"상태 파일이 손상되어 덮어쓰기를 중단합니다: {e}") from e
 
 
@@ -376,11 +501,32 @@ def _state_record(state_dict):
     return record
 
 
+def _assert_kiwoom_no_mint(all_states):
+    """Kiwoom Demo: 기존 state 파일/종목이 없으면 저장으로 새로 만들지 않습니다 (state mint 금지)."""
+    if not _is_kiwoom_demo():
+        return
+    if not os.path.exists(_STATE_FILE):
+        raise KiwoomStateRefused("[Kiwoom Demo] state 파일이 없어 저장으로 새로 만들 수 없습니다")
+    try:
+        with open(_STATE_FILE, "r", encoding="utf-8") as f:
+            existing = _load_state_json(f)
+    except (ValueError, OSError) as e:
+        raise KiwoomStateRefused(f"[Kiwoom Demo] 기존 state 를 읽을 수 없어 저장을 거부합니다: {e}") from e
+    if not isinstance(existing, dict):
+        raise KiwoomStateRefused("[Kiwoom Demo] 기존 state 형식 오류로 저장을 거부합니다")
+    new_symbols = sorted(set(all_states) - set(existing))
+    if new_symbols:
+        raise KiwoomStateRefused(
+            f"[Kiwoom Demo] 기존 state 에 없는 종목은 저장으로 만들 수 없습니다: {new_symbols}"
+        )
+
+
 def _write_all_states_atomic(all_states):
     """임시 파일에 쓰고 fsync 한 뒤 `os.replace` 로 교체합니다 (실패 시 원본 파일은 그대로)."""
     # 저장 직전에 파일 전체의 계좌/네임스페이스를 검증합니다 — 다른 계좌 레코드가
     # 남아 있는 파일을 이번 계좌 상태로 덮어쓰는 사고를 막습니다 (NHPlug Demo 한정).
     _assert_save_namespace(all_states)
+    _assert_kiwoom_no_mint(all_states)
     state_dir = os.path.dirname(_STATE_FILE)
     fd, temp_path = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=state_dir)
     try:
