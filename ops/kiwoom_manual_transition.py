@@ -5,6 +5,7 @@
   validate        파일이 기대 초기 state 인지 검증 (읽기 전용)
   install         검증 + 운영자 확인 문구 대조 후 대상 경로에 no-clobber 설치
   verify-restored 새 러너가 복원한 파일이 기대 hash + 가드와 정확히 같은지 확인 (읽기 전용)
+  check-symbols   입력 종목이 운영 SYMBOLS(vars.SYMBOLS, 비면 기본값) 전체와 같은지 확인 (캐시 접근 전 실행)
   ack-text        설치 확인 문구를 계산해 출력 (비밀 아님: hash + namespace + 가드 요약)
 
 필요한 환경변수: ACCOUNT_FINGERPRINT_SECRET, KIWOOM_ACCOUNT_BINDING(또는 BROKER_ACCOUNT_BINDING).
@@ -58,6 +59,14 @@ def _check_digest(guard, expected_digest):
 
 
 def run(argv, env):
+    if argv and argv[0] == "check-symbols":
+        sub = argparse.ArgumentParser(prog="check-symbols")
+        sub.add_argument("--symbols", required=True)
+        sub.add_argument("--operational", default="", help="운영 vars.SYMBOLS (비면 Kiwoom 기본값)")
+        opts = sub.parse_args(argv[1:])
+        symbols = ms.require_symbols_match_operational(opts.symbols, opts.operational)
+        print(f"[종목 확인] 운영 SYMBOLS 전체와 일치: {symbols}")
+        return 0
     args = _parser().parse_args(argv)
     symbols = ms.parse_symbols(args.symbols)
     guard = ms.guard_from_env(env, args.epoch)

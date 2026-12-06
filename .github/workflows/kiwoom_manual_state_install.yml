@@ -30,6 +30,12 @@ on:
         required: true
         type: string
 
+# 운영 ref: 정기 거래가 실행되는 기본 브랜치 ref 입니다. 다른 ref(feature 브랜치)에서 만든
+# 캐시와 그 ref 에서의 새 러너 확인은 **운영 거래의 증거가 아니므로**, 두 잡 모두 캐시에 접근하기
+# 전에 이 ref 인지 확인하고 아니면 실패합니다.
+env:
+  OPERATIONAL_REF: refs/heads/main
+
 # 기본 권한은 읽기 전용입니다. 캐시 목록 조회가 필요한 잡만 actions: read 를 추가합니다.
 permissions:
   contents: read
@@ -49,6 +55,15 @@ jobs:
     outputs:
       cache_key: ${{ steps.key.outputs.cache_key }}
     steps:
+      - name: 운영 ref 확인 (캐시 접근 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF}) — 캐시에 접근하지 않고 중단합니다."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -60,8 +75,13 @@ jobs:
           KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
           IN_SHA256: ${{ inputs.expected_sha256 }}
           IN_DIGEST: ${{ inputs.expected_guard_digest }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
         run: |
           set -euo pipefail
+          # 입력 종목 전체가 운영 SYMBOLS(비면 Kiwoom 기본값)와 정확히 같아야 합니다 — 캐시 접근 전에 거부.
+          python3 ops/kiwoom_manual_transition.py check-symbols \
+            --symbols "$IN_SYMBOLS" --operational "${OPERATIONAL_SYMBOLS:-}"
           if [[ ! "${KIWOOM_STATE_EPOCH:-}" =~ ^[1-9][0-9]?$ ]]; then
             echo "::error::KIWOOM_STATE_EPOCH(1~99 정수)가 필요합니다."
             exit 1
@@ -126,6 +146,11 @@ jobs:
         env:
           PASSPHRASE: ${{ secrets.STATE_BACKUP_PASSPHRASE }}
           IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+          CACHE_KEY: ${{ steps.key.outputs.cache_key }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -euo pipefail
           if [[ -z "$PASSPHRASE" ]]; then
@@ -150,6 +175,25 @@ jobs:
           fi
           echo "왕복 검증 통과: 복호화본 == 설치본 == 기대 해시"
 
+          # 비공개 설치 기록 (ref·코드 SHA·run/attempt·epoch·해시·캐시 키) — 암호화본으로만 남깁니다.
+          python3 - > "$RUNNER_TEMP/install-record.json" <<'PY'
+          import json, os
+          keys = ("GITHUB_REF", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "WORKFLOW_REF",
+                  "KIWOOM_STATE_EPOCH", "IN_SYMBOLS", "IN_SHA256", "IN_DIGEST", "CACHE_KEY")
+          print(json.dumps({k: os.environ[k] for k in keys}, sort_keys=True, indent=2))
+          PY
+          test -s "$RUNNER_TEMP/install-record.json"
+          printf '%s' "$PASSPHRASE" |
+            gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --symmetric \
+              --cipher-algo AES256 --s2k-digest-algo SHA256 \
+              --output install-record-kiwoom-demo.gpg "$RUNNER_TEMP/install-record.json"
+          printf '%s' "$PASSPHRASE" |
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --decrypt --output "$RUNNER_TEMP/record.roundtrip.json" install-record-kiwoom-demo.gpg
+          cmp "$RUNNER_TEMP/install-record.json" "$RUNNER_TEMP/record.roundtrip.json"
+          rm -f "$RUNNER_TEMP/install-record.json" "$RUNNER_TEMP/record.roundtrip.json"
+
       - name: 캐시 저장 (정확한 키)
         uses: actions/cache/save@v4
         with:
@@ -160,7 +204,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: kiwoom-demo-initial-state-${{ github.run_id }}-${{ github.run_attempt }}
-          path: initial-state-kiwoom-demo.gpg
+          path: |
+            initial-state-kiwoom-demo.gpg
+            install-record-kiwoom-demo.gpg
           if-no-files-found: error
           retention-days: 7
 
@@ -174,9 +220,28 @@ jobs:
       contents: read
     timeout-minutes: 10
     steps:
+      - name: 운영 ref 확인 (캐시 접근 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF}) — 캐시에 접근하지 않고 중단합니다."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: 입력 종목이 운영 SYMBOLS 전체와 같은지 확인 (캐시 복원 전)
+        shell: bash
+        env:
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+        run: |
+          set -euo pipefail
+          python3 ops/kiwoom_manual_transition.py check-symbols \
+            --symbols "$IN_SYMBOLS" --operational "${OPERATIONAL_SYMBOLS:-}"
 
       - name: 정확한 키로 복원 (restore-keys 없음, miss 면 실패)
         uses: actions/cache/restore@v4

@@ -52,6 +52,48 @@ def parse_symbols(raw) -> list[str]:
     return symbols
 
 
+KIWOOM_DEFAULT_SYMBOLS = "TQQQ:NAS,SOXL:NYS"  # config._parse_symbols 의 Kiwoom 기본값과 같음
+
+
+def parse_symbol_pairs(raw, *, default=None) -> list[tuple[str, str]]:
+    """`config._parse_symbols` 와 같은 규칙으로 `SYM:EXCH` 목록을 정규화합니다 (config import 없음).
+
+    규칙: 쉼표 분리, 공백 제거, 빈 항목 무시, `:` 필수, 종목/거래소 모두 필요, 대문자화.
+    비어 있으면(`default` 가 주어진 경우) 기본값을 씁니다. 중복은 설정에는 허용되지만 여기서는 거부합니다.
+    """
+    text = str(raw or "").strip() or (default or "")
+    pairs = []
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ManualStateError(f"잘못된 SYMBOLS 형식: {item!r} (SYM:EXCH 필요)")
+        symbol, exchange = (part.strip().upper() for part in item.split(":", 1))
+        if not _SYMBOL_RE.fullmatch(symbol) or not re.fullmatch(r"[A-Z]{2,5}", exchange):
+            raise ManualStateError(f"잘못된 SYMBOLS 항목: {item!r}")
+        pairs.append((symbol, exchange))
+    if not pairs:
+        raise ManualStateError("종목이 비어 있습니다")
+    if len(set(pairs)) != len(pairs) or len({s for s, _ in pairs}) != len(pairs):
+        raise ManualStateError("중복 종목이 있습니다")
+    return pairs
+
+
+def require_symbols_match_operational(input_raw, operational_raw) -> list[str]:
+    """입력 종목 집합이 운영 SYMBOLS(vars.SYMBOLS, 비면 Kiwoom 기본값)의 **전체**와 정확히 같아야 합니다.
+
+    부분집합/초과/거래소 불일치는 거부합니다. 순서는 무관합니다.
+    """
+    given = parse_symbol_pairs(input_raw)
+    operational = parse_symbol_pairs(operational_raw, default=KIWOOM_DEFAULT_SYMBOLS)
+    if set(given) != set(operational):
+        raise ManualStateError(
+            f"입력 종목 {sorted(given)} 가 운영 SYMBOLS {sorted(operational)} 전체와 같지 않습니다"
+        )
+    return [symbol for symbol, _ in given]
+
+
 def guard_from_env(env, epoch) -> dict:
     """현재 설정(epoch + 라벨 + 지문 비밀값)에서 기대 가드를 독립 계산합니다 (#39 신뢰 가드 재사용)."""
     epoch = str(epoch or "")

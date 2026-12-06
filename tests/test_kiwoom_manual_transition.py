@@ -620,7 +620,41 @@ def _bad_state_variants():
     only_tqqq = ms.render({"TQQQ": parsed["TQQQ"]})
     other_epoch, _ = ms.generate(SYMBOLS, _guard(epoch="3"))
     other_label, _ = ms.generate(SYMBOLS, _guard(KIWOOM_ACCOUNT_BINDING="acct-B"))
+    def both(mutator):
+        """두 종목 모두에 변이를 적용한 유효 JSON (NaN 은 json.dumps 가 그대로 내보냄)."""
+        doc = json.loads(data)
+        for record in doc.values():
+            mutator(record)
+        return json.dumps(doc, sort_keys=True, indent=2)
+
+    text = data.decode()
+    tqqq_rec = json.dumps(parsed["TQQQ"], sort_keys=True)
+    soxl_rec = json.dumps(parsed["SOXL"], sort_keys=True)
     return {
+        # 유효한 JSON 이지만 운영 필드가 빠졌거나 틀림 — 기본값(T→0, 원장→빈)으로 채우면 안 됨
+        "missing_T": both(lambda r: r.pop("T")),
+        "missing_net_invested": both(lambda r: r.pop("net_invested")),
+        "missing_position_qty": both(lambda r: r.pop("position_qty")),
+        "missing_orders_meta": both(lambda r: r.pop("orders_meta")),
+        "missing_settlement_ledger": both(lambda r: r.pop("settlement_ledger")),
+        "missing_sell_t_effects": both(lambda r: r.pop("sell_t_effects")),
+        "missing_reverse_mode": both(lambda r: r.pop("reverse_mode")),
+        "missing_fence_intent": both(lambda r: r.pop("pending_order_intent")),
+        "missing_fence_batch": both(lambda r: r.pop("pending_order_batch")),
+        "T_nan": both(lambda r: r.__setitem__("T", float("nan"))),
+        "T_inf": both(lambda r: r.__setitem__("T", float("inf"))),
+        "net_invested_nan": both(lambda r: r.__setitem__("net_invested", float("nan"))),
+        "nested_nan": both(lambda r: r["orders_meta"].__setitem__("o", {"x": float("nan")})),
+        "T_string": both(lambda r: r.__setitem__("T", "3")),
+        "T_bool": both(lambda r: r.__setitem__("T", True)),
+        "T_null": both(lambda r: r.__setitem__("T", None)),
+        "ledger_list": both(lambda r: r.__setitem__("settlement_ledger", [])),
+        "ledger_null": both(lambda r: r.__setitem__("settlement_ledger", None)),
+        "fence_string": both(lambda r: r.__setitem__("pending_order_batch", "x")),
+        "status_bad": both(lambda r: r.__setitem__("net_invested_status", "maybe")),
+        "dup_key_in_record": text.replace('"T": 0.0,', '"T": 0.0,\n"T": 0.0,'),
+        "dup_symbol_key": '{"TQQQ": %s, "TQQQ": %s, "SOXL": %s}' % (tqqq_rec, tqqq_rec, soxl_rec),
+        "bare_NaN_literal": text.replace('"T": 0.0', '"T": NaN'),
         "missing": None,
         "symbol_missing": only_tqqq,
         "corrupt_garbage": "{not json",
@@ -842,7 +876,8 @@ def test_workflow_has_no_broker_secrets_bot_execution_or_plaintext_upload():
         assert token not in text, token
     wf = _wf()
     uploads = [s for j in wf["jobs"].values() for s in j["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact")]
-    assert len(uploads) == 1 and uploads[0]["with"]["path"].strip() == "initial-state-kiwoom-demo.gpg"
+    assert len(uploads) == 1 and uploads[0]["with"]["path"].split() == [
+        "initial-state-kiwoom-demo.gpg", "install-record-kiwoom-demo.gpg"]  # 암호화본만
     secrets_used = sorted(set(__import__("re").findall(r"secrets\.([A-Z_]+)", text)))
     assert secrets_used == ["ACCOUNT_FINGERPRINT_SECRET", "STATE_BACKUP_PASSPHRASE"]
 
@@ -891,3 +926,162 @@ def test_procedure_doc_lists_required_manual_steps_and_honest_limits():
     ]
     missing = [token for token in required if token not in text]
     assert not missing, missing
+
+
+# ═══════════════ P1: 유효 JSON 이지만 손상된 운영 state / 진행된 정상 state 보존 ═══════════════
+def _progressed(monkeypatch_env=None):
+    """설치 후 거래가 진행된 것처럼 필드를 채운 정상 state (정상 저장 경로로 기록)."""
+    for symbol in SYMBOLS:
+        loaded = state.load_state(symbol)
+        loaded.update(
+            T=7.5, net_invested=1234.5, effective_seed=8000.0, position_qty=12,
+            last_updated="2026-10-20T11:14:03+00:00", last_processed_ordno="0000012345",
+            orders_meta={"B1": {"side": "BUY", "total_qty": 10, "t_target": 1.0}},
+            settlement_ledger={"B1": {"seq": 1, "op": "add", "t": 1.0}},
+            reverse_mode={"active": True, "quarter_used": False},
+            close_prices=[50.0, 51.25], balance_mismatch={},
+            last_settlement_id="run-1", settled_session="2026-10-23", execution_session="2026-10-26",
+        )
+        state.save_state(symbol, loaded)
+
+
+@pytest.mark.parametrize("mode", ["DRY", "LIVE"])
+def test_valid_progressed_state_is_preserved_by_strict_loader(kiwoom_demo, mode):
+    kiwoom_demo.setattr(trading_bot, "TRADE_MODE", mode)
+    _write_state(_generated()[0])
+    _progressed()
+    loaded = state.load_state("SOXL")
+    assert loaded["T"] == 7.5 and loaded["net_invested"] == 1234.5 and loaded["position_qty"] == 12
+    assert loaded["orders_meta"]["B1"]["total_qty"] == 10 and loaded["settlement_ledger"]["B1"]["seq"] == 1
+    assert loaded["reverse_mode"]["active"] is True and loaded["last_settlement_id"] == "run-1"
+    assert "_state_unavailable" not in loaded
+
+
+def test_progressed_state_with_open_fence_and_null_position_qty_is_still_valid(kiwoom_demo):
+    _write_state(_generated()[0])
+    loaded = state.load_state("TQQQ")
+    loaded.update(pending_order_intent={"id": "i1"}, pending_order_batch={"id": "b1"}, position_qty=None)
+    state.save_state("TQQQ", loaded)
+    again = state.load_state("TQQQ")
+    assert again["pending_order_intent"] == {"id": "i1"} and again["position_qty"] is None
+
+
+def test_strict_loader_is_kiwoom_demo_only_other_brokers_keep_defaults(monkeypatch):
+    """다른 브로커는 기존 동작 그대로 — 필드가 빠져도 기본값으로 로드, NaN/중복 키도 기존 json.load 규칙."""
+    monkeypatch.setattr(config, "BROKER", "kis")
+    monkeypatch.setattr(config, "BROKER_MODE", "demo")
+    Path(state._STATE_FILE).write_text('{"TQQQ": {"net_invested_status": "valid"}}', encoding="utf-8")
+    loaded = state.load_state("TQQQ")
+    assert loaded["T"] == 0.0 and loaded["orders_meta"] == {}
+    Path(state._STATE_FILE).write_text('{"TQQQ": {"T": NaN}, "TQQQ": {"T": 2.0}}', encoding="utf-8")
+    assert state.load_state("TQQQ")["T"] == 2.0  # 중복 키: 마지막 값 (기존 json.load 동작)
+
+
+def test_save_refuses_to_overwrite_state_file_with_duplicate_keys_or_nan(kiwoom_demo):
+    for payload in ('{"TQQQ": {}, "TQQQ": {}}', '{"TQQQ": {"T": NaN}}'):
+        Path(state._STATE_FILE).write_text(payload, encoding="utf-8")
+        loaded = {"T": 1.0, "account_guard": _guard()}
+        with pytest.raises(RuntimeError):
+            state.save_state("TQQQ", loaded)
+        assert Path(state._STATE_FILE).read_text(encoding="utf-8") == payload
+
+
+# ═══════════════ P2: 운영 ref · 운영 SYMBOLS 전체 일치 ═══════════════
+def test_symbols_must_match_operational_set_exactly_using_config_rules():
+    ok = ms.require_symbols_match_operational
+    assert ok("TQQQ:NAS,SOXL:NYS", "TQQQ:NAS,SOXL:NYS") == ["TQQQ", "SOXL"]
+    assert ok(" soxl:nys , tqqq:nas ", "TQQQ:NAS,SOXL:NYS") == ["SOXL", "TQQQ"]  # 순서·공백·대소문자 무관
+    assert ok("TQQQ:NAS,SOXL:NYS", "") == ["TQQQ", "SOXL"]  # vars.SYMBOLS 비면 Kiwoom 기본값
+    assert ok("TQQQ:NAS,SOXL:NYS", "  ,TQQQ:NAS,,SOXL:NYS,") == ["TQQQ", "SOXL"]  # 빈 항목 무시 (config 규칙)
+    for given, operational in (
+        ("TQQQ:NAS", "TQQQ:NAS,SOXL:NYS"),                     # 부분집합
+        ("TQQQ:NAS,SOXL:NYS,QLD:NAS", "TQQQ:NAS,SOXL:NYS"),    # 초과
+        ("TQQQ:NAS,SOXL:AMS", "TQQQ:NAS,SOXL:NYS"),            # 거래소 불일치
+        ("TQQQ:NAS,SOXL:NYS", "TQQQ:NAS"),
+        ("TQQQ:NAS", ""),                                      # 기본값(2종목)의 부분집합
+        ("TQQQ,SOXL", "TQQQ:NAS,SOXL:NYS"),                    # 거래소 없는 형식은 config 도 거부
+        ("TQQQ:NAS,TQQQ:NAS", "TQQQ:NAS"), ("", "TQQQ:NAS"), ("TQQQ:", "TQQQ:NAS"),
+    ):
+        with pytest.raises(ms.ManualStateError):
+            ok(given, operational)
+
+
+def test_symbol_rules_match_config_parse_symbols_for_valid_and_invalid_inputs(monkeypatch):
+    """config._parse_symbols 가 받아들이는 형식만 같은 결과로 받아들인다 (규칙 드리프트 방지)."""
+    monkeypatch.setattr(config, "BROKER", "kiwoom")
+    for raw in ("TQQQ:NAS,SOXL:NYS", " tqqq:nas , soxl:nys ", "TQQQ:NAS,,SOXL:NYS"):
+        monkeypatch.setenv("SYMBOLS", raw)
+        monkeypatch.setenv("TQQQ_SEED", "1")
+        monkeypatch.setenv("SOXL_SEED", "1")
+        expected = [(c["symbol"], c["exchange"]) for c in config._parse_symbols()]
+        assert ms.parse_symbol_pairs(raw) == expected
+    monkeypatch.setenv("SYMBOLS", "")
+    assert ms.parse_symbol_pairs("", default=ms.KIWOOM_DEFAULT_SYMBOLS) == [
+        (c["symbol"], c["exchange"]) for c in config._parse_symbols()
+    ]
+    for raw in ("TQQQ", "TQQQ:", ":NAS"):
+        monkeypatch.setenv("SYMBOLS", raw)
+        with pytest.raises(ValueError):
+            config._parse_symbols()
+        with pytest.raises(ms.ManualStateError):
+            ms.parse_symbol_pairs(raw)
+
+
+def test_cli_check_symbols_subcommand(tmp_path):
+    base = ["check-symbols", "--symbols", "TQQQ:NAS,SOXL:NYS"]
+    assert _cli([*base, "--operational", "SOXL:NYS,TQQQ:NAS"], env={}).returncode == 0
+    assert _cli(base, env={}).returncode == 0  # 운영 vars.SYMBOLS 비어 있음 → 기본값
+    bad = _cli(["check-symbols", "--symbols", "TQQQ:NAS", "--operational", "TQQQ:NAS,SOXL:NYS"], env={})
+    assert bad.returncode == 1 and "같지 않습니다" in bad.stdout
+
+
+def _first_cache_or_checkout_index(steps):
+    for i, step in enumerate(steps):
+        uses = str(step.get("uses", ""))
+        run = step.get("run", "")
+        if uses.startswith("actions/cache") or "actions/caches" in run or uses.startswith("actions/checkout"):
+            return i
+    return len(steps)
+
+
+def test_workflow_enforces_operational_ref_before_any_cache_access_in_both_jobs():
+    wf = _wf()
+    assert wf["env"]["OPERATIONAL_REF"] == "refs/heads/main"
+    for name in ("install", "confirm"):
+        steps = wf["jobs"][name]["steps"]
+        first = steps[0]
+        assert first["name"].startswith("운영 ref 확인")
+        assert '"$GITHUB_REF" != "$OPERATIONAL_REF"' in first["run"] and "exit 1" in first["run"]
+        assert "if" not in first and "continue-on-error" not in first
+        assert _first_cache_or_checkout_index(steps) > 0  # 캐시/checkout 보다 앞
+        assert "if" not in wf["jobs"][name]  # 조건부로 건너뛰어 '성공'처럼 보이게 하지 않음
+
+
+def test_workflow_checks_symbols_against_operational_vars_before_cache_in_both_jobs():
+    wf = _wf()
+    for name in ("install", "confirm"):
+        steps = wf["jobs"][name]["steps"]
+        idx = next(i for i, st in enumerate(steps) if "check-symbols" in st.get("run", ""))
+        assert idx < _first_cache_index(steps)
+        run = steps[idx]["run"]
+        assert "${OPERATIONAL_SYMBOLS:-}" in run and steps[idx]["env"]["OPERATIONAL_SYMBOLS"] == "${{ vars.SYMBOLS }}"
+
+
+def _first_cache_index(steps):
+    for i, step in enumerate(steps):
+        if str(step.get("uses", "")).startswith("actions/cache") or "actions/caches" in step.get("run", ""):
+            return i
+    return len(steps)
+
+
+def test_workflow_writes_encrypted_private_record_with_ref_and_code_sha():
+    steps = _wf()["jobs"]["install"]["steps"]
+    enc = next(s for s in steps if s.get("name", "").startswith("암호화 및 왕복"))
+    run = enc["run"]
+    for token in ("GITHUB_REF", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "CACHE_KEY", "IN_SHA256",
+                  "install-record-kiwoom-demo.gpg", "cmp \"$RUNNER_TEMP/install-record.json\""):
+        assert token in run, token
+    assert "cat " not in run and "echo \"$(" not in run
+    upload = next(s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact"))
+    paths = upload["with"]["path"].split()
+    assert paths == ["initial-state-kiwoom-demo.gpg", "install-record-kiwoom-demo.gpg"]
