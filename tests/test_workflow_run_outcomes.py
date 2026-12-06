@@ -43,7 +43,7 @@ FAKE_UV = (_repo_root / "ops" / "mock_actions" / "bin" / "uv").read_text(
 )
 
 
-def _gate(window="open", wait=0, due=True, hold="", session="2026-11-27"):
+def _gate(window="open", wait=0, due=True, hold="", session="2026-11-27", status="ok"):
     return {
         "window": window,
         "session": session,
@@ -52,6 +52,8 @@ def _gate(window="open", wait=0, due=True, hold="", session="2026-11-27"):
         "settlement_due": "true" if due else "false",
         "settled_session": "2026-11-25",
         "state_hold": hold,
+        "state_status": status,
+        "state_warning": session_gate.state_warning(status),
     }
 
 
@@ -210,6 +212,81 @@ def test_state_hold_is_not_hidden_by_skip(tmp_path):
     )
     _assert_run(run, rc=1, outcome="NOT_STARTED", cache=False, verify=True, phases=[])
     assert "pending_order_intent" in run.outputs["run_reason"]
+
+
+# ── 정상 SKIP 의 state 누락 경고 (표시 전용) ─────────────────────
+
+
+@pytest.mark.parametrize("broker", ["kis", "kiwoom", "nhplug"])
+@pytest.mark.parametrize(
+    "status,detail",
+    [
+        ("missing_file", "state 파일이 복원되지 않았습니다(캐시 없음)"),
+        ("missing_symbols:SOXL", "state 에 설정 종목 기록이 없습니다(SOXL)"),
+        ("", "state 존재 여부를 확인하지 못했습니다"),
+    ],
+)
+def test_normal_skip_warns_on_missing_state_without_failing(tmp_path, broker, status, detail):
+    """신규 계좌(NHPlug 새 epoch 포함)와 유실을 구분할 수 없으므로 SKIP·종료코드·캐시·VERIFY 는 그대로입니다."""
+    run = run_bot_step(
+        tmp_path, broker=broker, gate=_gate("closed", due=False, status=status)
+    )
+    _assert_run(run, rc=0, outcome="SKIPPED", cache=False, verify=False, phases=[])
+    assert run.outputs["state_may_change"] == "false"
+    assert run.outputs["settlement_status"] == "SKIPPED"
+    assert run.outputs["order_verify_status"] == "SKIPPED"
+    warning = run.outputs["state_warning"]
+    assert warning.startswith(detail)
+    assert "유실일 수 있습니다" in warning and "다음 실행에서 봇이" in warning
+    assert "유실되었" not in warning and "유실됐" not in warning  # 유실로 단정하지 않음
+    assert "애프터아워" in run.outputs["run_reason"]
+    assert run.outputs["run_reason"].endswith("(state 확인 필요)")
+    assert f"::warning::{detail}" in run.result.stdout
+
+
+def test_normal_skip_with_restored_state_has_no_warning(tmp_path):
+    run = run_bot_step(tmp_path, gate=_gate("closed", due=False, status="ok"))
+    _assert_run(run, rc=0, outcome="SKIPPED", cache=False, verify=False, phases=[])
+    assert "state_warning" not in run.outputs
+    assert "state 확인 필요" not in run.outputs["run_reason"]
+    assert "::warning::" not in run.result.stdout
+
+
+def test_state_hold_still_fails_even_when_symbols_are_missing(tmp_path):
+    """보류 표식은 state 누락 경고보다 먼저 실패시킵니다 (Fail-Closed 유지)."""
+    run = run_bot_step(
+        tmp_path,
+        gate=_gate("closed", due=False, hold="TQQQ:pending_order_intent", status="missing_symbols:SOXL"),
+    )
+    _assert_run(run, rc=1, outcome="NOT_STARTED", cache=False, verify=True, phases=[])
+    assert "state_warning" not in run.outputs
+
+
+@pytest.mark.parametrize("status", ["missing_file", "missing_symbols:SOXL"])
+def test_missing_state_on_due_settlement_runs_the_bot(tmp_path, status):
+    """정산할 수 있는 날(휴장일 등)은 봇이 실행되어 state 누락을 직접 판정합니다 (경고 경로 아님)."""
+    run = run_bot_step(tmp_path, gate=_gate("closed", due=True, status=status))
+    _assert_run(run, rc=0, outcome="SETTLE_ONLY", cache=True, verify=True, phases=["SETTLE"])
+    assert "state_warning" not in run.outputs
+
+
+@pytest.mark.parametrize("broker", ["kis", "nhplug"])
+def test_real_gate_cache_miss_after_close_is_normal_skip_with_warning(tmp_path, broker):
+    """실제 게이트 판정(캐시 미복원 = 파일 없음, 마감 후 애프터아워 중)을 그대로 워크플로에 넣습니다.
+
+    NHPlug 새 epoch 의 첫 실행은 캐시 키 접두사가 달라 항상 이 상태이며, 실패로 처리되면 안 됩니다.
+    """
+    from datetime import datetime, timezone
+
+    gate = session_gate.evaluate(
+        datetime(2026, 12, 1, 21, 30, tzinfo=timezone.utc),
+        state_path=tmp_path / "absent.json",
+        symbols="TQQQ:NAS,SOXL:AMS",
+    )
+    assert gate["state_status"] == "missing_file"
+    run = run_bot_step(tmp_path, broker=broker, gate=gate)
+    _assert_run(run, rc=0, outcome="SKIPPED", cache=False, verify=False, phases=[])
+    assert run.outputs["state_warning"].startswith("state 파일이 복원되지 않았습니다")
 
 
 def _execute_closed(tmp_path, refs="P1", **config):
@@ -564,6 +641,32 @@ def test_summary_send_failure_does_not_fail_step(tmp_path):
     step = _step(SUMMARY_STEP)
     assert step["if"] == "always()" and step["continue-on-error"] is True
     assert "${{" not in step["run"]
+
+
+def test_summary_shows_state_warning(tmp_path):
+    warning = "state 파일이 복원되지 않았습니다(캐시 없음) — 신규 계좌·새 epoch 의 첫 실행이면 정상"
+    summary, sent, _ = _run_summary(
+        tmp_path, RUN_OUTCOME="SKIPPED", RUN_REASON="마감 후 (state 확인 필요)",
+        STATE_WARNING=warning, BOT_OUTCOME="success",
+    )
+    for text in (summary, sent):
+        assert "실행 결과: 정상 SKIP (state 확인 필요)" in text
+        assert f"주의: {warning}" in text
+        assert "결과: SKIPPED" in text
+
+
+def test_summary_without_state_warning_has_no_caution_line(tmp_path):
+    _summary, sent, _ = _run_summary(tmp_path, RUN_OUTCOME="SKIPPED", BOT_OUTCOME="success")
+    assert "주의:" not in sent
+    assert "(state 확인 필요)" not in sent
+
+
+def test_summary_strips_control_characters_from_state_warning(tmp_path):
+    _summary, sent, result = _run_summary(
+        tmp_path, RUN_OUTCOME="SKIPPED", STATE_WARNING="a\n::error::injected"
+    )
+    assert not any(line.startswith("::error::") for line in result.stdout.splitlines())
+    assert "주의: a::error::injected" in sent
 
 
 def test_summary_strips_control_characters_from_reason(tmp_path):

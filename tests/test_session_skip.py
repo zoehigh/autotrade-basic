@@ -188,6 +188,154 @@ def test_corrupt_state_is_an_error_not_a_skip(content, tmp_path):
         session_gate.evaluate(_utc("2026-11-27 04:10"), state_path=path)
 
 
+# ── state 존재 여부 (표시 전용, 실패시키지 않음) ──────────────────
+
+
+@pytest.mark.parametrize(
+    "content,symbols,expected",
+    [
+        (None, "TQQQ:NAS,SOXL:AMS", "missing_file"),
+        ({"TQQQ": {}, "SOXL": {}}, "TQQQ:NAS,SOXL:AMS", "ok"),
+        ({"TQQQ": {}}, "TQQQ:NAS,SOXL:AMS", "missing_symbols:SOXL"),
+        ({}, "TQQQ:NAS,SOXL:AMS", "missing_symbols:TQQQ,SOXL"),
+        ({"TQQQ": {}, "SOXL": {}, "OLD": {}}, " tqqq:NAS , SOXL:NYS ,", "ok"),  # SYMBOLS 는 대문자로 정규화
+        # 로더(`state.load_state`)는 키를 그대로 조회하므로 소문자 키는 종목 누락입니다.
+        ({"tqqq": {}, "SOXL": {}}, "TQQQ:NAS,SOXL:AMS", "missing_symbols:TQQQ"),
+        # SYMBOLS 가 비면 봇 기본 종목(TQQQ·SOXL)으로 확인합니다.
+        ({"TQQQ": {}}, "", "missing_symbols:SOXL"),
+        ({"TQQQ": {}, "SOXL": {}}, "", "ok"),
+        ({"TQQQ": {}}, "TQQQ:NAS,TQQQ:NAS", "ok"),
+    ],
+)
+def test_state_status_reports_missing_file_and_symbols(tmp_path, content, symbols, expected):
+    path = tmp_path / ".state.json"
+    if content is not None:
+        path.write_text(json.dumps(content), encoding="utf-8")
+    before = path.read_bytes() if path.exists() else None
+    assert session_gate.state_status(path, symbols) == expected
+    assert (path.read_bytes() if path.exists() else None) == before  # 읽기 전용
+
+
+@pytest.mark.parametrize("status", ["missing_file", "missing_symbols:SOXL"])
+def test_kiwoom_demo_warning_says_next_run_will_stop(status):
+    """Kiwoom Demo 는 첫 실행 부트스트랩이 없어, '신규 계좌면 정상' 이라고 안내하면 안 됩니다."""
+    warning = session_gate.state_warning(status, "Kiwoom", "DEMO")
+    assert "다음 실행이 중단됩니다" in warning and "KIWOOM_STATE_EPOCH" in warning
+    assert "신규 계좌" not in warning and "유실" not in warning
+    assert "\n" not in warning
+    for broker, mode in [("kiwoom", "real"), ("kis", "demo"), ("nhplug", "demo"), ("", "")]:
+        other = session_gate.state_warning(status, broker, mode)
+        assert "신규 계좌·새 epoch 의 첫 실행이면 정상" in other
+    assert session_gate.state_warning("ok", "kiwoom", "demo") == ""
+
+
+def test_gate_cli_passes_broker_to_warning(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SYMBOLS", "TQQQ:NAS,SOXL:NYS")
+    monkeypatch.setenv("BROKER", "kiwoom")
+    monkeypatch.setenv("BROKER_MODE", "demo")
+    assert session_gate.main() == 0
+    out = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("state_warning=") and "다음 실행이 중단됩니다" in line for line in out)
+
+
+@pytest.mark.parametrize(
+    "content,symbol",
+    [
+        ({"tqqq": {"T": 1.0}}, "TQQQ"),   # 키 대소문자 불일치
+        ({"SOXL": {"T": 1.0}}, "TQQQ"),   # 종목 기록 없음
+        ({"TQQQ": {"T": 1.0}}, "TQQQ"),   # 정상
+    ],
+)
+def test_state_status_agrees_with_the_bot_loader(content, symbol, monkeypatch):
+    """게이트의 종목 판정이 실제 `state.load_state()` 의 `symbol_missing` 판정과 같아야 합니다.
+
+    Kiwoom Demo 로더는 누락 시 예외로 거부하므로(별도 계약) 일반 브로커 경로로 고정합니다.
+    """
+    import config
+    import state as state_module
+
+    monkeypatch.setattr(config, "BROKER", "kis", raising=False)
+    monkeypatch.setattr(config, "BROKER_MODE", "demo", raising=False)
+
+    path = Path(state_module._STATE_FILE)
+    path.write_text(json.dumps(content), encoding="utf-8")
+    loader_missing = state_module.load_state(symbol).get("_state_unavailable") == "symbol_missing"
+    gate_missing = session_gate.state_status(path, f"{symbol}:NAS") != "ok"
+    assert gate_missing is loader_missing
+
+
+def test_state_status_output_is_single_safe_token(tmp_path):
+    path = tmp_path / ".state.json"
+    path.write_text("{}", encoding="utf-8")
+    status = session_gate.state_status(path, "BRK.B:NYS,A$B:NAS")
+    assert status == "missing_symbols:BRK.B,AB"
+
+
+@pytest.mark.parametrize("content", ["{broken", "[]"])
+def test_state_status_does_not_hide_corrupt_file(content, tmp_path):
+    path = tmp_path / ".state.json"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError):
+        session_gate.state_status(path, "TQQQ:NAS")
+
+
+@pytest.mark.parametrize(
+    "content,status,hold",
+    [
+        (None, "missing_file", ""),
+        ({"TQQQ": _base_state(), "SOXL": _base_state()}, "ok", ""),
+        ({"TQQQ": _base_state()}, "missing_symbols:SOXL", ""),
+        (
+            {"TQQQ": {**_base_state(), "pending_order_intent": {"side": "BUY"}}},
+            "missing_symbols:SOXL",
+            "TQQQ:pending_order_intent",
+        ),
+    ],
+)
+def test_evaluate_emits_state_status_with_hold(tmp_path, content, status, hold):
+    """마감 후 애프터아워 중(정상 SKIP 대상)에도 판정은 성공하고 상태만 함께 냅니다."""
+    path = tmp_path / ".state.json"
+    if content is not None:
+        path.write_text(json.dumps(content), encoding="utf-8")
+    result = session_gate.evaluate(
+        _utc("2026-12-02 06:30"), state_path=path, symbols="TQQQ:NAS,SOXL:AMS"  # KST = ET 12-01 16:30
+    )
+    assert result["window"] == "closed" and result["settlement_due"] == "false"
+    assert result["state_status"] == status
+    assert result["state_hold"] == hold
+    assert (result["state_warning"] == "") is (status == "ok")
+
+
+@pytest.mark.parametrize(
+    "status,detail",
+    [
+        ("missing_file", "state 파일이 복원되지 않았습니다(캐시 없음)"),
+        ("missing_symbols:SOXL", "state 에 설정 종목 기록이 없습니다(SOXL)"),
+        ("", "state 존재 여부를 확인하지 못했습니다"),
+    ],
+)
+def test_state_warning_does_not_assert_loss(status, detail):
+    """신규 계좌·새 epoch 와 유실을 구분할 근거가 없으므로 두 가능성을 모두 알립니다."""
+    warning = session_gate.state_warning(status)
+    assert warning.startswith(detail)
+    assert "신규 계좌·새 epoch 의 첫 실행이면 정상" in warning
+    assert "유실일 수 있습니다" in warning
+    assert "유실되었" not in warning and "유실됐" not in warning
+    assert "\n" not in warning
+    assert session_gate.state_warning("ok") == ""
+
+
+def test_gate_cli_prints_state_status(tmp_path, monkeypatch, capsys):
+    """CLI 출력은 워크플로가 읽는 key=value 한 줄 형식을 유지합니다 (캐시 미복원도 성공 종료)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SYMBOLS", "TQQQ:NAS,SOXL:AMS")
+    assert session_gate.main() == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "state_status=missing_file" in lines
+    assert "state_hold=" in lines
+
+
 # ── 휴장일·마감 후 SETTLE ─────────────────────────────────────────
 
 

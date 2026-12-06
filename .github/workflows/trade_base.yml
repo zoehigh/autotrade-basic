@@ -542,6 +542,10 @@ jobs:
       #      대기가 상한(LIFECYCLE_MAX_WAIT_SECONDS, 기본 4시간)을 넘으면 실행 전에 **실패**합니다
       #      (SKIP 아님 — 실행 시각 설정 문제). self-hosted 러너는 제한이 없어 제외합니다.
       #    - 판정 실패(캘린더·state 파일 오류)는 SKIP 으로 바꾸지 않고 실패합니다.
+      #    - 봇 미실행 정상 SKIP 에서 state 파일·설정 종목 기록이 없으면(게이트 state_status) 게이트의
+      #      state_warning 을 경고(annotation·요약·텔레그램)로만 표시합니다. 신규 계좌·새 epoch 첫 실행과
+      #      state 유실을 구분할 근거가 없어 SKIPPED·종료코드·캐시 저장·정산 VERIFY 제외는 그대로이고,
+      #      다음 실행에서 봇이 브로커 보유·체결 이력으로 판정합니다. 손상·보류 표식은 계속 실패입니다.
       # ── 주문 실행 검증(RUN_PHASE=VERIFY) 도우미 ──
       # EXECUTE 가 실제로 낸 주문을 승인 파일 + 전송 기록(.transmitted.json) + 브로커
       # read-only 이력/잔고로 검증합니다. **정산 검증(verify-settlement job)** 과는 다른
@@ -1015,11 +1019,14 @@ jobs:
           }
           # state 를 바꾸지 않았고 정산도 실행하지 않은 **정상 SKIP** (캐시 저장·정산 검증 없음).
           finish_normal_skip() { # $1 = 사유
-            echo "::notice::정상 SKIP — $1"
+            local reason="$1" w
+            w=$(gate_value state_warning)
+            [[ -z "$w" ]] || { echo "::warning::$w"; set_out state_warning "$w"; reason+=" (state 확인 필요)"; }
+            echo "::notice::정상 SKIP — $reason"
             set_out state_may_change false
             set_out settlement_status SKIPPED
-            set_outcome SKIPPED "$1"
-            mark_order_verify_skipped "$1"
+            set_outcome SKIPPED "$reason"
+            mark_order_verify_skipped "$reason"
             exit 0
           }
           # 봇이 휴장일이라 정산까지 건너뛰었는지(DRY·레거시) 확인하는 표식 파일
@@ -1458,6 +1465,7 @@ jobs:
         env:
           RUN_OUTCOME: ${{ steps.bot.outputs.run_outcome }}
           RUN_REASON: ${{ steps.bot.outputs.run_reason }}
+          STATE_WARNING: ${{ steps.bot.outputs.state_warning }}
           SETTLEMENT_STATUS: ${{ steps.bot.outputs.settlement_status }}
           ORDER_VERIFY_STATUS: ${{ steps.bot.outputs.order_verify_status }}
           BOT_OUTCOME: ${{ steps.bot.outcome }}
@@ -1499,12 +1507,17 @@ jobs:
                 label="$label — 이후 단계 실패(job ${JOB_STATUS:-unknown}), 로그 확인" ;;
             esac
           fi
+          state_warning=$(clean "${STATE_WARNING:-}")
+          if [[ -n "$state_warning" ]]; then
+            label="$label (state 확인 필요)"
+          fi
           settlement="${SETTLEMENT_STATUS:-(기록 없음)}"
           verify="${ORDER_VERIFY_STATUS:-(기록 없음)}"
           message="[$(clean "$BROKER")-$(clean "$BROKER_MODE")] 자동매매 실행 결과: $label
           모드: $(clean "${TRADE_MODE:-?}") / 단계: ${RUN_PHASE_LABEL:-레거시}
           결과: $outcome / 정산: $settlement / 주문 검증: $verify
-          사유: ${reason:-없음}
+          사유: ${reason:-없음}${state_warning:+
+          주의: $state_warning}
           run: ${GITHUB_RUN_ID:-?}"
           {
             echo "### 자동매매 실행 결과: $label"
