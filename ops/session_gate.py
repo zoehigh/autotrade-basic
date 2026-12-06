@@ -104,7 +104,8 @@ def state_status(state_path, symbols=""):
     ]
     if not wanted:
         wanted = list(DEFAULT_SYMBOLS)
-    present = {str(symbol).upper() for symbol in data}
+    # 봇의 `state.load_state()` 와 같게 종목 키를 **그대로**(대소문자 구분) 비교합니다.
+    present = set(data)
     missing = [
         symbol for symbol in dict.fromkeys(wanted)
         if symbol not in present

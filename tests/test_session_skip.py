@@ -198,7 +198,9 @@ def test_corrupt_state_is_an_error_not_a_skip(content, tmp_path):
         ({"TQQQ": {}, "SOXL": {}}, "TQQQ:NAS,SOXL:AMS", "ok"),
         ({"TQQQ": {}}, "TQQQ:NAS,SOXL:AMS", "missing_symbols:SOXL"),
         ({}, "TQQQ:NAS,SOXL:AMS", "missing_symbols:TQQQ,SOXL"),
-        ({"tqqq": {}, "SOXL": {}, "OLD": {}}, " TQQQ:NAS , SOXL:NYS ,", "ok"),
+        ({"TQQQ": {}, "SOXL": {}, "OLD": {}}, " tqqq:NAS , SOXL:NYS ,", "ok"),  # SYMBOLS 는 대문자로 정규화
+        # 로더(`state.load_state`)는 키를 그대로 조회하므로 소문자 키는 종목 누락입니다.
+        ({"tqqq": {}, "SOXL": {}}, "TQQQ:NAS,SOXL:AMS", "missing_symbols:TQQQ"),
         # SYMBOLS 가 비면 봇 기본 종목(TQQQ·SOXL)으로 확인합니다.
         ({"TQQQ": {}}, "", "missing_symbols:SOXL"),
         ({"TQQQ": {}, "SOXL": {}}, "", "ok"),
@@ -212,6 +214,25 @@ def test_state_status_reports_missing_file_and_symbols(tmp_path, content, symbol
     before = path.read_bytes() if path.exists() else None
     assert session_gate.state_status(path, symbols) == expected
     assert (path.read_bytes() if path.exists() else None) == before  # 읽기 전용
+
+
+@pytest.mark.parametrize(
+    "content,symbol",
+    [
+        ({"tqqq": {"T": 1.0}}, "TQQQ"),   # 키 대소문자 불일치
+        ({"SOXL": {"T": 1.0}}, "TQQQ"),   # 종목 기록 없음
+        ({"TQQQ": {"T": 1.0}}, "TQQQ"),   # 정상
+    ],
+)
+def test_state_status_agrees_with_the_bot_loader(content, symbol):
+    """게이트의 종목 판정이 실제 `state.load_state()` 의 `symbol_missing` 판정과 같아야 합니다."""
+    import state as state_module
+
+    path = Path(state_module._STATE_FILE)
+    path.write_text(json.dumps(content), encoding="utf-8")
+    loader_missing = state_module.load_state(symbol).get("_state_unavailable") == "symbol_missing"
+    gate_missing = session_gate.state_status(path, f"{symbol}:NAS") != "ok"
+    assert gate_missing is loader_missing
 
 
 def test_state_status_output_is_single_safe_token(tmp_path):
