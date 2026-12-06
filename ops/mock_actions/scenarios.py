@@ -26,6 +26,8 @@ def _gate(window="open", wait=0, due=True, hold=""):
         "settlement_due": "true" if due else "false",
         "settled_session": "2026-11-25",
         "state_hold": hold,
+        "state_status": "ok",
+        "state_warning": "",
     }
 
 
