@@ -53,6 +53,16 @@ on:
         required: false
         type: string
         default: ''
+      expected_namespace:
+        description: 'Kiwoom Demo 신뢰 기대 namespace (거래 job 이 epoch+라벨에서 계산, Evidence 와 독립)'
+        required: false
+        type: string
+        default: ''
+      expected_account_fingerprint:
+        description: 'Kiwoom Demo 신뢰 기대 계좌 HMAC 지문 (비밀 아님, 거래 job 이 계산)'
+        required: false
+        type: string
+        default: ''
       artifact_name:
         description: '정산 근거 artifact 이름'
         required: false
@@ -159,6 +169,10 @@ jobs:
           # NHPlug Demo 는 정산 근거의 epoch namespace/가드를 검증하려면 같은 epoch 가 필요합니다.
           # 미설정/형식 오류면 근거 채택 전에 fail-closed 로 실패합니다.
           NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+          # Kiwoom Demo: 신뢰 기대 가드를 거래 job 이 독립 계산해 전달합니다 (Evidence 에서 도출 금지).
+          EXPECTED_KIWOOM_NAMESPACE: ${{ inputs.expected_namespace }}
+          EXPECTED_KIWOOM_ACCOUNT_FINGERPRINT: ${{ inputs.expected_account_fingerprint }}
         run: |
           uv run python - <<'PY'
           import glob

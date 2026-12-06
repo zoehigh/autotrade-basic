@@ -56,7 +56,10 @@ def test_시크릿은_백업_잡의_암호화_단계에만_있다():
     """봇을 실행하는 잡(preview/apply)에는 시크릿이 없고, 백업 passphrase 는 백업 잡에만 주입됩니다."""
     jobs = _wf()["jobs"]
     for name in ("preview", "approve", "hashes", "apply", "summary"):
-        assert "secrets." not in json.dumps(jobs[name], ensure_ascii=False), f"{name} 잡에 시크릿 금지"
+        # 허용 예외는 Kiwoom 신뢰 가드용 지문 비밀값 하나뿐입니다 (브로커 자격증명/passphrase 금지).
+        used = set(re.findall(r"secrets\.[A-Za-z0-9_]+", json.dumps(jobs[name], ensure_ascii=False)))
+        assert used <= {"secrets.ACCOUNT_FINGERPRINT_SECRET"}, f"{name} 잡에 시크릿 금지: {used}"
+        assert "secrets.STATE_BACKUP_PASSPHRASE" not in json.dumps(jobs[name], ensure_ascii=False)
     backup = json.dumps(jobs["backup"], ensure_ascii=False)
     assert re.findall(r"secrets\.[A-Za-z0-9_]+", backup) == ["secrets.STATE_BACKUP_PASSPHRASE"]
     env = _step("backup", "encrypt")["env"]
@@ -82,7 +85,8 @@ def test_승인_게이트와_적용_순서():
     assert jobs["approve"]["needs"] == "preview"
     assert set(jobs["backup"]["needs"]) == {"preview", "approve"}
     # 백업 성공이 적용의 선행 조건입니다 (approve 도 함께 요구)
-    assert set(jobs["apply"]["needs"]) == {"approve", "backup"}
+    # preview 는 Kiwoom 가드 출처(SHA·요약) 출력을 읽기 위해 직접 needs 에 포함됩니다.
+    assert set(jobs["apply"]["needs"]) == {"preview", "approve", "backup"}
     # 백업 잡의 기본 조건(success)을 깨는 always()/failure() 같은 조건이 apply 에 없어야 합니다
     assert jobs["apply"]["if"] == "github.ref == 'refs/heads/main'"
 

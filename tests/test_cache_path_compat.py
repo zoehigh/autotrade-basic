@@ -35,6 +35,20 @@ BASELINE_KEY = (
     "format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) "
     "|| format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}"
 )
+# Kiwoom Demo epoch 네임스페이스 분기 — 다른 브로커(KIS 등)의 키는 baseline 과 동일해야 합니다.
+KIWOOM_KEY_BRANCH = (
+    "(inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && "
+    "format('state-v{0}-kiwoom-demo-{1}', vars.KIWOOM_STATE_EPOCH, github.run_id) || "
+)
+KIWOOM_RESTORE_BRANCH = (
+    "(inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && "
+    "format('state-v{0}-kiwoom-demo-', vars.KIWOOM_STATE_EPOCH) || "
+)
+
+
+def _without_kiwoom(expr):
+    """Kiwoom Demo 분기를 제거한 식 — 나머지는 baseline 과 byte-identical 이어야 합니다."""
+    return expr.replace(KIWOOM_KEY_BRANCH, "").replace(KIWOOM_RESTORE_BRANCH, "")
 BASELINE_RESTORE_KEYS = (
     "${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && "
     "format('state-v{0}-nhplug-demo-', vars.NHPLUG_STATE_EPOCH) "
@@ -87,9 +101,11 @@ def test_trading_cache_path_is_single_state_file(step_name, broker, broker_mode)
 def test_trading_keys_match_pre_pr36_baseline():
     restore = _step(RESTORE)
     save = _step(SAVE)
-    assert restore["with"]["key"] == BASELINE_KEY
-    assert save["with"]["key"] == BASELINE_KEY
-    assert restore["with"]["restore-keys"] == BASELINE_RESTORE_KEYS
+    assert _without_kiwoom(restore["with"]["key"]) == BASELINE_KEY
+    assert _without_kiwoom(save["with"]["key"]) == BASELINE_KEY
+    assert _without_kiwoom(restore["with"]["restore-keys"]) == BASELINE_RESTORE_KEYS
+    assert KIWOOM_KEY_BRANCH in restore["with"]["key"] and KIWOOM_KEY_BRANCH in save["with"]["key"]
+    assert KIWOOM_RESTORE_BRANCH in restore["with"]["restore-keys"]
 
 
 def test_trading_keys_match_d8c9f4b_blob_when_available():
@@ -108,9 +124,12 @@ def test_trading_keys_match_d8c9f4b_blob_when_available():
     steps = yaml.safe_load(result.stdout)["jobs"]["run-trade"]["steps"]
     base_restore = next(s for s in steps if s.get("name") == RESTORE)
     base_save = next(s for s in steps if s.get("name") == SAVE)
-    assert _step(RESTORE)["with"]["key"] == base_restore["with"]["key"]
-    assert _step(RESTORE)["with"]["restore-keys"] == base_restore["with"]["restore-keys"]
-    assert _step(SAVE)["with"]["key"] == base_save["with"]["key"]
+    assert _without_kiwoom(_step(RESTORE)["with"]["key"]) == base_restore["with"]["key"]
+    assert (
+        _without_kiwoom(_step(RESTORE)["with"]["restore-keys"])
+        == base_restore["with"]["restore-keys"]
+    )
+    assert _without_kiwoom(_step(SAVE)["with"]["key"]) == base_save["with"]["key"]
 
 
 # ── (c) version 해시 재현: 단일 vs 2-경로, 되돌린 값 = baseline ────────
