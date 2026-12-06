@@ -28,6 +28,13 @@ import config as runtime_config
 import trading_bot
 from broker.base import Balance
 
+# 시장 시계 고정: 테스트 체결(2026-07-14T00:00Z, 2026-07-14 세션으로 분류)의 다음 날 프리장 전
+# (2026-07-15 05:30 ET, 정산 대상 2026-07-14). 실행 시각이 미국 애프터아워 중이어도 정산이 보류되지 않게 합니다.
+pytestmark = [
+    pytest.mark.usefixtures("pinned_market_clock"),
+    pytest.mark.market_clock("2026-07-15T09:30:00+00:00"),
+]
+
 
 def _state(**overrides):
     state = {
