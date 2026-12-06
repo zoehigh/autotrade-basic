@@ -1,0 +1,37 @@
+{
+  "TQQQ": {
+    "T": 3.5,
+    "last_updated": "2026-10-20T11:14:03+00:00",
+    "cycle_start_date": "2026-10-01",
+    "effective_seed": 1000.0,
+    "net_invested": 350.25,
+    "net_invested_status": "valid",
+    "last_processed_ordno": "A1",
+    "additional_loc_odno": [
+      "X"
+    ],
+    "orders_meta": {
+      "A1": {
+        "k": 1
+      }
+    },
+    "balance_mismatch": {},
+    "state_version": "v2",
+    "close_prices": [
+      1.0,
+      2.0
+    ],
+    "reverse_mode": {},
+    "pending_order_intent": null,
+    "pending_order_batch": null,
+    "position_qty": 7,
+    "sell_t_effects": {},
+    "settlement_ledger": {},
+    "last_settlement_id": "S1",
+    "last_settlement_evidence": "E",
+    "last_settlement_committed_at_utc": "2026-10-20T12:00:00+00:00",
+    "settled_session": "2026-10-19",
+    "execution_session": "2026-10-20",
+    "settlement_report": {}
+  }
+}

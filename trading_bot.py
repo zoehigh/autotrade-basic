@@ -64,7 +64,7 @@ import account_namespace
 from settlement_report import build_symbol_report, send_settlement_report
 from broker.market_utils import get_kst_now, is_us_dst, is_us_trading_day
 from strategy import 무한매수법_V4, adjust_price_to_tick
-from state import FILL_MARKER_VERSION, log_salt_hex, mask_odno, load_state, save_state, save_states, update_T_from_history, compute_position_from_history, register_order_meta_in_state, canonical_state_hash, reset_settlement_ledger, record_settlement_t_adjustment, rewind_misclassified_reverse_sell, find_misclassified_reverse_sell_odnos, restore_watermark_for_unapplied_reverse_order, _order_real_kst_date, _order_us_session_date, _fill_amount, _has_unconfirmed_amount_fills
+from state import refuse_required_unavailable, FILL_MARKER_VERSION, log_salt_hex, mask_odno, load_state, save_state, save_states, update_T_from_history, compute_position_from_history, register_order_meta_in_state, canonical_state_hash, reset_settlement_ledger, record_settlement_t_adjustment, rewind_misclassified_reverse_sell, find_misclassified_reverse_sell_odnos, restore_watermark_for_unapplied_reverse_order, _order_real_kst_date, _order_us_session_date, _fill_amount, _has_unconfirmed_amount_fills
 # 주문번호 매핑 원장은 state 를 거치지 않고 log_mask 에서 직접 가져옵니다
 # (state 와 **같은 모듈 객체**여야 salt·원장이 하나로 유지됩니다 — `src.log_mask` import 금지).
 from log_mask import flush_odno_ledger
@@ -2233,6 +2233,13 @@ def _repair_reinference():
         runtime_config.TRADE_MODE = "DRY"
         globals()["TRADE_MODE"] = "DRY"
         print("[REPAIR] REINFERENCE — 브로커 생성 전 DRY 모드로 고정합니다.")
+
+    # required 정책: state 없는 REINFERENCE 는 기본 거부 — 브로커 생성·이력 조회 **이전**에 중단합니다
+    # (기존 state 가 있는 정상 REPAIR 는 영향 없음). exempt/manual_only 는 no-op.
+    for _symbol_config in SYMBOLS:
+        _pre_state = load_state(_symbol_config["symbol"])
+        if _pre_state.get("_state_unavailable"):
+            refuse_required_unavailable(_symbol_config["symbol"], _pre_state["_state_unavailable"])
 
     broker = create_broker()
     try:
