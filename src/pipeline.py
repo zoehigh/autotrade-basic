@@ -42,6 +42,7 @@ from state import (
     canonical_state_hash,
     compute_position_from_history,
     mask_odno,
+    refuse_required_unavailable,
     reset_settlement_ledger,
     update_T_from_history,
 )
@@ -3015,6 +3016,10 @@ def _settle_positions(
     # _state_unavailable 플래그만 보관 — 즉시 차단하지 않고 아래에서
     # order_history/balance 조회 후 스마트 부트스트랩 여부를 판단합니다.
     state_unavailable = state.get("_state_unavailable")
+    # required 정책: 자동 부트스트랩 금지 — 브로커 잔고/이력 조회 **이전에** 거부합니다
+    # (보유·이력 유무와 무관). exempt/manual_only 는 아래 기존 규칙을 그대로 따릅니다.
+    if state_unavailable and tb.TRADE_MODE == "LIVE":
+        refuse_required_unavailable(symbol, state_unavailable)
 
     # 첫 실행 워터마크 오염 방지 안내: state 없음 + last_updated 없음 + LIVE면
     # 차단 없이 경고 1줄만 출력합니다 (notify 호출 금지, exit 금지).
@@ -3915,10 +3920,14 @@ def settle_positions(broker, symbol_config, *, persist=True, now=None):
 def _authorize_namespaced_bootstrap(symbol, state_unavailable, *, consume=True):
     """Kiwoom Demo 는 정기 실행에서 state 를 만들지 않습니다 — 항상 차단 (그 외 브로커는 기존 규칙).
 
+    STATE_INIT_POLICY 가 required 인 브로커도 여기서 **브로커 조회 이전에** 거부합니다 (기본은 전부 exempt).
+
     새 state 는 수동 전환 절차(docs/kiwoom-demo-manual-transition.md)로만 설치됩니다.
     `state.load_state` 가 먼저 거부하므로 보통 여기까지 오지 않으며, 이 함수는 이중 방어입니다.
     consume 인자는 호출부 호환용이며 아무것도 소모하지 않습니다.
     """
+    # required 정책(preflight 포함): 부트스트랩 이전 거부 — 다른 정책에서는 no-op
+    refuse_required_unavailable(symbol, state_unavailable)
     broker, broker_mode = _namespace_context()
     if (str(broker or "").strip().lower(), str(broker_mode or "").strip().lower()) != ("kiwoom", "demo"):
         return

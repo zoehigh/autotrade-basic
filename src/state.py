@@ -19,6 +19,7 @@ from log_mask import _LOG_SALT, log_salt_hex, mask_odno  # noqa: F401
 # 환경변수/Environment 분리만으로는 캐시·state 채택을 막을 수 없어 state 레코드에도
 # 계좌 가드를 기록합니다 (자세한 배경은 account_namespace 모듈 docstring 참고).
 import account_namespace
+import state_policy
 
 # 상태 파일 위치: 프로젝트 루트의 .state.json
 _STATE_FILE = os.path.join(os.path.dirname(__file__), "..", ".state.json")
@@ -97,6 +98,28 @@ def _load_state_json(f):
     return json.loads(f.read(), object_pairs_hook=_strict_pairs, parse_constant=_strict_constant)
 
 
+class StateInitRefused(RuntimeError):
+    """required 정책: 자동 부트스트랩/저장 생성/손상 레코드 채택을 거부합니다."""
+
+
+def _is_required_policy():
+    """현재 브로커/모드의 state 초기화 정책이 required 인지 (Kiwoom Demo manual_only 는 해당 없음)."""
+    broker, broker_mode = _namespace_context()
+    return state_policy.init_policy(broker, broker_mode) == state_policy.REQUIRED
+
+
+def refuse_required_unavailable(symbol, reason):
+    """required 정책에서 state 를 사용할 수 없으면(없음/종목 누락/손상) 즉시 거부합니다.
+
+    브로커 조회·주문 **이전**에 호출하는 용도입니다. exempt/manual_only 에서는 아무것도 하지 않습니다.
+    """
+    if _is_required_policy():
+        raise StateInitRefused(
+            f"[state 초기화 정책] {symbol} state 를 사용할 수 없습니다({reason}) — 이 브로커는 "
+            "자동 초기화(T=0 부트스트랩)가 금지되어 있습니다. 복구는 검증된 백업/수동 절차로만 합니다"
+        )
+
+
 def _is_finite_number(value):
     return (
         isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
@@ -146,6 +169,93 @@ def _kiwoom_record_problems(record):
     if _has_non_finite(record):
         problems.append("NaN/Infinity 값이 있습니다")
     return problems
+
+
+# required 정책의 레코드 판정 계약 (Kiwoom 전용 목록과 별개 — 가드/구버전을 오탐하지 않도록 등급 분리)
+#  - 핵심(부재=손상): 모든 지원 세대(2026-08-02 이전 도입)의 레코드가 가진 필드
+#  - 구버전 허용(부재=정상): 이후 도입 필드. 없으면 로더 기본값/백필을 쓰고, 있으면 타입만 검사
+#  - account_guard 는 여기서 검사하지 않음(필요한 브로커는 `_guard_errors` 가 담당, 저장 형식 불변)
+_REQUIRED_CORE_NUMBER_FIELDS = ("T", "effective_seed")
+_REQUIRED_CORE_STRING_FIELDS = ("last_updated", "cycle_start_date", "last_processed_ordno")
+_REQUIRED_CORE_DICT_FIELDS = ("orders_meta", "balance_mismatch", "reverse_mode")
+_REQUIRED_CORE_LIST_FIELDS = ("close_prices",)
+_REQUIRED_CORE_FENCE_FIELDS = ("pending_order_intent", "pending_order_batch")
+_TOLERATED_NUMBER_FIELDS = ("net_invested",)
+_TOLERATED_STRING_FIELDS = (
+    "state_version", "last_settlement_id", "last_settlement_evidence",
+    "last_settlement_committed_at_utc", "settled_session", "execution_session",
+)
+_TOLERATED_DICT_FIELDS = ("sell_t_effects", "settlement_ledger", "settlement_report")
+_TOLERATED_LIST_FIELDS = ("additional_loc_odno",)
+
+
+def _record_problems_required(record):
+    """required 정책의 state 레코드 문제 목록 (빈 목록이면 채택 가능). 기본값으로 채우지 않습니다.
+
+    구분: 핵심 필드 **누락** / 모든 필드의 **자료형 오류**(bool·NaN/Inf 포함) / **정상 구버전**(허용 필드 부재).
+    """
+    if not isinstance(record, dict):
+        return ["레코드가 객체가 아닙니다"]
+    problems = []
+    for key in _REQUIRED_CORE_NUMBER_FIELDS:
+        if key not in record:
+            problems.append(f"{key} 누락")
+        elif not _is_finite_number(record[key]):
+            problems.append(f"{key} 가 유한한 숫자가 아닙니다")
+    for key in _REQUIRED_CORE_STRING_FIELDS:
+        if key not in record:
+            problems.append(f"{key} 누락")
+        elif not isinstance(record[key], str):
+            problems.append(f"{key} 가 문자열이 아닙니다")
+    for key in _REQUIRED_CORE_DICT_FIELDS:
+        if key not in record:
+            problems.append(f"{key} 누락")
+        elif not isinstance(record[key], dict):
+            problems.append(f"{key} 가 객체가 아닙니다")
+    for key in _REQUIRED_CORE_LIST_FIELDS:
+        if key not in record:
+            problems.append(f"{key} 누락")
+        elif not isinstance(record[key], list):
+            problems.append(f"{key} 가 목록이 아닙니다")
+    for key in _REQUIRED_CORE_FENCE_FIELDS:
+        if key not in record:
+            problems.append(f"{key} 누락")
+        elif not (record[key] is None or isinstance(record[key], dict)):
+            problems.append(f"{key} 가 null/객체가 아닙니다")
+    # 구버전 허용 필드: 부재는 정상, 존재하면 타입 검사
+    for key in _TOLERATED_NUMBER_FIELDS:
+        if key in record and not _is_finite_number(record[key]):
+            problems.append(f"{key} 가 유한한 숫자가 아닙니다")
+    for key in _TOLERATED_STRING_FIELDS:
+        if key in record and not isinstance(record[key], str):
+            problems.append(f"{key} 가 문자열이 아닙니다")
+    for key in _TOLERATED_DICT_FIELDS:
+        if key in record and not isinstance(record[key], dict):
+            problems.append(f"{key} 가 객체가 아닙니다")
+    for key in _TOLERATED_LIST_FIELDS:
+        if key in record and not isinstance(record[key], list):
+            problems.append(f"{key} 가 목록이 아닙니다")
+    if "net_invested_status" in record and record["net_invested_status"] not in ("valid", "unresolved"):
+        problems.append("net_invested_status 가 valid/unresolved 가 아닙니다")
+    if "position_qty" in record and not (
+        record["position_qty"] is None or _is_finite_number(record["position_qty"])
+    ):
+        problems.append("position_qty 가 숫자/null 이 아닙니다")
+    if _has_non_finite(record):
+        problems.append("NaN/Infinity 값이 있습니다")
+    return problems
+
+
+def _refuse_required_invalid_record(symbol, record):
+    """required 정책: 손상 레코드는 기본값 적용 **전에** 거부합니다 (누락 T→0 등 조용한 리셋 금지)."""
+    if not _is_required_policy():
+        return
+    problems = _record_problems_required(record)
+    if problems:
+        raise StateInitRefused(
+            f"[state 초기화 정책] {symbol} state 레코드가 손상되어 채택하지 않습니다 "
+            f"(기본값으로 채우지 않음): " + "; ".join(problems[:5])
+        )
 
 
 def _refuse_kiwoom_invalid_record(symbol, record):
@@ -252,6 +362,32 @@ def _assert_save_namespace(all_states):
         )
 
 
+def _blank_state(account_guard, reason):
+    """state 를 사용할 수 없을 때(없음/종목 누락/비 dict 형식) 돌려주는 T=0 기본 dict (`_state_unavailable` 표식 포함)."""
+    return {
+        "T": 0.0,
+        "last_updated": "",
+        "cycle_start_date": "",
+        "effective_seed": 0.0,
+        "net_invested": 0.0,
+        "net_invested_status": "valid",
+        "last_processed_ordno": "",
+        "additional_loc_odno": [],
+        "orders_meta": {},
+        "balance_mismatch": {},
+        "state_version": "v2",
+        "close_prices": [],
+        "reverse_mode": {},
+        "pending_order_intent": None,
+        "pending_order_batch": None,
+        "last_settlement_id": "",
+        "last_settlement_evidence": "",
+        "last_settlement_committed_at_utc": "",
+        "account_guard": account_guard,
+        "_state_unavailable": reason,
+    }
+
+
 def load_state(symbol):
     """
     종목의 현재 상태(T값 등)를 파일에서 읽어옵니다.
@@ -272,28 +408,7 @@ def load_state(symbol):
     if not os.path.exists(_STATE_FILE):
         _refuse_kiwoom_unavailable(symbol, "missing")
         print(f"[상태] {symbol} 상태 파일 없음 → T=0으로 시작합니다")
-        return {
-            "T": 0.0,
-            "last_updated": "",
-            "cycle_start_date": "",
-            "effective_seed": 0.0,
-            "net_invested": 0.0,
-            "net_invested_status": "valid",
-            "last_processed_ordno": "",
-            "additional_loc_odno": [],
-            "orders_meta": {},
-            "balance_mismatch": {},
-            "state_version": "v2",
-            "close_prices": [],
-            "reverse_mode": {},
-            "pending_order_intent": None,
-            "pending_order_batch": None,
-            "last_settlement_id": "",
-            "last_settlement_evidence": "",
-            "last_settlement_committed_at_utc": "",
-            "account_guard": account_guard,
-            "_state_unavailable": "missing",
-        }
+        return _blank_state(account_guard, "missing")
 
     try:
         with open(_STATE_FILE, "r", encoding="utf-8") as f:
@@ -315,31 +430,19 @@ def load_state(symbol):
 
     if not isinstance(all_states, dict):
         _refuse_kiwoom_unavailable(symbol, "corrupt")
+        # A1a (분류만 정정): 최상위가 dict 가 아닌 JSON 은 손상입니다. 종목이 없는 list 는 기존과 같은
+        # 기본 dict 를 돌려주되 표식만 corrupt 로 바꿉니다 (반환 기본값 변경 없음). 그 밖의 비 dict 는
+        # 기존에도 TypeError 로 죽던 경로이므로 명시적 오류로 계속 중단합니다 (동작 보존).
+        if isinstance(all_states, list) and symbol not in all_states:
+            print(f"[상태] {symbol} 상태 파일 형식 오류(최상위가 객체가 아님) → T=0으로 시작합니다")
+            return _blank_state(account_guard, "corrupt")
+        raise RuntimeError(
+            f"[상태] 상태 파일 형식이 올바르지 않습니다(최상위가 객체가 아님: {type(all_states).__name__})"
+        )
     if symbol not in all_states:
         _refuse_kiwoom_unavailable(symbol, "symbol_missing")
         print(f"[상태] {symbol} 상태 기록 없음 → T=0으로 시작합니다")
-        return {
-            "T": 0.0,
-            "last_updated": "",
-            "cycle_start_date": "",
-            "effective_seed": 0.0,
-            "net_invested": 0.0,
-            "net_invested_status": "valid",
-            "last_processed_ordno": "",
-            "additional_loc_odno": [],
-            "orders_meta": {},
-            "balance_mismatch": {},
-            "state_version": "v2",
-            "close_prices": [],
-            "reverse_mode": {},
-            "pending_order_intent": None,
-            "pending_order_batch": None,
-            "last_settlement_id": "",
-            "last_settlement_evidence": "",
-            "last_settlement_committed_at_utc": "",
-            "account_guard": account_guard,
-            "_state_unavailable": "symbol_missing",
-        }
+        return _blank_state(account_guard, "symbol_missing")
 
     state = all_states[symbol]
     # 계좌 가드 검증: NHPlug Demo 에서 가드가 없거나 다른 계좌/네임스페이스면
@@ -353,6 +456,8 @@ def load_state(symbol):
         )
     # Kiwoom Demo: 필수 운영 필드/타입/유한성을 기본값 적용 **전에** 검증 (누락 T→0 등 조용한 리셋 금지)
     _refuse_kiwoom_invalid_record(symbol, state)
+    # required 정책: 같은 이유로 필수 필드/타입 검증 (Kiwoom 과 별개 등급 — 가드·구버전 오탐 없음)
+    _refuse_required_invalid_record(symbol, state)
     T = float(state.get("T", 0.0))
     last_updated = state.get("last_updated", "")
     cycle_start_date = state.get("cycle_start_date", "")
@@ -521,12 +626,44 @@ def _assert_kiwoom_no_mint(all_states):
         )
 
 
+def _assert_no_mint_required(all_states):
+    """required 정책: 저장으로 state 파일/종목을 새로 만들거나 손상 레코드를 덮어쓰지 않습니다.
+
+    Kiwoom Demo(manual_only)의 `_assert_kiwoom_no_mint` 와 별개 함수이며 한 정책에는 하나만 동작합니다.
+    """
+    if not _is_required_policy():
+        return
+    if not os.path.exists(_STATE_FILE):
+        raise StateInitRefused("[state 초기화 정책] state 파일이 없어 저장으로 새로 만들 수 없습니다")
+    try:
+        with open(_STATE_FILE, "r", encoding="utf-8") as f:
+            existing = _load_state_json(f)
+    except (ValueError, OSError) as e:
+        raise StateInitRefused(f"[state 초기화 정책] 기존 state 를 읽을 수 없어 저장을 거부합니다: {e}") from e
+    if not isinstance(existing, dict):
+        raise StateInitRefused("[state 초기화 정책] 기존 state 형식 오류로 저장을 거부합니다")
+    new_symbols = sorted(set(all_states) - set(existing))
+    if new_symbols:
+        raise StateInitRefused(
+            f"[state 초기화 정책] 기존 state 에 없는 종목은 저장으로 만들 수 없습니다: {new_symbols}"
+        )
+    # 손상 레코드를 정상 레코드로 덮어쓰면 조용한 재초기화입니다 — 덮어쓰기 대상의 기존 레코드도 검증
+    for symbol in sorted(set(all_states) & set(existing)):
+        problems = _record_problems_required(existing[symbol])
+        if problems:
+            raise StateInitRefused(
+                f"[state 초기화 정책] {symbol} 기존 레코드가 손상되어 덮어쓰기를 거부합니다: "
+                + "; ".join(problems[:5])
+            )
+
+
 def _write_all_states_atomic(all_states):
     """임시 파일에 쓰고 fsync 한 뒤 `os.replace` 로 교체합니다 (실패 시 원본 파일은 그대로)."""
     # 저장 직전에 파일 전체의 계좌/네임스페이스를 검증합니다 — 다른 계좌 레코드가
     # 남아 있는 파일을 이번 계좌 상태로 덮어쓰는 사고를 막습니다 (NHPlug Demo 한정).
     _assert_save_namespace(all_states)
     _assert_kiwoom_no_mint(all_states)
+    _assert_no_mint_required(all_states)
     state_dir = os.path.dirname(_STATE_FILE)
     fd, temp_path = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=state_dir)
     try:
