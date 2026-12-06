@@ -1,7 +1,7 @@
-# Kiwoom Demo state epoch · 신뢰 가드 · 첫 초기화 부트스트랩
+# Kiwoom Demo state epoch · 신뢰 가드 · 수동 전환
 
 NHPlug Demo 와 같은 `account_namespace` 계약을 Kiwoom Demo 에 적용합니다.
-병합만으로는 활성화되지 않습니다 (`KIWOOM_STATE_EPOCH` 미설정 = fail-closed, claim 저장소 없음 = 초기화 차단).
+병합만으로는 활성화되지 않습니다 (`KIWOOM_STATE_EPOCH` 미설정 = fail-closed, state 없음 = 정기 경로 거부 · 수동 전환 필요).
 
 ## 네임스페이스
 - 캐시 키 `state-v<KIWOOM_STATE_EPOCH>-kiwoom-demo-<run_id>`, restore-keys 는 같은 epoch 접두사 하나뿐
@@ -15,7 +15,7 @@ NHPlug Demo 와 같은 `account_namespace` 계약을 Kiwoom Demo 에 적용합�
 Kiwoom Demo 는 계좌번호가 없어 **`ACCOUNT_FINGERPRINT_SECRET` + `KIWOOM_ACCOUNT_BINDING`(또는
 `BROKER_ACCOUNT_BINDING`) 라벨**로만 지문을 만듭니다(HMAC `binding:<라벨>`). 자격증명 해시 폴백은 쓰지 않습니다.
 - 앱키/시크릿 갱신은 지문·epoch 를 바꾸지 않습니다 (입력이 아님) — epoch 자동 bump/리셋 없음.
-- 새 계좌 = 운영자가 **수동으로** 새 라벨 + 새 epoch + 새 grant 를 설정합니다.
+- 새 계좌 = 운영자가 **수동으로** 새 라벨 + 새 epoch 를 설정하고 수동 전환 절차로 새 state 를 설치합니다.
 - **라벨은 운영자가 정하는 값이며 실제 브로커 계좌 신원을 증명하지 않습니다**(API 조회 없음). 잘못된 라벨을
   붙이면 가드는 통과합니다 — 새 계좌 연결 시 읽기 전용 잔고 확인(핸드오프 C-1)로 사람이 대조해야 합니다.
 - DRY/LIVE 모두 비밀값·라벨 필수(없으면 중단) → 동일 지문. `ACCOUNT_FINGERPRINT_SECRET` 을 바꾸면 지문이
@@ -36,25 +36,11 @@ Kiwoom Demo 는 계좌번호가 없어 **`ACCOUNT_FINGERPRINT_SECRET` + `KIWOOM_
 - 한계: 이 비교는 **현재 설정된** epoch/라벨과의 일치만 증명합니다. 워크플로 실행 자체는 이 저장소의
   오프라인 fixture 로 검증했고 실제 Actions 에서는 실행하지 않았습니다.
 
-## 첫 초기화 계약 (`src/state_bootstrap.py`) — Kiwoom Demo 에만 적용 (NHPlug Demo 는 기존 규칙)
-캐시 miss 는 T=0 권한이 아닙니다. 첫 LIVE 주문 전에:
-1. state `missing/symbol_missing` 만 대상 (`corrupt`·가드 불일치는 거부, 복구는 REPAIR).
-2. 운영자가 서명한 `BOOTSTRAP_GRANT`(namespace·계좌 지문·종목·만료 바인딩, HMAC) 필요.
-3. 캐시와 독립된 claim 저장소에서 `namespace/지문/종목` 키를 원자적 create-if-absent 로 소모. claim 은 첫 주문 이전.
-   **소모된 claim 은 같은 run_id 라도 재진입 거부** (재실행·동시 프로세스·지연된 브로커 이력으로 주문이
-   중복될 수 있고 내구성 멱등성 증명이 없음) — 크래시 후에는 수동 복구만. preflight 는 소모하지 않고 점검만 합니다.
-4. 기본 `BlockedClaimStore` 가 모든 초기화를 막습니다 = **활성화 하드 차단**. 이 저장소에는 운영 백엔드가 없습니다.
-
-### claim 저장소 구분 (정직한 메타데이터)
-| 저장소 | production_backend | crash_durable | process_atomic | 용도 |
-|---|---|---|---|---|
-| `BlockedClaimStore` | False | False | False | 기본 — 전부 거부 |
-| `FileClaimStore` | False | False | True | **테스트/로컬 모델 전용** (O_EXCL, 같은 호스트 프로세스 간 원자성만) |
-스레드 테스트는 프로세스/크래시 내구성의 증거가 아닙니다. 프로세스 간 동시성은 subprocess 테스트로 확인합니다.
-비운영 저장소는 `set_claim_store(..., allow_non_production=True)` 없이는 주입되지 않습니다.
-
-### 운영 백엔드 적합성 (저장소 밖에서 운영자가 충족·승인)
-(a) 원자적 create-if-absent(경쟁 시 승자 1개), (b) 러너·Actions 캐시·아티팩트와 독립한 내구성(삭제/만료 없음),
-(c) 쓰기 후 읽기 일관성, (d) 접근 통제·감사 기록, (e) 저장소 어댑터가 위 FileClaimStore 와 같은 오프라인
-적합성 케이스(단일 승자, 소모 후 재진입 거부, 손상 기록 fail-closed)를 통과. 설정 절차는 증거 디렉터리
-`OPERATOR_SETUP.md` 에 있으며 이 저장소는 그 설정을 하지 않습니다.
+## 첫 초기화 — 자동 부트스트랩 제거, 수동 전환으로 대체
+정기 실행(DRY/LIVE/PREVIEW/APPROVE/EXECUTE)은 Kiwoom Demo state 를 **만들지 않습니다.** `missing`/`symbol_missing`/
+`corrupt`/가드 불일치는 계획·승인·주문 이전에 `state.load_state` 가 거부하고, 저장 경로(`save_state`/`save_states`)도
+새 파일·새 종목 레코드를 만들지 않습니다. 이전의 `BOOTSTRAP_GRANT`/claim 저장소(`state_bootstrap`)는 제거되었습니다.
+새 state 는 운영자 통제의 **수동 전환 절차**로만 설치합니다 → `docs/kiwoom-demo-manual-transition.md`
+(오프라인 생성·검증 `src/kiwoom_manual_state.py`, CLI `ops/kiwoom_manual_transition.py`, 수동 dispatch 워크플로
+`kiwoom_manual_state_install.yml`). 1회 소모/재생 방지는 기술 보증이 아니라 사람 절차이며, 운영 중 재초기화·초기 state 재사용
+금지와 캐시 퇴출 후 과거 이력 부재는 운영자가 승인한 잔여 위험입니다. 다른 브로커(NHPlug Demo 포함)는 기존 규칙 그대로입니다.

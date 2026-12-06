@@ -20,10 +20,10 @@ for _path in (ROOT, ROOT / "src", ROOT / "ops"):
         sys.path.insert(0, str(_path))
 
 import account_namespace  # noqa: E402
+import kiwoom_manual_state  # noqa: E402
 import config  # noqa: E402
 import pipeline  # noqa: E402
 import state  # noqa: E402
-import state_bootstrap  # noqa: E402
 import trading_bot  # noqa: E402
 import verify_run  # noqa: E402
 
@@ -73,6 +73,22 @@ def _activate(monkeypatch, binding="acct-A", epoch="2"):
         config, "BROKER_CONFIG", {"app_key": "k1", "app_secret": "s1"}, raising=False
     )
     return _fp(monkeypatch, binding)
+
+
+def _seed(epoch="2", binding="acct-A", symbols=("TQQQ", "SOXL")):
+    """수동 전환 도구가 만드는 초기 state 를 격리된 state 경로에 둡니다 (정기 경로는 state 를 만들지 않음)."""
+    guard = kiwoom_manual_state.guard_from_env(
+        {"ACCOUNT_FINGERPRINT_SECRET": SECRET, "KIWOOM_ACCOUNT_BINDING": binding}, epoch
+    )
+    data, _ = kiwoom_manual_state.generate(list(symbols), guard)
+    Path(state._STATE_FILE).write_bytes(data)
+
+
+def _save_fields(symbol, **fields):
+    """설치된 state 를 읽어 필드만 바꿔 저장 (기존 레코드는 가드가 있는 입력으로만 덮어쓸 수 있음)."""
+    loaded = state.load_state(symbol)
+    loaded.update(fields)
+    state.save_state(symbol, loaded)
 
 
 # ── 1. epoch 검증 / 캐시 키 ────────────────────────────────────────
@@ -278,7 +294,8 @@ def test_guardless_legacy_state_rejected_on_load_and_save(monkeypatch):
 
 def test_cross_epoch_and_cross_account_rejected_on_load_and_save(monkeypatch):
     _activate(monkeypatch, "acct-A", epoch="2")
-    state.save_state("TQQQ", {"T": 5.0})
+    _seed()
+    _save_fields("TQQQ", T=5.0)
     before = Path(state._STATE_FILE).read_bytes()
     assert state.load_state("TQQQ")["T"] == 5.0
 
@@ -356,7 +373,8 @@ def test_old_evidence_plan_approval_rejected(monkeypatch, tmp_path):
 
 def test_repair_pending_state_is_not_adopted_after_epoch_or_account_change(monkeypatch):
     _activate(monkeypatch, "acct-A", epoch="2")
-    state.save_state("SOXL", {"T": 4.0, "pending_order_batch": {"id": "b1"}})
+    _seed()
+    _save_fields("SOXL", T=4.0, pending_order_batch={"id": "b1"})
     for binding, epoch in (("acct-A", "3"), ("acct-B", "2")):
         _activate(monkeypatch, binding, epoch=epoch)
         with pytest.raises(RuntimeError):
@@ -396,7 +414,8 @@ def test_key_renewal_keeps_fingerprint_new_account_changes_it(monkeypatch):
     assert pipeline._broker_identity()["account_id"] != before  # 새 계좌 = 새 라벨
     # 비밀값 변경은 지문을 바꾼다 → 가드 불일치로 fail-closed (자동 epoch bump/리셋 없음)
     _activate(monkeypatch, "acct-A")
-    state.save_state("TQQQ", {"T": 2.0})
+    _seed()
+    _save_fields("TQQQ", T=2.0)
     monkeypatch.setenv("ACCOUNT_FINGERPRINT_SECRET", "rotated-secret")
     with pytest.raises(RuntimeError, match="계좌 지문 불일치"):
         state.load_state("TQQQ")
@@ -416,216 +435,22 @@ def test_other_brokers_identity_order_unchanged(monkeypatch):
     assert account_namespace.current_account_guard() == {}
 
 
-# ── 5. 부트스트랩 계약 ─────────────────────────────────────────────
-RUN = "1001"
-
-
-@pytest.fixture
-def boot(monkeypatch, tmp_path):
-    fp = _activate(monkeypatch)
-    store = state_bootstrap.FileClaimStore(tmp_path / "claims")
-    state_bootstrap.set_claim_store(store, allow_non_production=True)
-    monkeypatch.setenv("RUN_ID", RUN)
-    yield {"fp": fp, "store": store, "mp": monkeypatch}
-    state_bootstrap.set_claim_store(None)
-
-
-def _grant(fp, **over):
-    payload = {
-        "namespace": "v2-kiwoom-demo", "account_id": fp, "symbols": ["TQQQ", "SOXL"],
-        "grant_id": "g-1", "expires_at_utc": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    }
-    payload.update(over)
-    return state_bootstrap.sign_grant(payload)
-
-
-def _authorize(symbol="TQQQ", unavailable="missing", run=RUN):
-    return pipeline_authorize(symbol, unavailable, run)
-
-
-def pipeline_authorize(symbol, unavailable, run):
-    return state_bootstrap.authorize_first_initialization(
-        symbol, unavailable, broker="kiwoom", broker_mode="demo",
-        account_id=account_namespace.current_account_guard()["account_id"], run_id=run,
-    )
-
-
-def test_cache_miss_alone_never_authorizes_t0(boot):
-    boot["mp"].delenv("BOOTSTRAP_GRANT", raising=False)
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="grant"):
-        _authorize()
-    assert boot["store"].read(f"v2-kiwoom-demo/{boot['fp']}/TQQQ") is None
-
-
-def test_default_store_hard_blocks_activation(monkeypatch):
-    fp = _activate(monkeypatch)
-    state_bootstrap.set_claim_store(None)
-    monkeypatch.setenv("BOOTSTRAP_GRANT", _grant(fp))
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="claim 저장소"):
-        pipeline_authorize("TQQQ", "missing", RUN)
-
-
-def test_authorized_first_initialization_consumes_claim_before_order(boot):
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    assert _authorize() is True
-    claim = boot["store"].read(f"v2-kiwoom-demo/{boot['fp']}/TQQQ")
-    assert claim["run_id"] == RUN and claim["grant_id"] == "g-1"
-
-
-@pytest.mark.parametrize("unavailable", ["corrupt", "", None, "other"])
-def test_corrupt_or_unknown_state_is_never_auto_initialized(boot, unavailable):
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="자동 초기화 대상"):
-        _authorize(unavailable=unavailable)
-
-
-@pytest.mark.parametrize(
-    "override,msg",
-    [
-        ({"namespace": "v3-kiwoom-demo"}, "namespace"),
-        ({"account_id": "hmac-sha256:other"}, "계좌 지문"),
-        ({"symbols": ["SOXL"]}, "TQQQ"),
-        ({"expires_at_utc": "2020-01-01T00:00:00+00:00"}, "만료"),
-        ({"expires_at_utc": "2999-01-01T00:00:00"}, "만료 시각"),
-        ({"grant_id": ""}, "만료"),
-    ],
-)
-def test_grant_binding_checks(boot, override, msg):
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"], **override))
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match=msg):
-        _authorize()
-
-
-def test_tampered_or_malformed_grant_rejected(boot):
-    good = json.loads(_grant(boot["fp"]))
-    good["payload"]["symbols"] = ["TQQQ", "SOXL", "XYZ"]
-    boot["mp"].setenv("BOOTSTRAP_GRANT", json.dumps(good))
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="서명"):
-        _authorize("XYZ")
-    boot["mp"].setenv("BOOTSTRAP_GRANT", "not-json")
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="형식"):
-        _authorize()
-    # 비밀값 교체 후에는 이전 grant 무효
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    boot["mp"].setenv("ACCOUNT_FINGERPRINT_SECRET", "rotated")
-    with pytest.raises(state_bootstrap.BootstrapBlocked):
-        _authorize()
-
-
-def test_same_run_reentry_after_consumed_claim_fails_closed(boot):
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    assert _authorize() is True  # claim 후 첫 주문 전/후 크래시했다고 가정
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="재진입하지"):
-        _authorize()  # 같은 run_id·같은 grant 라도 재진입 금지 (수동 복구)
-
-
-def test_preflight_check_does_not_consume_claim(boot):
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    pipeline._authorize_namespaced_bootstrap("TQQQ", "missing", consume=False)
-    assert boot["store"].read(f"v2-kiwoom-demo/{boot['fp']}/TQQQ") is None
-    pipeline._authorize_namespaced_bootstrap("TQQQ", "missing")  # 실제 소모 1회
-    with pytest.raises(state_bootstrap.BootstrapBlocked):
-        pipeline._authorize_namespaced_bootstrap("TQQQ", "missing", consume=False)
-
-
-def test_thread_model_concurrent_same_run_has_single_winner(boot):  # 스레드 모델 — 실제 프로세스 테스트는 subprocess 버전
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    results, barrier = [], threading.Barrier(6)
-
-    def worker():
-        barrier.wait()
-        try:
-            results.append(pipeline_authorize("TQQQ", "missing", RUN))
-        except state_bootstrap.BootstrapBlocked:
-            results.append(None)
-
-    ts = [threading.Thread(target=worker) for _ in range(6)]
-    [t.start() for t in ts]
-    [t.join() for t in ts]
-    assert results.count(True) == 1 and results.count(None) == 5
-
-
-def test_nhplug_demo_is_not_gated_by_bootstrap(monkeypatch):
-    state_bootstrap.set_claim_store(None)
-    monkeypatch.delenv("BOOTSTRAP_GRANT", raising=False)
-    monkeypatch.setattr(config, "BROKER", "nhplug")
-    monkeypatch.setattr(config, "BROKER_MODE", "demo")
-    monkeypatch.setattr(config, "NHPLUG_STATE_EPOCH", "2")
-    assert not state_bootstrap.is_gated("nhplug", "demo")
-    assert pipeline._authorize_namespaced_bootstrap("TQQQ", "missing") is None
-    assert pipeline._authorize_namespaced_bootstrap("TQQQ", "corrupt") is None
-    assert state_bootstrap.authorize_first_initialization(
-        "TQQQ", "missing", broker="nhplug", broker_mode="demo", account_id="", run_id=""
-    ) is True
-
-
-def test_lost_cache_after_claim_does_not_reinitialize_in_new_run(boot):
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    assert _authorize() is True
-    # 캐시 유실(state 없음) 후 다른 run — 같은 grant 로도, 새 grant 로도 재초기화 불가
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="이미 소모"):
-        _authorize(run="1002")
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"], grant_id="g-2"))
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="이미 소모"):
-        _authorize(run="1002")
-    with pytest.raises(state_bootstrap.BootstrapBlocked, match="이미 소모"):
-        _authorize(run=RUN)  # 같은 run 이라도 거부
-
-
-def test_claims_are_per_symbol_and_per_namespace(boot):
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    assert _authorize("TQQQ") is True
-    assert _authorize("SOXL") is True
-    # 다른 epoch 네임스페이스는 별도 claim (grant 도 새로 필요)
-    _activate(boot["mp"], "acct-A", epoch="3")
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"], namespace="v3-kiwoom-demo"))
-    assert pipeline_authorize("TQQQ", "missing", "2001") is True
-
-
-def test_thread_model_concurrent_initialization_has_single_winner(boot):  # 스레드 모델 — 프로세스/크래시 내구성 증거 아님
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    results, barrier = [], threading.Barrier(8)
-
-    def worker(i):
-        barrier.wait()
-        try:
-            results.append(("ok", pipeline_authorize("TQQQ", "missing", f"run-{i}")))
-        except state_bootstrap.BootstrapBlocked:
-            results.append(("blocked", None))
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
-    [t.start() for t in threads]
-    [t.join() for t in threads]
-    assert sum(1 for r in results if r[0] == "ok") == 1
-    assert sum(1 for r in results if r[0] == "blocked") == 7
-
-
-def test_unreadable_claim_fails_closed(boot):
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    assert _authorize() is True
-    for p in (Path(boot["store"].directory)).glob("*.claim.json"):
-        p.write_text("{corrupt", encoding="utf-8")
-    with pytest.raises(state_bootstrap.BootstrapBlocked):
-        _authorize()
+# ── 5. 자동 부트스트랩 제거 (수동 전환으로 대체) ─────────────────────
+def test_kiwoom_demo_has_no_automatic_bootstrap_hook(monkeypatch):
+    _activate(monkeypatch)
+    for reason in ("missing", "symbol_missing", "corrupt"):
+        with pytest.raises(RuntimeError, match="수동 전환"):
+            pipeline._authorize_namespaced_bootstrap("TQQQ", reason)
+        with pytest.raises(RuntimeError, match="수동 전환"):
+            pipeline._authorize_namespaced_bootstrap("TQQQ", reason, consume=False)
+    assert not (ROOT / "src" / "state_bootstrap.py").exists()
 
 
 def test_non_namespaced_brokers_keep_existing_bootstrap_rule(monkeypatch):
-    state_bootstrap.set_claim_store(None)
-    for broker, mode in (("kis", "demo"), ("kiwoom", "real"), ("meritz", "real"), ("nhplug", "real")):
+    for broker, mode in (("kis", "demo"), ("kiwoom", "real"), ("meritz", "real"), ("nhplug", "real"), ("nhplug", "demo")):
         monkeypatch.setattr(config, "BROKER", broker)
         monkeypatch.setattr(config, "BROKER_MODE", mode)
         assert pipeline._authorize_namespaced_bootstrap("TQQQ", "missing") is None
-    assert state_bootstrap.authorize_first_initialization(
-        "TQQQ", "missing", broker="kis", broker_mode="demo", account_id="", run_id=""
-    ) is True
-
-
-def test_pipeline_bootstrap_hook_blocks_without_grant(boot):
-    boot["mp"].delenv("BOOTSTRAP_GRANT", raising=False)
-    with pytest.raises(state_bootstrap.BootstrapBlocked):
-        pipeline._authorize_namespaced_bootstrap("TQQQ", "missing")
-    boot["mp"].setenv("BOOTSTRAP_GRANT", _grant(boot["fp"]))
-    pipeline._authorize_namespaced_bootstrap("TQQQ", "missing")
 
 
 # ── 6. 전략/안전 임계값 불변 ────────────────────────────────────────

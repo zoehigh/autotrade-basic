@@ -41,6 +41,27 @@ def _current_account_guard():
     return account_namespace.current_account_guard()
 
 
+class KiwoomStateRefused(RuntimeError):
+    """Kiwoom Demo 정기 경로는 state 를 만들지 않습니다 — 없음/손상/종목 누락은 즉시 거부."""
+
+
+def _is_kiwoom_demo():
+    broker, broker_mode = _namespace_context()
+    return (broker.strip().lower(), broker_mode.strip().lower()) == ("kiwoom", "demo")
+
+
+def _refuse_kiwoom_unavailable(symbol, reason):
+    """Kiwoom Demo 는 DRY/LIVE/PREVIEW/APPROVE/EXECUTE 어디서도 기본 T=0 state 를 만들지 않습니다.
+
+    새 state 는 수동 전환 절차(docs/kiwoom-demo-manual-transition.md)로만 설치됩니다.
+    """
+    if _is_kiwoom_demo():
+        raise KiwoomStateRefused(
+            f"[Kiwoom Demo] {symbol} state 를 사용할 수 없습니다({reason}) — 정기 경로는 state 를 "
+            "만들지 않습니다. 수동 전환 절차(docs/kiwoom-demo-manual-transition.md)가 필요합니다"
+        )
+
+
 def _guard_errors(record, symbol=""):
     """state 레코드의 계좌 가드를 현재 실행과 대조한 문제 목록.
 
@@ -152,6 +173,7 @@ def load_state(symbol):
     account_guard = _current_account_guard()
 
     if not os.path.exists(_STATE_FILE):
+        _refuse_kiwoom_unavailable(symbol, "missing")
         print(f"[상태] {symbol} 상태 파일 없음 → T=0으로 시작합니다")
         return {
             "T": 0.0,
@@ -180,6 +202,7 @@ def load_state(symbol):
         with open(_STATE_FILE, "r", encoding="utf-8") as f:
             all_states = json.load(f)
     except (json.JSONDecodeError, OSError) as e:
+        _refuse_kiwoom_unavailable(symbol, "corrupt")
         print(f"[상태] {symbol} 상태 파일 읽기 실패 ({e}) → T=0으로 시작합니다")
         return {
             "T": 0.0,
@@ -193,7 +216,10 @@ def load_state(symbol):
             "_state_unavailable": "corrupt",
         }
 
+    if not isinstance(all_states, dict):
+        _refuse_kiwoom_unavailable(symbol, "corrupt")
     if symbol not in all_states:
+        _refuse_kiwoom_unavailable(symbol, "symbol_missing")
         print(f"[상태] {symbol} 상태 기록 없음 → T=0으로 시작합니다")
         return {
             "T": 0.0,
@@ -376,11 +402,32 @@ def _state_record(state_dict):
     return record
 
 
+def _assert_kiwoom_no_mint(all_states):
+    """Kiwoom Demo: 기존 state 파일/종목이 없으면 저장으로 새로 만들지 않습니다 (state mint 금지)."""
+    if not _is_kiwoom_demo():
+        return
+    if not os.path.exists(_STATE_FILE):
+        raise KiwoomStateRefused("[Kiwoom Demo] state 파일이 없어 저장으로 새로 만들 수 없습니다")
+    try:
+        with open(_STATE_FILE, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        raise KiwoomStateRefused(f"[Kiwoom Demo] 기존 state 를 읽을 수 없어 저장을 거부합니다: {e}") from e
+    if not isinstance(existing, dict):
+        raise KiwoomStateRefused("[Kiwoom Demo] 기존 state 형식 오류로 저장을 거부합니다")
+    new_symbols = sorted(set(all_states) - set(existing))
+    if new_symbols:
+        raise KiwoomStateRefused(
+            f"[Kiwoom Demo] 기존 state 에 없는 종목은 저장으로 만들 수 없습니다: {new_symbols}"
+        )
+
+
 def _write_all_states_atomic(all_states):
     """임시 파일에 쓰고 fsync 한 뒤 `os.replace` 로 교체합니다 (실패 시 원본 파일은 그대로)."""
     # 저장 직전에 파일 전체의 계좌/네임스페이스를 검증합니다 — 다른 계좌 레코드가
     # 남아 있는 파일을 이번 계좌 상태로 덮어쓰는 사고를 막습니다 (NHPlug Demo 한정).
     _assert_save_namespace(all_states)
+    _assert_kiwoom_no_mint(all_states)
     state_dir = os.path.dirname(_STATE_FILE)
     fd, temp_path = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=state_dir)
     try:
