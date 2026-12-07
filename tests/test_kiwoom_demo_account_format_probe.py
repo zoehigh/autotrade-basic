@@ -20,7 +20,7 @@ SCRIPT = ROOT / "ops" / "kiwoom_demo_account_format_probe.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "kiwoom_demo_account_format_probe.yml"
 KEY, SECRET, TOKEN = "APPKEY-SENTINEL", "APPSECRET-SENTINEL", "TOKEN-SENTINEL"
 BASE, ACCT = "01234567", "0123456789"
-ENV = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main", "KIWOOM_APP_KEY": KEY,
+ENV = {"KIWOOM_PROBE_MODE": "account", "GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main", "KIWOOM_APP_KEY": KEY,
        "KIWOOM_APP_SECRET": SECRET, "KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE": BASE}
 
 
@@ -211,28 +211,205 @@ def test_script_imports_only_safe_modules():
             mods |= {a.name.split(".")[0] for a in n.names}
         elif isinstance(n, ast.ImportFrom):
             mods.add((n.module or "").split(".")[0])
-    assert mods <= {"hmac", "json", "os", "sys", "pathlib", "kiwoom_demo_account_audit"}
+    assert mods <= {"hmac", "json", "os", "sys", "urllib", "pathlib", "kiwoom_demo_account_audit"}
     text = SCRIPT.read_text()
-    assert "open(" not in text and "write" not in text
+    assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "open"
+                   for n in ast.walk(tree))               # 파일 open 금지 (urllib opener.open 은 전송용)
+    assert "write" not in text
 
 
 def test_workflow_hardening():
     text = WORKFLOW.read_text()
     wf = yaml.safe_load(text)
     on = wf.get("on", wf.get(True))
-    assert on == {"workflow_dispatch": None}
+    assert on == {"workflow_dispatch": {"inputs": {"mode": {
+        "description": on["workflow_dispatch"]["inputs"]["mode"]["description"],
+        "type": "choice", "options": ["token_only", "account"], "default": "token_only"}}}}
     assert wf["permissions"] == {"contents": "read"}
     assert wf["concurrency"]["cancel-in-progress"] is False
     job = wf["jobs"]["probe"]
     assert job["if"] == "github.ref == 'refs/heads/main'" and job["timeout-minutes"] <= 10
     steps = job["steps"]
     assert next(s for s in steps if "checkout" in s.get("uses", ""))["with"] == {"persist-credentials": False}
-    run_step = steps[-1]
-    assert run_step["if"] == "github.ref == 'refs/heads/main'"
-    assert set(run_step["env"]) == {"KIWOOM_APP_KEY", "KIWOOM_APP_SECRET",
-                                    "KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE"}
-    assert "inputs." not in text and "upload-artifact" not in text and "cache" not in text
-    assert "python3 -I ops/kiwoom_demo_account_format_probe.py" in run_step["run"]
+    tok, acct = steps[-2], steps[-1]
+    assert tok["if"] == "github.ref == 'refs/heads/main' && inputs.mode == 'token_only'"
+    assert acct["if"] == "github.ref == 'refs/heads/main' && inputs.mode == 'account'"
+    # token_only step 에는 계좌 Secret 이 주입되지 않는다
+    assert set(tok["env"]) == {"KIWOOM_PROBE_MODE", "KIWOOM_APP_KEY", "KIWOOM_APP_SECRET"}
+    assert set(acct["env"]) == {"KIWOOM_PROBE_MODE", "KIWOOM_APP_KEY", "KIWOOM_APP_SECRET",
+                                "KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE"}
+    assert "inputs." not in tok["run"] + acct["run"]       # 입력은 shell 에 보간하지 않음
+    assert "upload-artifact" not in text and "cache" not in text
+    for st in (tok, acct):
+        assert "python3 -I ops/kiwoom_demo_account_format_probe.py" in st["run"]
+
+
+TOKEN_ENV = {k: v for k, v in ENV.items()
+             if k not in ("KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE", "KIWOOM_PROBE_MODE")}
+
+
+def test_token_only_default_one_call_no_account_secret(capsys):
+    f = Fake()
+    rc, out = run(f, TOKEN_ENV, capsys)          # 모드 미지정 = token_only, 계좌 Secret 없음
+    assert rc == 0 and len(f.calls) == 1 and f.calls[0][0] == probe.TOKEN_URL
+    assert out.strip() == "TOKEN_ONLY_OK stage=token http_status=200 return_code=0"
+    for secret in (KEY, SECRET, TOKEN):
+        assert secret not in out
+
+
+def test_explicit_token_only_ignores_account_base(capsys):
+    f = Fake()
+    rc, out = run(f, dict(ENV, KIWOOM_PROBE_MODE="token_only", KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE="bad"), capsys)
+    assert rc == 0 and len(f.calls) == 1 and "TOKEN_ONLY_OK" in out
+
+
+def test_invalid_mode_before_network(capsys):
+    f = Fake()
+    rc, out = run(f, dict(ENV, KIWOOM_PROBE_MODE="both"), capsys)
+    assert rc == 1 and f.calls == [] and "mode_invalid" in out
+
+
+def test_token_only_missing_credentials_no_call(capsys):
+    f = Fake()
+    rc, out = run(f, {k: v for k, v in TOKEN_ENV.items() if k != "KIWOOM_APP_SECRET"}, capsys)
+    assert rc == 1 and f.calls == [] and "credentials_missing" in out
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 500])
+def test_token_only_http_error_reports_status_and_code(status, capsys):
+    calls = []
+
+    def transport(url, headers, body, timeout):
+        calls.append(url)
+        return status, {}, json.dumps({"return_code": 3, "return_msg": "MSG-SENTINEL"}).encode()
+    rc, out = run(transport, TOKEN_ENV, capsys)
+    assert rc == 1 and len(calls) == 1
+    assert out.strip() == f"FORMAT_PROBE_FAILED reason=http_status_{status} stage=token http_status={status} return_code=3"
+    assert "MSG-SENTINEL" not in out
+
+
+@pytest.mark.parametrize("body,expect", [
+    (b"", "none"), (b"not json", "none"), (b"[1]", "none"), (b'{"return_code": true}', "none"),
+    (b'{"return_code": "3"}', "none"), (b'{"return_code": 3.0}', "none"),
+    (b'{"return_code": 1000000}', "none"), (b'{"return_code": -1000000}', "none"),
+    (b'{"return_code": -7}', "-7"),
+    (b'{"return_code": 3, "x": "' + b"a" * 5000 + b'"}', "none"),   # 크기 상한 초과
+])
+def test_return_code_bounded_strict(body, expect, capsys):
+    rc, out = run(lambda u, h, b, t: (500, {}, body), TOKEN_ENV, capsys)
+    assert rc == 1 and f"return_code={expect}" in out and "http_status=500" in out
+
+
+def test_token_only_api_error_200(capsys):
+    f = Fake(token={"return_code": 8, "return_msg": "MSG-SENTINEL", "token": TOKEN})
+    rc, out = run(f, TOKEN_ENV, capsys)
+    assert rc == 1 and len(f.calls) == 1
+    assert out.strip() == "FORMAT_PROBE_FAILED reason=auth_failed stage=token http_status=200 return_code=8"
+    assert "MSG-SENTINEL" not in out and TOKEN not in out
+
+
+def test_token_only_no_retry_on_transport_exception(capsys):
+    calls = []
+
+    def boom(url, headers, body, timeout):
+        calls.append(url)
+        raise RuntimeError(f"{KEY} {SECRET} {TOKEN} RAW-EXC-SENTINEL")
+    rc, out = run(boom, TOKEN_ENV, capsys)
+    assert rc == 1 and len(calls) == 1
+    assert "stage=token http_status=none return_code=none" in out
+    for s in (KEY, SECRET, TOKEN, "RAW-EXC-SENTINEL"):
+        assert s not in out
+
+
+def test_account_mode_failure_stage_ka00001(capsys):
+    f = Fake(ka={"return_code": 5, "return_msg": "MSG-SENTINEL", "acctNo": ACCT})
+    rc, out = run(f, capsys=capsys)
+    assert rc == 1 and len(f.calls) == 2
+    assert out.strip() == "FORMAT_PROBE_FAILED reason=api_error stage=ka00001 http_status=200 return_code=5"
+    assert ACCT not in out and "MSG-SENTINEL" not in out
+
+
+def test_bounded_transport_reads_limited_body(monkeypatch):
+    import io
+    import urllib.error
+
+    class Resp(io.BytesIO):
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class Opener:
+        def __init__(self, resp):
+            self.resp = resp
+
+        def open(self, req, timeout=None):
+            if isinstance(self.resp, Exception):
+                raise self.resp
+            return self.resp
+
+    class Big(io.BytesIO):
+        pos_at_close = None
+
+        def close(self):
+            self.pos_at_close = self.tell()
+            super().close()
+
+    big = Big(b"x" * (probe.MAX_BODY_BYTES * 3))
+    err = urllib.error.HTTPError("u", 401, "m", {}, big)
+    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener(err))
+    assert probe.bounded_transport("https://x", {}, b"", 1) == (401, {}, b"")
+    assert big.pos_at_close <= probe.MAX_BODY_BYTES + 1          # 상한 + 1바이트까지만 읽음
+    small = urllib.error.HTTPError("u", 400, "m", {}, io.BytesIO(b'{"return_code": 2}'))
+    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener(small))
+    assert probe.bounded_transport("https://x", {}, b"", 1) == (400, {}, b'{"return_code": 2}')
+
+
+@pytest.mark.parametrize("mode,fail_at,stage,code", [
+    ("token_only", 0, "token", 7), ("account", 0, "token", 7), ("account", 1, "ka00001", 9)])
+def test_default_transport_http_error_diagnostics(monkeypatch, capsys, mode, fail_at, stage, code):
+    import io
+    import urllib.error
+    opened, closed = [], []
+
+    class Body(io.BytesIO):
+        def close(self):
+            closed.append(1)
+            super().close()
+
+    class Opener:
+        def open(self, req, timeout=None):
+            opened.append(req.full_url)
+            if len(opened) - 1 == fail_at:
+                body = json.dumps({"return_code": code, "return_msg": "MSG-SENTINEL", "token": TOKEN}).encode()
+                raise urllib.error.HTTPError(req.full_url, 400, "RAW-REASON", {}, Body(body))
+            return _Ok()
+
+    class _Ok:
+        status = 200
+
+        def read(self, n=-1):
+            return json.dumps({"return_code": 0, "token": TOKEN}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener())
+    rc = probe.main(env={**ENV, "KIWOOM_PROBE_MODE": mode})
+    out = capsys.readouterr().out
+    assert rc == 1 and len(opened) == fail_at + 1             # 재시도 없음
+    assert out.strip() == (f"FORMAT_PROBE_FAILED reason=http_status_400 stage={stage} "
+                           f"http_status=400 return_code={code}")
+    assert closed                                              # HTTPError 응답 닫음
+    for s in (KEY, SECRET, TOKEN, ACCT, "MSG-SENTINEL", "RAW-REASON"):
+        assert s not in out
 
 
 def test_existing_audit_unchanged():
