@@ -1,0 +1,49 @@
+# Kiwoom Demo 계좌번호 형식 프로브 — 수동 dispatch 전용 (입력 없음)
+#
+# 모의 토큰 1회 + ka00001 1회만 호출합니다. 주문·state·캐시·artifact·텔레그램 접근 없음.
+# 출력은 길이/숫자 여부/끝 2자리/앞 8자리 일치 여부뿐입니다 (docs/kiwoom-demo-account-format-probe.md).
+name: Kiwoom Demo account format probe
+
+on:
+  workflow_dispatch:
+
+env:
+  OPERATIONAL_REF: refs/heads/main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kiwoom-demo-account-format-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: kiwoom-demo
+    timeout-minutes: 5
+    steps:
+      - name: 운영 ref 확인 (비밀값 사용 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF})"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 형식 프로브
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          KIWOOM_APP_KEY: ${{ secrets.KIWOOM_APP_KEY }}
+          KIWOOM_APP_SECRET: ${{ secrets.KIWOOM_APP_SECRET }}
+          KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE: ${{ secrets.KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE }}
+        run: |
+          set -euo pipefail
+          python3 -I ops/kiwoom_demo_account_format_probe.py
