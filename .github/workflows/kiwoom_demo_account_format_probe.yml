@@ -1,11 +1,17 @@
 # Kiwoom Demo 계좌번호 형식 프로브 — 수동 dispatch 전용 (입력 없음)
 #
-# 모의 토큰 1회 + ka00001 1회만 호출합니다. 주문·state·캐시·artifact·텔레그램 접근 없음.
+# mode=token_only(기본): 모의 토큰 최대 1회 후 종료, 계좌 Secret 미사용. mode=account: 모의 토큰 1회 + ka00001 1회. 주문·state·캐시·artifact·텔레그램 접근 없음.
 # 출력은 길이/숫자 여부/끝 2자리/앞 8자리 일치 여부뿐입니다 (docs/kiwoom-demo-account-format-probe.md).
 name: Kiwoom Demo account format probe
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "token_only = 토큰 1회만 (기본), account = 토큰 + ka00001"
+        type: choice
+        options: [token_only, account]
+        default: token_only
 
 env:
   OPERATIONAL_REF: refs/heads/main
@@ -37,10 +43,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 형식 프로브
-        if: github.ref == 'refs/heads/main'
+      - name: 토큰 프로브 (token_only)
+        if: github.ref == 'refs/heads/main' && inputs.mode == 'token_only'
         shell: bash
         env:
+          KIWOOM_PROBE_MODE: token_only
+          KIWOOM_APP_KEY: ${{ secrets.KIWOOM_APP_KEY }}
+          KIWOOM_APP_SECRET: ${{ secrets.KIWOOM_APP_SECRET }}
+        run: |
+          set -euo pipefail
+          python3 -I ops/kiwoom_demo_account_format_probe.py
+
+      - name: 형식 프로브 (account)
+        if: github.ref == 'refs/heads/main' && inputs.mode == 'account'
+        shell: bash
+        env:
+          KIWOOM_PROBE_MODE: account
           KIWOOM_APP_KEY: ${{ secrets.KIWOOM_APP_KEY }}
           KIWOOM_APP_SECRET: ${{ secrets.KIWOOM_APP_SECRET }}
           KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE: ${{ secrets.KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE }}

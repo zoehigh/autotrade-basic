@@ -2,7 +2,15 @@
 
 최소 범위의 수동 dispatch 프로브입니다 (`kiwoom_demo_account_format_probe.yml`, main 전용, 입력 없음).
 
-## 동작
+## 모드 (workflow 입력 `mode`)
+- `token_only`(기본): 모의 토큰 발급 **최대 1회** 후 종료. ka00001·계좌 Secret(`KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE`) 미사용
+  (해당 step env 에 주입하지 않음). 출력은 `TOKEN_ONLY_OK` / 실패 시 `FORMAT_PROBE_FAILED reason=… stage=token http_status=… return_code=…` 뿐입니다.
+- `account`: 아래 기존 동작 그대로 (토큰 1회 + ka00001 1회). 실패 진단에 `stage=token|ka00001` 이 붙을 수 있습니다.
+- 진단은 단계, HTTP 상태, 엄격 검증한 return_code(정수, bool 제외, 절대값 ≤ 999999, 아니면 `none`)만 냅니다.
+  오류 본문은 4096바이트까지만 읽어 `return_code` 만 추출하며, 원문·`return_msg`·예외·토큰·자격증명은 출력하지 않습니다.
+- 재시도·실전 폴백 없음. 실패해도 재호출하지 않습니다.
+
+## 동작 (account 모드)
 - 모의 토큰 URL 1회 → 모의 `/api/dostk/acnt` `ka00001` 1회. 재시도·실전 폴백·리다이렉트·다른 TR 없음.
   전송 계층은 2단계 상태기계 허용목록으로 감싸 이 두 호출 외에는 네트워크 전에 차단합니다.
 - `return_code` 는 정수 0 이어야 하고, `acctNo` 는 ASCII 숫자 정확히 10자리 문자열이어야 합니다 (정규화·패딩 없음).
