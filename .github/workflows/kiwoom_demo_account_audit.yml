@@ -1,0 +1,63 @@
+# Kiwoom Demo 읽기 전용 계좌 감사 — 수동 dispatch 전용
+#
+# 토큰 + ka00001/ust21070/ust21110/ust21150/ust21050 조회만 호출합니다 (모의 도메인 고정).
+# 주문·취소·state·캐시·원장·텔레그램 접근 없음. 출력은 집계 개수와 고정 코드뿐입니다.
+# 계좌 소유는 Environment Secret KIWOOM_AUDIT_EXPECTED_ACCOUNT(사용자가 화면 확인 후 등록)와
+# ka00001 acctNo 를 메모리에서 상수시간 비교하며, 불일치면 이후 TR 을 호출하지 않습니다.
+# 초기화 적합성은 자동 통과시키지 않고 HOLD 입니다 (docs/kiwoom-demo-account-audit.md).
+name: Kiwoom Demo account audit (read-only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "조회 시작일 (YYYYMMDD 또는 YYYY-MM-DD, 필수)"
+        required: true
+        type: string
+      end_date:
+        description: "조회 종료일 (YYYYMMDD 또는 YYYY-MM-DD, 필수, 최대 31일)"
+        required: true
+        type: string
+
+env:
+  OPERATIONAL_REF: refs/heads/main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kiwoom-demo-account-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    # job 수준 가드: main 이 아니면 Environment·비밀값 접근 전에 job 자체가 실행되지 않음
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: kiwoom-demo
+    timeout-minutes: 15
+    steps:
+      - name: 운영 ref 확인 (비밀값 사용 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF})"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 읽기 전용 감사
+        shell: bash
+        env:
+          KIWOOM_APP_KEY: ${{ secrets.KIWOOM_APP_KEY }}
+          KIWOOM_APP_SECRET: ${{ secrets.KIWOOM_APP_SECRET }}
+          KIWOOM_AUDIT_EXPECTED_ACCOUNT: ${{ secrets.KIWOOM_AUDIT_EXPECTED_ACCOUNT }}
+          IN_START: ${{ inputs.start_date }}
+          IN_END: ${{ inputs.end_date }}
+        run: |
+          set -euo pipefail
+          python3 -I ops/kiwoom_demo_account_audit.py "$IN_START" "$IN_END"
