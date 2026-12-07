@@ -93,6 +93,8 @@ def bounded_transport(url, headers, body, timeout):
             return e.code, {}, read_bounded(e)
         except Exception:
             return e.code, {}, b""
+        finally:
+            e.close()
 
 
 def _safe_return_code(raw):
@@ -170,8 +172,8 @@ def main(env=None, transport=None) -> int:
     if mode not in (MODE_TOKEN_ONLY, MODE_ACCOUNT):
         print("FORMAT_PROBE_FAILED reason=mode_invalid")
         return 1
-    if transport is None:   # token_only 는 오류 본문의 return_code 확인용 제한 전송, account 는 기존 전송 유지
-        transport = bounded_transport if mode == MODE_TOKEN_ONLY else audit.default_transport
+    if transport is None:   # 두 모드 모두 오류 본문 return_code 확인용 제한 전송 사용 (audit 원본은 변경하지 않음)
+        transport = bounded_transport
     rec = Recorder(transport)
     key, secret = env.get("KIWOOM_APP_KEY", ""), env.get("KIWOOM_APP_SECRET", "")
     try:

@@ -352,14 +352,64 @@ def test_bounded_transport_reads_limited_body(monkeypatch):
                 raise self.resp
             return self.resp
 
-    big = io.BytesIO(b"x" * (probe.MAX_BODY_BYTES * 3))
+    class Big(io.BytesIO):
+        pos_at_close = None
+
+        def close(self):
+            self.pos_at_close = self.tell()
+            super().close()
+
+    big = Big(b"x" * (probe.MAX_BODY_BYTES * 3))
     err = urllib.error.HTTPError("u", 401, "m", {}, big)
     monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener(err))
     assert probe.bounded_transport("https://x", {}, b"", 1) == (401, {}, b"")
-    assert big.tell() <= probe.MAX_BODY_BYTES + 1            # 상한 + 1바이트까지만 읽음
+    assert big.pos_at_close <= probe.MAX_BODY_BYTES + 1          # 상한 + 1바이트까지만 읽음
     small = urllib.error.HTTPError("u", 400, "m", {}, io.BytesIO(b'{"return_code": 2}'))
     monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener(small))
     assert probe.bounded_transport("https://x", {}, b"", 1) == (400, {}, b'{"return_code": 2}')
+
+
+@pytest.mark.parametrize("mode,fail_at,stage,code", [
+    ("token_only", 0, "token", 7), ("account", 0, "token", 7), ("account", 1, "ka00001", 9)])
+def test_default_transport_http_error_diagnostics(monkeypatch, capsys, mode, fail_at, stage, code):
+    import io
+    import urllib.error
+    opened, closed = [], []
+
+    class Body(io.BytesIO):
+        def close(self):
+            closed.append(1)
+            super().close()
+
+    class Opener:
+        def open(self, req, timeout=None):
+            opened.append(req.full_url)
+            if len(opened) - 1 == fail_at:
+                body = json.dumps({"return_code": code, "return_msg": "MSG-SENTINEL", "token": TOKEN}).encode()
+                raise urllib.error.HTTPError(req.full_url, 400, "RAW-REASON", {}, Body(body))
+            return _Ok()
+
+    class _Ok:
+        status = 200
+
+        def read(self, n=-1):
+            return json.dumps({"return_code": 0, "token": TOKEN}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener())
+    rc = probe.main(env={**ENV, "KIWOOM_PROBE_MODE": mode})
+    out = capsys.readouterr().out
+    assert rc == 1 and len(opened) == fail_at + 1             # 재시도 없음
+    assert out.strip() == (f"FORMAT_PROBE_FAILED reason=http_status_400 stage={stage} "
+                           f"http_status=400 return_code={code}")
+    assert closed                                              # HTTPError 응답 닫음
+    for s in (KEY, SECRET, TOKEN, ACCT, "MSG-SENTINEL", "RAW-REASON"):
+        assert s not in out
 
 
 def test_existing_audit_unchanged():
