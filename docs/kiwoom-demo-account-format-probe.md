@@ -16,7 +16,7 @@
 ## 동작 (account 모드)
 - 모의 토큰 URL 1회 → 모의 `/api/dostk/acnt` `ka00001` 1회. 재시도·실전 폴백·리다이렉트·다른 TR 없음.
   토큰은 래퍼가 고정 URL 1회만 허용하고, ka00001 은 감사 모듈의 공용 조회 경로(운영 `KiwoomSession.request_with_tr` + 좁은 범위 requests 세션, `urllib` 없음)로 `api-id=ka00001` 1회만 통과시키며 그 밖의 호출은 네트워크 전에 차단합니다.
-  토큰 전송 시작 후 최소 1.1초 뒤에 ka00001 을 전송합니다(`token_only` 는 토큰 1회뿐이라 대기 없음).
+  토큰 응답 완료 후 최소 1.1초 뒤에 ka00001 을 전송합니다(`token_only` 는 토큰 1회뿐이라 대기 없음).
 - `return_code` 는 정수 0 이어야 하고, `acctNo` 는 ASCII 숫자 정확히 10자리 문자열이어야 합니다 (정규화·패딩 없음).
 - 실제 앞 8자리와 기대값을 메모리에서 `hmac.compare_digest` 로 비교합니다.
 - 성공 출력은 JSON 한 줄뿐: `length`, `numeric`, `suffix2`, `prefix_match`.

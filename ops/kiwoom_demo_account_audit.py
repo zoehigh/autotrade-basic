@@ -3,7 +3,7 @@
 호출: 토큰 발급 + 허용 목록의 조회 TR 5개(ka00001 ust21070 ust21110 ust21150 ust21050)뿐입니다.
 조회 TR 은 운영과 같은 src/broker/kiwoom/session.py KiwoomSession.request_with_tr 로만 보냅니다(별도 HTTP 클라이언트·urllib 없음).
 그 세션의 requests.Session 만 리다이렉트 후속 요청을 만들지 않는 좁은 범위 세션으로 바꿔(재시도 없음·환경 프록시 없음·응답 스트리밍 상한)
-토큰 발급 시작부터 첫 조회, 이후 모든 조회·페이지·TR 사이에 최소 MIN_INTERVAL(1.1초) 간격을 둡니다(Pacer, 시계/sleep 주입 가능).
+토큰 응답 완료 후 첫 조회, 이후 모든 조회·페이지·TR 사이에 최소 MIN_INTERVAL(1.1초) 간격을 둡니다(Pacer, 시계/sleep 주입 가능).
 토큰 발급은 운영 코드와 같은 src/broker/kiwoom/auth.py get_access_token 을 그대로 호출합니다(중복 구현 없음).
 그 호출 동안만 auth 모듈의 requests 를 좁은 범위의 Session 래퍼로 바꿔(리다이렉트 금지·재시도 없음·고정 모의 URL 1회·응답 4096바이트 상한)
 진단(HTTP 상태·안전한 숫자 return_code)을 기록하고, 모든 종료 경로에서 원복하며 메모리 토큰 캐시를 호출 전후에 비웁니다.
@@ -56,7 +56,7 @@ HTTP_TIMEOUT = 15
 MAX_BODY_BYTES = 4096     # 오류/토큰 응답 본문 상한 (초과 시 파싱하지 않음)
 MAX_QUERY_BYTES = 1048576  # 조회 성공(200) 응답 본문 상한 (초과 시 고정 코드로 실패)
 MAX_RETURN_CODE = 999999  # 출력 허용 return_code 절대값 상한
-MIN_INTERVAL = 1.1        # 모의 계좌 1회/초 — 전송 시작 간 최소 간격(토큰→첫 조회, 모든 조회·페이지·TR 사이)
+MIN_INTERVAL = 1.1        # 모의 계좌 1회/초 — 직전 응답 완료 후 다음 전송까지 최소 간격(토큰→첫 조회, 모든 조회·페이지·TR 사이)
 ET = ZoneInfo("America/New_York")
 KST = ZoneInfo("Asia/Seoul")
 
@@ -74,7 +74,8 @@ class AuditError(Exception):
 
 # ── 전송 간격 (시계/sleep 주입 가능) ───────────────────────────────────
 class Pacer:
-    """전송 시작 간 최소 MIN_INTERVAL 초를 보장한다. 토큰·모든 조회가 같은 인스턴스를 공유한다."""
+    """직전 전송의 응답 완료(실패 포함) 시각부터 다음 전송 시작까지 최소 MIN_INTERVAL 초를 보장한다.
+    토큰·모든 조회가 같은 인스턴스를 공유한다. 응답이 느려도 시작 간 간격보다 보수적으로(완료 기준) 대기한다."""
 
     def __init__(self, clock=time.monotonic, sleep=time.sleep):
         self._clock = clock
@@ -86,6 +87,9 @@ class Pacer:
             remaining = MIN_INTERVAL - (self._clock() - self._last)
             if remaining > 0:
                 self._sleep(remaining)
+        self._last = self._clock()    # 응답 완료 전 예외 대비(시작 시각)
+
+    def after_response(self):
         self._last = self._clock()
 
 
@@ -177,6 +181,8 @@ class _TokenRequests:
                 raw = b"" if raw is None else raw     # 상한 초과 → 파싱하지 않음
             finally:
                 resp.close()
+                if self._pacer is not None:
+                    self._pacer.after_response()
         self._diag.status = status if isinstance(status, int) and not isinstance(status, bool) else None
         self._diag.return_code = safe_return_code(raw)
         if status != 200:                             # 3xx(리다이렉트 거부)·4xx·5xx
@@ -254,7 +260,11 @@ class QueryClient:
         if self._pacer is not None:
             self._pacer.before_send()
         try:
-            resp = self._ks.request_with_tr(tr_id, body, self._token, {"cont-yn": cont_yn, "next-key": next_key})
+            try:
+                resp = self._ks.request_with_tr(tr_id, body, self._token, {"cont-yn": cont_yn, "next-key": next_key})
+            finally:
+                if self._pacer is not None:
+                    self._pacer.after_response()     # 헤더 수신 시점도 기록 (예외 시에도)
             try:
                 status = resp.status_code
                 self._diag.status = status if isinstance(status, int) and not isinstance(status, bool) else None
@@ -264,6 +274,8 @@ class QueryClient:
                 resp_headers = {str(k).lower(): v for k, v in resp.headers.items()}
             finally:
                 resp.close()
+                if self._pacer is not None:
+                    self._pacer.after_response()     # 본문 읽기 완료 시점
         except Exception:
             raise AuditError("transport_error") from None
         self._diag.return_code = safe_return_code(raw, limit) if raw is not None else None

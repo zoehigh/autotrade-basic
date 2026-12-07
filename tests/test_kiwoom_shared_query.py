@@ -292,3 +292,20 @@ def test_ops_scripts_have_no_urllib_http_client():
     for name in ("kiwoom_demo_account_audit.py", "kiwoom_demo_account_format_probe.py"):
         text = (ROOT / "ops" / name).read_text()
         assert "import urllib" not in text and "urllib.request" not in text
+
+
+def test_slow_token_response_still_waits_after_token_completion():
+    """토큰 응답이 1.1초 넘게 걸려도 완료 후 최소 1.1초 뒤에 첫 조회를 보낸다 (가짜 시계, 실제 sleep 없음)."""
+    clock, times = Clock(), []
+    base = make_inner(clock, send_times=times)
+
+    def slow(url, headers, body, timeout):
+        out = base(url, headers, body, timeout)
+        clock.now += 2.5 if url.endswith("/oauth2/token") else 0.3     # 응답 지연 시뮬레이션
+        return out
+    run_audit(TokenAdapter(slow), clock)
+    stamps = [t for t, _ in times]
+    # 각 전송의 응답 완료 시각 = 다음 전송 시작 - 대기. 시작 간격이 (지연 + 1.1) 이상이어야 한다.
+    assert stamps[1] - stamps[0] >= 2.5 + 1.1 - 1e-9
+    assert all(b - a >= 0.3 + 1.1 - 1e-9 for a, b in zip(stamps[1:], stamps[2:]))
+    assert clock.slept and all(x > 0 for x in clock.slept)
