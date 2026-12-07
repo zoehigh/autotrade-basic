@@ -4,7 +4,8 @@
 account 호출: 모의 토큰 발급 1회 + ka00001 1회, 그 둘뿐입니다 (재시도·폴백·리다이렉트 없음).
 토큰은 감사 모듈(ops/kiwoom_demo_account_audit.py)의 fetch_token 이 운영 src/broker/kiwoom/auth.py get_access_token 을 호출해 발급합니다
 (별도 토큰 발급 구현 없음, 매 실행 새 프로세스에서 실제 인증, 메모리 캐시 호출 전후 비움).
-ka00001 은 정확한 모의 URL(api-id=ka00001) 1회만 통과시키는 허용목록으로 감쌉니다. 그 밖의 URL·TR·2번째 호출은 네트워크 전에 차단하고, 실패해도 재호출하지 않습니다.
+ka00001 은 감사 모듈의 QueryClient(운영 KiwoomSession.request_with_tr, 좁은 범위 requests 세션)로 1회만 보내며 토큰 발급 시작 후 최소 1.1초 뒤에 전송합니다.
+그 밖의 TR·2번째 호출은 네트워크 전에 차단하고, 실패해도 재호출하지 않습니다. 별도 HTTP 클라이언트(urllib 등)는 없습니다.
 
 출력: 성공 시 JSON(길이, 숫자 여부, 끝 2자리, 앞 8자리 일치 여부)뿐입니다.
 불일치·형식 오류는 끝자리 등 어떤 계좌 문자도 출력하지 않고 고정 코드만 냅니다.
@@ -15,8 +16,7 @@ import hmac
 import json
 import os
 import sys
-import urllib.error
-import urllib.request
+import time
 from pathlib import Path
 
 # python3 -I 는 스크립트 디렉터리를 sys.path 에 넣지 않으므로, 이 파일이 있는 ops/ 만 명시적으로 추가한다.
@@ -29,7 +29,6 @@ import kiwoom_demo_account_audit as audit  # noqa: E402
 OPERATIONAL_REF = "refs/heads/main"
 BASE_LEN = 8
 ACCOUNT_LEN = 10
-ACCOUNT_URL = audit.DEMO_DOMAIN + audit.ALLOWED_TRS["ka00001"]
 MODE_TOKEN_ONLY = "token_only"
 MODE_ACCOUNT = "account"
 MAX_BODY_BYTES = audit.MAX_BODY_BYTES   # 응답 본문 상한 (초과 시 파싱하지 않음)
@@ -53,61 +52,29 @@ def _is_ascii_digits(text, length) -> bool:
 
 
 class SingleAccountCall:
-    """ka00001 전송 허용목록: 정확한 모의 ka00001 URL(api-id=ka00001) 1회만 통과, 그 밖의 URL·TR·2번째 호출은 네트워크 전에 차단.
-    내부 전송 호출 전에 소진하므로 실패·예외 후에도 재호출되지 않는다. (토큰은 audit.fetch_token 이 같은 규칙으로 1회만 허용)"""
+    """ka00001 조회 허용목록: ka00001 1회만 통과, 그 밖의 TR·2번째 호출은 네트워크 전에 차단.
+    내부 호출 전에 소진하므로 실패·예외 후에도 재호출되지 않는다. (토큰은 audit.fetch_token 이 같은 규칙으로 1회만 허용)"""
 
     def __init__(self, inner):
         self._inner = inner
         self._used = False
 
-    def __call__(self, url, headers, body, timeout):
-        allowed = not self._used and url == ACCOUNT_URL and (headers or {}).get("api-id") == "ka00001"
+    def call(self, tr_id, body, cont_yn="N", next_key=""):
+        allowed = not self._used and tr_id == "ka00001"
         self._used = True
         if not allowed:
             raise FormatProbeError("request_not_allowed")
-        return self._inner(url, headers, body, timeout)
-
-
-def bounded_transport(url, headers, body, timeout):
-    """ka00001 POST 1회 (재시도·리다이렉트 없음). 본문은 MAX_BODY_BYTES 까지만 읽고, 초과하면 빈 본문으로 취급한다.
-    HTTP 오류(4xx/5xx)도 본문을 같은 상한으로 읽어 return_code 만 뽑을 수 있게 한다 (원문은 출력하지 않음)."""
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    opener = urllib.request.build_opener(audit._NoRedirect)
-
-    def read_bounded(fp):
-        raw = fp.read(MAX_BODY_BYTES + 1)
-        return raw if len(raw) <= MAX_BODY_BYTES else b""
-
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            return resp.status, {}, read_bounded(resp)
-    except urllib.error.HTTPError as e:
-        try:
-            return e.code, {}, read_bounded(e)
-        except Exception:
-            return e.code, {}, b""
-        finally:
-            e.close()
+        return self._inner.call(tr_id, body, cont_yn, next_key)
 
 
 class Recorder:
     """마지막 호출의 단계/HTTP 상태/return_code 만 기록한다 (본문·헤더는 저장하지 않음).
-    토큰 단계는 audit.fetch_token 이 status/return_code 를 채우고, ka00001 단계는 전송을 감싸 채운다."""
+    토큰·ka00001 단계 모두 audit 의 fetch_token/QueryClient 가 status/return_code 를 채운다."""
 
-    def __init__(self, inner=None):
-        self._inner = inner
+    def __init__(self):
         self.stage = None
         self.status = None
         self.return_code = None
-
-    def __call__(self, url, headers, body, timeout):
-        self.stage = "ka00001"
-        self.status = self.return_code = None
-        result = self._inner(url, headers, body, timeout)
-        status, _, raw = result
-        self.status = status if isinstance(status, int) and not isinstance(status, bool) else None
-        self.return_code = audit.safe_return_code(raw)
-        return result
 
 
 def _diag(rec) -> str:
@@ -118,21 +85,26 @@ def _diag(rec) -> str:
     return f" stage={rec.stage} http_status={status} return_code={code}"
 
 
-def _fetch_token(rec, token_adapter, app_key: str, app_secret: str) -> str:
+def _fetch_token(rec, adapter, pacer, app_key: str, app_secret: str) -> str:
     rec.stage = "token"
-    return audit.fetch_token(app_key, app_secret, token_adapter, diag=rec)
+    return audit.fetch_token(app_key, app_secret, adapter, diag=rec, pacer=pacer)
 
 
-def run_token_only(rec, token_adapter, app_key: str, app_secret: str) -> None:
+def run_token_only(rec, adapter, pacer, app_key: str, app_secret: str) -> None:
     """운영 auth.get_access_token 으로 토큰 발급 최대 1회. 성공해도 ka00001 은 호출하지 않는다."""
-    _fetch_token(rec, token_adapter, app_key, app_secret)
+    _fetch_token(rec, adapter, pacer, app_key, app_secret)
 
 
-def run_probe(rec, token_adapter, app_key: str, app_secret: str, expected_base) -> dict:
+def run_probe(rec, adapter, pacer, app_key: str, app_secret: str, expected_base) -> dict:
     if not _is_ascii_digits(expected_base, BASE_LEN):   # 네트워크 호출 전에 검증
         raise FormatProbeError("expected_base_malformed")
-    token = _fetch_token(rec, token_adapter, app_key, app_secret)
-    _, data = audit.call_tr(rec, token, "ka00001", {})
+    token = _fetch_token(rec, adapter, pacer, app_key, app_secret)
+    rec.stage, rec.status, rec.return_code = "ka00001", None, None
+    client = audit.QueryClient(token, adapter, pacer, diag=rec)
+    try:
+        _, data = audit.call_tr(SingleAccountCall(client), "ka00001", {})
+    finally:
+        client.close()
     if audit._return_code(data) != 0:
         raise FormatProbeError("api_error")
     actual = data.get("acctNo")
@@ -146,7 +118,7 @@ def run_probe(rec, token_adapter, app_key: str, app_secret: str, expected_base) 
     return {"length": len(actual), "numeric": True, "suffix2": actual[-2:], "prefix_match": True}
 
 
-def main(env=None, transport=None, token_adapter=None) -> int:
+def main(env=None, adapter=None, sleep=time.sleep, clock=time.monotonic) -> int:
     env = os.environ if env is None else env
     if env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_REF") != OPERATIONAL_REF:
         print("FORMAT_PROBE_FAILED reason=ref_not_operational")
@@ -155,16 +127,15 @@ def main(env=None, transport=None, token_adapter=None) -> int:
     if mode not in (MODE_TOKEN_ONLY, MODE_ACCOUNT):
         print("FORMAT_PROBE_FAILED reason=mode_invalid")
         return 1
-    if transport is None:   # ka00001 용 제한 전송 (토큰은 audit.fetch_token → 운영 auth)
-        transport = bounded_transport
-    rec = Recorder(SingleAccountCall(transport))
+    rec = Recorder()
+    pacer = audit.Pacer(clock, sleep)    # 토큰 전송 → ka00001 전송 간 최소 1.1초
     key, secret = env.get("KIWOOM_APP_KEY", ""), env.get("KIWOOM_APP_SECRET", "")
     try:
         if mode == MODE_TOKEN_ONLY:
-            run_token_only(rec, token_adapter, key, secret)
+            run_token_only(rec, adapter, pacer, key, secret)
             result = None
         else:
-            result = run_probe(rec, token_adapter, key, secret, env.get("KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE", ""))
+            result = run_probe(rec, adapter, pacer, key, secret, env.get("KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE", ""))
     except FormatProbeError as e:
         extra = "" if e.length is None else f" length={e.length} numeric={str(e.numeric).lower()}"
         diag = _diag(rec) if e.code in DIAG_REASONS else ""

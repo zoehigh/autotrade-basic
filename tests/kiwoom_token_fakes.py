@@ -47,3 +47,13 @@ class TokenAdapter(BaseAdapter):
 
     def close(self):
         pass
+
+
+# conftest 의 autouse 차단은 requests.Session.request 를 막는다. 감사/프로브의 좁은 범위 세션(_NoRedirectSession)은
+# KiwoomSession.request_with_tr → Session.request 경로를 그대로 태워야 하므로, 이 서브클래스에서만 원본을 복원한다.
+# 전송은 항상 가짜 BaseAdapter(TokenAdapter)가 맡아 네트워크는 열리지 않는다 (HTTPAdapter.send 차단은 그대로).
+_REAL_SESSION_REQUEST = requests.sessions.Session.request
+
+
+def allow_guarded_session_request(monkeypatch, audit_module):
+    monkeypatch.setattr(audit_module._NoRedirectSession, "request", _REAL_SESSION_REQUEST)

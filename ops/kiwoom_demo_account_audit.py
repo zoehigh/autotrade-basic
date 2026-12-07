@@ -1,6 +1,9 @@
 """Kiwoom Demo 읽기 전용 계좌 감사 (수동 dispatch 전용).
 
 호출: 토큰 발급 + 허용 목록의 조회 TR 5개(ka00001 ust21070 ust21110 ust21150 ust21050)뿐입니다.
+조회 TR 은 운영과 같은 src/broker/kiwoom/session.py KiwoomSession.request_with_tr 로만 보냅니다(별도 HTTP 클라이언트·urllib 없음).
+그 세션의 requests.Session 만 리다이렉트 후속 요청을 만들지 않는 좁은 범위 세션으로 바꿔(재시도 없음·환경 프록시 없음·응답 스트리밍 상한)
+토큰 발급 시작부터 첫 조회, 이후 모든 조회·페이지·TR 사이에 최소 MIN_INTERVAL(1.1초) 간격을 둡니다(Pacer, 시계/sleep 주입 가능).
 토큰 발급은 운영 코드와 같은 src/broker/kiwoom/auth.py get_access_token 을 그대로 호출합니다(중복 구현 없음).
 그 호출 동안만 auth 모듈의 requests 를 좁은 범위의 Session 래퍼로 바꿔(리다이렉트 금지·재시도 없음·고정 모의 URL 1회·응답 4096바이트 상한)
 진단(HTTP 상태·안전한 숫자 return_code)을 기록하고, 모든 종료 경로에서 원복하며 메모리 토큰 캐시를 호출 전후에 비웁니다.
@@ -8,7 +11,7 @@
 요청·응답 스키마는 공식 가이드(키움 OpenAPI 포털 API 가이드) 문서 기준입니다.
 
 이 파일이 하지 않는 것:
-  - config/state/pipeline/trading_bot/market_data/telegram/어댑터 import (주문 가능 코드 미사용; broker.kiwoom.auth 와 requests 만 추가 사용)
+  - config/state/pipeline/trading_bot/market_data/telegram/어댑터 import (주문 가능 코드 미사용; broker.kiwoom.auth·session 과 requests 만 추가 사용)
   - state·캐시·원장 읽기/쓰기, 주문·취소, 재시도, 리다이렉트 추적
   - 원본 응답·토큰·자격증명·계좌번호·보유/금액 값 출력 (개수와 0/비0 불리언, 고정 코드만 출력)
 계좌 소유는 ka00001 의 acctNo 를 기대 계좌(KIWOOM_AUDIT_EXPECTED_ACCOUNT)와 메모리에서 상수시간 비교하고,
@@ -19,8 +22,6 @@ import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -34,6 +35,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from broker.kiwoom import auth as _kiwoom_auth  # noqa: E402  (운영과 동일한 토큰 발급 구현)
+from broker.kiwoom.session import KiwoomSession  # noqa: E402  (운영과 동일한 TR 요청 구현)
 
 DEMO_DOMAIN = "https://mockapi.kiwoom.com"
 OPERATIONAL_REF = "refs/heads/main"
@@ -51,9 +53,10 @@ ALLOWED_TRS = {
 MAX_PAGES = 50
 MAX_RANGE_DAYS = 31
 HTTP_TIMEOUT = 15
-MAX_BODY_BYTES = 4096     # 응답 본문 상한 (초과 시 파싱하지 않음)
+MAX_BODY_BYTES = 4096     # 오류/토큰 응답 본문 상한 (초과 시 파싱하지 않음)
+MAX_QUERY_BYTES = 1048576  # 조회 성공(200) 응답 본문 상한 (초과 시 고정 코드로 실패)
 MAX_RETURN_CODE = 999999  # 출력 허용 return_code 절대값 상한
-RATE_WAIT = 1.0           # 모의 계좌 1회/초
+MIN_INTERVAL = 1.1        # 모의 계좌 1회/초 — 전송 시작 간 최소 간격(토큰→첫 조회, 모든 조회·페이지·TR 사이)
 ET = ZoneInfo("America/New_York")
 KST = ZoneInfo("Asia/Seoul")
 
@@ -69,43 +72,21 @@ class AuditError(Exception):
         self.code = code
 
 
-# ── 전송 계층 (테스트에서 교체) ──────────────────────────────────────
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+# ── 전송 간격 (시계/sleep 주입 가능) ───────────────────────────────────
+class Pacer:
+    """전송 시작 간 최소 MIN_INTERVAL 초를 보장한다. 토큰·모든 조회가 같은 인스턴스를 공유한다."""
 
+    def __init__(self, clock=time.monotonic, sleep=time.sleep):
+        self._clock = clock
+        self._sleep = sleep
+        self._last = None
 
-def default_transport(url: str, headers: dict, body: bytes, timeout: float):
-    """POST 1회. 재시도·리다이렉트 없음. (status, 소문자 헤더 dict, 본문 bytes) 반환."""
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirect)
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
-    except urllib.error.HTTPError as e:   # 3xx(리다이렉트 거부)·4xx·5xx
-        return e.code, {k.lower(): v for k, v in e.headers.items()}, b""
-
-
-def _post_json(transport, path: str, headers: dict, payload: dict):
-    """고정 도메인 + 허용된 경로로만 요청. 응답은 (headers, dict) — 비정상이면 AuditError."""
-    url = DEMO_DOMAIN + path
-    base = {"Content-Type": "application/json; charset=utf-8"}
-    base.update(headers)
-    try:
-        status, resp_headers, raw = transport(
-            url, base, json.dumps(payload).encode("utf-8"), HTTP_TIMEOUT
-        )
-    except Exception:
-        raise AuditError("transport_error") from None
-    if status != 200:
-        raise AuditError(f"http_status_{status}" if isinstance(status, int) else "http_status_invalid")
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        raise AuditError("response_not_json") from None
-    if not isinstance(data, dict):
-        raise AuditError("response_not_object")
-    return {str(k).lower(): v for k, v in (resp_headers or {}).items()}, data
+    def before_send(self):
+        if self._last is not None:
+            remaining = MIN_INTERVAL - (self._clock() - self._last)
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last = self._clock()
 
 
 def _return_code(data: dict):
@@ -117,9 +98,9 @@ def _return_code(data: dict):
 
 
 # ── 인증 (운영 auth.get_access_token 재사용) ──────────────────────────
-def safe_return_code(raw):
+def safe_return_code(raw, limit=MAX_BODY_BYTES):
     """본문에서 return_code 만 엄격하게 추출: 크기 상한 이내 JSON 객체의 정수(bool 제외, 절대값 상한 이내). 아니면 None."""
-    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_BODY_BYTES:
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > limit:
         return None
     try:
         data = json.loads(raw)
@@ -129,6 +110,25 @@ def safe_return_code(raw):
     if isinstance(code, bool) or not isinstance(code, int) or abs(code) > MAX_RETURN_CODE:
         return None
     return code
+
+
+def _guarded_session(adapter=None):
+    """토큰·조회 공용 좁은 범위 세션: 리다이렉트 없음·재시도 없음·환경 프록시 없음·응답 스트리밍."""
+    session = _NoRedirectSession()
+    session.trust_env = False
+    session.stream = True     # Session.request 가 stream 을 넘기지 않으므로 세션 기본값으로 지정
+    session.mount("https://", adapter or requests.adapters.HTTPAdapter(max_retries=0))
+    return session
+
+
+def _read_bounded(resp, limit: int) -> bytes:
+    """limit 바이트까지만 읽는다(청크 단위). 초과하면 파싱하지 않도록 None."""
+    raw = b""
+    for chunk in resp.iter_content(1024):
+        raw += chunk
+        if len(raw) > limit:
+            return None
+    return raw
 
 
 class _CheckedResponse:
@@ -156,28 +156,25 @@ class _TokenRequests:
     """auth.requests 대신 끼우는 좁은 범위 래퍼. 고정 모의 토큰 URL 1회만, 리다이렉트·재시도·환경 프록시 없음.
     HTTP 상태와 안전한 숫자 return_code 만 diag 에 기록하고(본문·헤더 미저장), 비정상 응답은 고정 코드로 거부한다."""
 
-    def __init__(self, adapter, diag):
+    def __init__(self, adapter, diag, pacer=None):
         self._adapter = adapter
         self._diag = diag
+        self._pacer = pacer
         self._calls = 0
 
     def post(self, url, headers=None, json=None, timeout=None):   # requests.post 시그니처
         self._calls += 1
         if self._calls != 1 or url != DEMO_DOMAIN + TOKEN_PATH:
             raise AuditError("request_not_allowed")
-        with _NoRedirectSession() as session:
-            session.trust_env = False
-            session.mount("https://", self._adapter or requests.adapters.HTTPAdapter(max_retries=0))
+        with _guarded_session(self._adapter) as session:
             prepared = session.prepare_request(requests.Request("POST", url, headers=headers, json=json))
+            if self._pacer is not None:
+                self._pacer.before_send()
             resp = session.send(prepared, timeout=timeout, allow_redirects=False, stream=True)
             try:
                 status = resp.status_code
-                raw = b""
-                for chunk in resp.iter_content(1024):
-                    raw += chunk
-                    if len(raw) > MAX_BODY_BYTES:
-                        raw = b""                     # 상한 초과 → 파싱하지 않음
-                        break
+                raw = _read_bounded(resp, MAX_BODY_BYTES)
+                raw = b"" if raw is None else raw     # 상한 초과 → 파싱하지 않음
             finally:
                 resp.close()
         self._diag.status = status if isinstance(status, int) and not isinstance(status, bool) else None
@@ -205,7 +202,7 @@ class TokenDiag:
         self.return_code = None
 
 
-def fetch_token(app_key: str, app_secret: str, adapter=None, diag=None) -> str:
+def fetch_token(app_key: str, app_secret: str, adapter=None, diag=None, pacer=None) -> str:
     """운영과 같은 auth.get_access_token 으로 모의 토큰 1회 발급. adapter 는 테스트용 requests 전송 어댑터.
     메모리 토큰 캐시를 호출 전후에 비우고 auth.requests 는 모든 종료 경로에서 원복한다. 실패는 고정 코드만."""
     if not app_key or not app_secret:
@@ -213,7 +210,7 @@ def fetch_token(app_key: str, app_secret: str, adapter=None, diag=None) -> str:
     diag = TokenDiag() if diag is None else diag
     original = _kiwoom_auth.requests
     _kiwoom_auth.clear_cached_token()
-    _kiwoom_auth.requests = _TokenRequests(adapter, diag)
+    _kiwoom_auth.requests = _TokenRequests(adapter, diag, pacer)
     try:
         token = _kiwoom_auth.get_access_token(DEMO_DOMAIN, app_key, app_secret, timeout=HTTP_TIMEOUT)
     except AuditError:
@@ -233,17 +230,59 @@ def fetch_token(app_key: str, app_secret: str, adapter=None, diag=None) -> str:
 
 
 # ── TR 호출 / 페이지네이션 ────────────────────────────────────────────
-def call_tr(transport, token: str, tr_id: str, body: dict, cont_yn="N", next_key=""):
+class QueryClient:
+    """허용 목록 조회 TR 전용 공용 클라이언트. 요청은 운영 KiwoomSession.request_with_tr 가 만들고 보냅니다.
+    세션의 requests.Session 만 좁은 범위 세션으로 교체합니다(KiwoomSession·TR 레지스트리는 그대로)."""
+
+    def __init__(self, token: str, adapter=None, pacer=None, diag=None):
+        self._token = token
+        self._pacer = pacer
+        self._diag = TokenDiag() if diag is None else diag
+        self._ks = KiwoomSession(DEMO_DOMAIN, timeout=HTTP_TIMEOUT)
+        verify = self._ks.session.verify
+        self._ks.session.close()
+        self._ks.session = _guarded_session(adapter)
+        self._ks.session.verify = verify
+
+    def close(self):
+        self._ks.close()
+
+    def call(self, tr_id: str, body: dict, cont_yn="N", next_key=""):
+        """조회 TR 1회 (재시도·리다이렉트 없음). (소문자 헤더 dict, 응답 dict) 반환, 비정상이면 고정 코드 AuditError."""
+        if tr_id not in ALLOWED_TRS:
+            raise AuditError("tr_not_allowed")
+        if self._pacer is not None:
+            self._pacer.before_send()
+        try:
+            resp = self._ks.request_with_tr(tr_id, body, self._token, {"cont-yn": cont_yn, "next-key": next_key})
+            try:
+                status = resp.status_code
+                self._diag.status = status if isinstance(status, int) and not isinstance(status, bool) else None
+                self._diag.return_code = None
+                limit = MAX_QUERY_BYTES if status == 200 else MAX_BODY_BYTES
+                raw = _read_bounded(resp, limit)
+                resp_headers = {str(k).lower(): v for k, v in resp.headers.items()}
+            finally:
+                resp.close()
+        except Exception:
+            raise AuditError("transport_error") from None
+        self._diag.return_code = safe_return_code(raw, limit) if raw is not None else None
+        if status != 200:
+            raise AuditError(f"http_status_{status}" if self._diag.status is not None else "http_status_invalid")
+        if raw is None:
+            raise AuditError("response_too_large")
+        try:
+            data = _loads(raw)
+        except (ValueError, TypeError):
+            raise AuditError("response_not_json") from None
+        if not isinstance(data, dict):
+            raise AuditError("response_not_object")
+        return resp_headers, data
+
+
+def call_tr(client, tr_id: str, body: dict, cont_yn="N", next_key=""):
     """허용 목록 TR 1회 호출. return_code != 0 은 호출자가 판단하도록 (headers, data) 반환."""
-    path = ALLOWED_TRS.get(tr_id)
-    if path is None:
-        raise AuditError("tr_not_allowed")
-    return _post_json(
-        transport, path,
-        {"Authorization": f"Bearer {token}", "api-id": tr_id,
-         "cont-yn": cont_yn, "next-key": next_key},
-        body,
-    )
+    return client.call(tr_id, body, cont_yn, next_key)
 
 
 def _rows(data: dict) -> list:
@@ -298,14 +337,14 @@ def _check_order(row: dict) -> bool:
     return _qty(row, "ord_remnq") > 0         # 잔량 존재 여부(불리언)만 사용
 
 
-def fetch_all_pages(transport, token: str, tr_id: str, body: dict, sleep=time.sleep):
+def fetch_all_pages(client, tr_id: str, body: dict):
     """cont-yn/next-key 로 끝까지 조회. 반환: (rows, pages). 불완전하면 예외."""
     cont_yn, next_key, seen = "N", "", set()
     rows, pages = [], 0
     while True:
         if pages >= MAX_PAGES:
             raise AuditError("pagination_page_limit")
-        headers, data = call_tr(transport, token, tr_id, body, cont_yn, next_key)
+        headers, data = call_tr(client, tr_id, body, cont_yn, next_key)
         pages += 1
         if _return_code(data) != 0:          # "자료 없음" 포함 모든 비0 코드는 실패 (특례 없음)
             raise AuditError("api_error")
@@ -322,7 +361,6 @@ def fetch_all_pages(transport, token: str, tr_id: str, body: dict, sleep=time.sl
             raise AuditError("pagination_next_key_repeated")
         seen.add(resp_key)
         cont_yn, next_key = "Y", resp_key
-        sleep(RATE_WAIT)
 
 
 # ── 날짜 범위 ─────────────────────────────────────────────────────────
@@ -358,9 +396,9 @@ def resolve_range(start_raw: str, end_raw: str, kst_today: date, et_today: date)
 
 
 # ── 단계별 점검 (결과는 개수/불리언/고정 코드만) ───────────────────────
-def audit_account_ownership(transport, token: str, expected: str) -> dict:
+def audit_account_ownership(client, expected: str) -> dict:
     """ka00001 의 acctNo 를 기대 계좌와 메모리에서 상수시간 비교. 불일치·모호·누락은 실패."""
-    headers, data = call_tr(transport, token, "ka00001", {})
+    headers, data = call_tr(client, "ka00001", {})
     if _return_code(data) != 0:
         raise AuditError("api_error")
     actual = data.get("acctNo")
@@ -374,15 +412,15 @@ def audit_account_ownership(transport, token: str, expected: str) -> dict:
     return {"account_ownership": OWNERSHIP_MATCHED, "initialization_suitability": INIT_SUITABILITY}
 
 
-def audit_holdings(transport, token: str, sleep) -> dict:
+def audit_holdings(client) -> dict:
     # 종목 필터 없이 전체 조회 (stex_tp/stk_cd 문서상 선택 필드) — 페이지를 끝까지 확인
-    rows, pages = fetch_all_pages(transport, token, "ust21070", {"stex_tp": "", "stk_cd": ""}, sleep)
+    rows, pages = fetch_all_pages(client, "ust21070", {"stex_tp": "", "stk_cd": ""})
     nonzero = sum(1 for r in rows if _check_holding(r))
     return {"rows": len(rows), "pages": pages, "nonzero_position_rows": nonzero}
 
 
-def audit_deposit(transport, token: str, sleep) -> dict:
-    rows, pages = fetch_all_pages(transport, token, "ust21110", {}, sleep)
+def audit_deposit(client) -> dict:
+    rows, pages = fetch_all_pages(client, "ust21110", {})
     for r in rows:
         _check_deposit(r)
     usd = [r for r in rows if r["crnc_code"].strip() == "USD"]
@@ -395,66 +433,68 @@ def audit_deposit(transport, token: str, sleep) -> dict:
     }
 
 
-def _audit_per_day(transport, token, tr_id, start: date, end: date, make_body, sleep) -> dict:
+def _audit_per_day(client, tr_id, start: date, end: date, make_body) -> dict:
     """구간의 매 날짜를 ord_dt 로 조회. 날짜별 커버리지(조회 일수·행 있는 일수·잔량 있는 행)를 집계."""
     days = (end - start).days + 1
     out = {"days_queried": days, "days_with_rows": 0, "rows": 0, "pages": 0,
            "unfilled_rows": 0, "days_with_unfilled": 0}
     for offset in range(days):
         day = (start + timedelta(days=offset)).strftime("%Y%m%d")
-        rows, pages = fetch_all_pages(transport, token, tr_id, make_body(day), sleep)
+        rows, pages = fetch_all_pages(client, tr_id, make_body(day))
         unfilled = sum(1 for r in rows if _check_order(r))
         out["rows"] += len(rows)
         out["pages"] += pages
         out["days_with_rows"] += 1 if rows else 0
         out["unfilled_rows"] += unfilled
         out["days_with_unfilled"] += 1 if unfilled else 0
-        sleep(RATE_WAIT)
     return out
 
 
-def audit_daily_orders(transport, token: str, start: date, end: date, sleep) -> dict:
+def audit_daily_orders(client, start: date, end: date) -> dict:
     # ust21150: query_tp·slby_tp 필수 (1:주문순, 0:전체)
     return _audit_per_day(
-        transport, token, "ust21150", start, end,
-        lambda d: {"ord_dt": d, "query_tp": "1", "slby_tp": "0", "stk_cd": "", "stex_tp": ""}, sleep)
+        client, "ust21150", start, end,
+        lambda d: {"ord_dt": d, "query_tp": "1", "slby_tp": "0", "stk_cd": "", "stex_tp": ""})
 
 
-def audit_unfilled(transport, token: str, start: date, end: date, sleep) -> dict:
+def audit_unfilled(client, start: date, end: date) -> dict:
     # ust21050: 기간 필드 없음 — ord_dt 하루씩, slby_tp=0, stex_tp·stk_cd 빈 값(전체)
     return _audit_per_day(
-        transport, token, "ust21050", start, end,
-        lambda d: {"ord_dt": d, "slby_tp": "0", "stex_tp": "", "stk_cd": ""}, sleep)
+        client, "ust21050", start, end,
+        lambda d: {"ord_dt": d, "slby_tp": "0", "stex_tp": "", "stk_cd": ""})
 
 
-def run_audit(transport, app_key: str, app_secret: str, expected_account: str,
-              start_raw: str, end_raw: str, sleep=time.sleep, now=None, token_adapter=None) -> dict:
-    """감사 실행. 실패 시 AuditError(code) — 부분 결과는 반환하지 않습니다."""
+def run_audit(adapter, app_key: str, app_secret: str, expected_account: str,
+              start_raw: str, end_raw: str, sleep=time.sleep, now=None, clock=time.monotonic) -> dict:
+    """감사 실행. 실패 시 AuditError(code) — 부분 결과는 반환하지 않습니다.
+    adapter 는 테스트용 requests 전송 어댑터(None 이면 실제 HTTPAdapter). clock/sleep 은 전송 간격(Pacer) 주입용."""
     kst_today, et_today = current_dates(now)
     start, end = resolve_range(start_raw, end_raw, kst_today, et_today)   # 네트워크 호출 전에 검증
     if not isinstance(expected_account, str) or not expected_account:
         raise AuditError("expected_account_missing")
-    token = fetch_token(app_key, app_secret, token_adapter)
+    pacer = Pacer(clock, sleep)
+    token = fetch_token(app_key, app_secret, adapter, pacer=pacer)
     report = {"domain": "demo",
               "coverage": {"start": start.isoformat(), "end": end.isoformat(),
                            "range_days": (end - start).days + 1,
                            "kst_today": kst_today.isoformat(), "et_today": et_today.isoformat(),
                            "includes_kst_today": True, "includes_et_today": True,
                            "all_account_completeness": "NOT_ASSERTED"}}
-    report.update(audit_account_ownership(transport, token, expected_account))   # 불일치면 여기서 중단
-    sleep(RATE_WAIT)
-    report["holdings"] = audit_holdings(transport, token, sleep)
-    sleep(RATE_WAIT)
-    report["deposit"] = audit_deposit(transport, token, sleep)
-    sleep(RATE_WAIT)
-    report["daily_orders"] = audit_daily_orders(transport, token, start, end, sleep)
-    report["unfilled_orders"] = audit_unfilled(transport, token, start, end, sleep)
+    client = QueryClient(token, adapter, pacer)
+    try:
+        report.update(audit_account_ownership(client, expected_account))   # 불일치면 여기서 중단
+        report["holdings"] = audit_holdings(client)
+        report["deposit"] = audit_deposit(client)
+        report["daily_orders"] = audit_daily_orders(client, start, end)
+        report["unfilled_orders"] = audit_unfilled(client, start, end)
+    finally:
+        client.close()
     report["pagination_complete"] = True
     report["decision"] = "HOLD"
     return report
 
 
-def main(argv=None, env=None, transport=default_transport, sleep=time.sleep, now=None, token_adapter=None) -> int:
+def main(argv=None, env=None, adapter=None, sleep=time.sleep, now=None, clock=time.monotonic) -> int:
     env = os.environ if env is None else env
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 2:
@@ -464,8 +504,8 @@ def main(argv=None, env=None, transport=default_transport, sleep=time.sleep, now
         print("AUDIT_FAILED reason=ref_not_operational")
         return 1
     try:
-        report = run_audit(transport, env.get("KIWOOM_APP_KEY", ""), env.get("KIWOOM_APP_SECRET", ""),
-                           env.get("KIWOOM_AUDIT_EXPECTED_ACCOUNT", ""), args[0], args[1], sleep, now, token_adapter)
+        report = run_audit(adapter, env.get("KIWOOM_APP_KEY", ""), env.get("KIWOOM_APP_SECRET", ""),
+                           env.get("KIWOOM_AUDIT_EXPECTED_ACCOUNT", ""), args[0], args[1], sleep, now, clock)
     except AuditError as e:
         print(f"AUDIT_FAILED reason={e.code}")
         return 1

@@ -12,7 +12,7 @@ if str(ROOT / "ops") not in sys.path:
 
 import kiwoom_demo_account_audit as audit  # noqa: E402
 import kiwoom_demo_account_format_probe as probe  # noqa: E402
-from kiwoom_token_fakes import TokenAdapter  # noqa: E402
+from kiwoom_token_fakes import TokenAdapter, allow_guarded_session_request  # noqa: E402
 
 from broker.kiwoom import auth  # noqa: E402  (운영 모듈 — 감사/프로브가 쓰는 것과 같은 객체여야 함)
 
@@ -27,6 +27,11 @@ def ok_inner(url, headers, body, timeout):
 def reply(status, data, headers=None):
     raw = data if isinstance(data, bytes) else json.dumps(data).encode()
     return lambda url, h, b, t: (status, headers or {}, raw)
+
+
+@pytest.fixture(autouse=True)
+def _guarded_session_request(monkeypatch):
+    allow_guarded_session_request(monkeypatch, audit)
 
 
 @pytest.fixture(autouse=True)
@@ -79,11 +84,13 @@ def test_probe_both_modes_use_shared_auth_once(monkeypatch, capsys, mode):
            "KIWOOM_APP_KEY": KEY, "KIWOOM_APP_SECRET": SECRET, "KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE": "01234567"}
     ka = []
 
-    def transport(url, headers, body, timeout):
+    def inner(url, headers, body, timeout):
+        if url.endswith("/oauth2/token"):
+            return ok_inner(url, headers, body, timeout)
         ka.append(url)
         return 200, {}, json.dumps({"return_code": 0, "acctNo": "0123456789"}).encode()
 
-    rc = probe.main(env=env, transport=transport, token_adapter=TokenAdapter(ok_inner))
+    rc = probe.main(env=env, adapter=TokenAdapter(inner), sleep=lambda s: None)
     capsys.readouterr()
     assert rc == 0 and len(calls) == 1
     assert len(ka) == (1 if mode == "account" else 0)

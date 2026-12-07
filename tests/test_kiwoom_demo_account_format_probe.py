@@ -15,9 +15,15 @@ if str(ROOT / "ops") not in sys.path:
 
 import kiwoom_demo_account_audit as audit  # noqa: E402
 import kiwoom_demo_account_format_probe as probe  # noqa: E402
-from kiwoom_token_fakes import TokenAdapter  # noqa: E402
+from kiwoom_token_fakes import TokenAdapter, allow_guarded_session_request  # noqa: E402
 
 TOKEN_URL = "https://mockapi.kiwoom.com/oauth2/token"
+
+
+@pytest.fixture(autouse=True)
+def _guarded_session_request(monkeypatch):
+    allow_guarded_session_request(monkeypatch, audit)
+
 
 SCRIPT = ROOT / "ops" / "kiwoom_demo_account_format_probe.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "kiwoom_demo_account_format_probe.yml"
@@ -43,7 +49,7 @@ class Fake:
 
 
 def run(fake, env=None, capsys=None):
-    rc = probe.main(env=env or ENV, transport=fake, token_adapter=TokenAdapter(fake))
+    rc = probe.main(env=env or ENV, adapter=TokenAdapter(fake), sleep=lambda s: None)
     return rc, capsys.readouterr().out
 
 
@@ -145,42 +151,42 @@ def test_exception_output_sanitized(capsys):
         assert s not in out
 
 
-@pytest.mark.parametrize("url,headers", [
-    ("https://api.kiwoom.com/api/dostk/acnt", {"api-id": "ka00001"}),            # 실전 도메인
-    ("https://mockapi.kiwoom.com/api/dostk/acnt?x=1", {"api-id": "ka00001"}),
-    (TOKEN_URL, {}),                                                              # 토큰은 이 전송으로 못 보냄
-    (probe.ACCOUNT_URL, {"api-id": "ust21070"}), (probe.ACCOUNT_URL, {}),
-    ("https://mockapi.kiwoom.com/api/us/acnt", {"api-id": "ka00001"}),
-])
-def test_account_guard_blocks_disallowed_first_call(url, headers):
-    inner = Fake()
-    w = probe.SingleAccountCall(inner)
+class InnerClient:
+    def __init__(self, exc=None):
+        self.calls, self.exc = [], exc
+
+    def call(self, tr_id, body, cont_yn="N", next_key=""):
+        self.calls.append(tr_id)
+        if self.exc:
+            raise self.exc
+        return {}, {"return_code": 0}
+
+
+@pytest.mark.parametrize("tr", ["ust21070", "ust21050", "ust20000", "", "KA00001"])
+def test_account_guard_blocks_disallowed_first_call(tr):
+    inner = InnerClient()
     with pytest.raises(probe.FormatProbeError):
-        w(url, headers, b"", 1)
+        probe.SingleAccountCall(inner).call(tr, {})
     assert inner.calls == []
 
 
 def test_account_guard_allows_exactly_one_call():
-    inner = Fake()
+    inner = InnerClient()
     w = probe.SingleAccountCall(inner)
-    w(probe.ACCOUNT_URL, {"api-id": "ka00001"}, b"", 1)
+    w.call("ka00001", {})
     with pytest.raises(probe.FormatProbeError):          # 2번째 호출 불가
-        w(probe.ACCOUNT_URL, {"api-id": "ka00001"}, b"", 1)
-    assert len(inner.calls) == 1
+        w.call("ka00001", {})
+    assert inner.calls == ["ka00001"]
 
 
 def test_account_guard_no_retry_after_inner_error():
-    calls = []
-
-    def inner(url, headers, body, timeout):
-        calls.append(url)
-        raise OSError("x")
+    inner = InnerClient(OSError("x"))
     w = probe.SingleAccountCall(inner)
     with pytest.raises(OSError):
-        w(probe.ACCOUNT_URL, {"api-id": "ka00001"}, b"", 1)
+        w.call("ka00001", {})
     with pytest.raises(probe.FormatProbeError):          # 실패한 호출 재시도 불가
-        w(probe.ACCOUNT_URL, {"api-id": "ka00001"}, b"", 1)
-    assert len(calls) == 1
+        w.call("ka00001", {})
+    assert inner.calls == ["ka00001"]
 
 
 def test_cli_isolated_mode_imports_sibling():
@@ -197,10 +203,10 @@ def test_script_imports_only_safe_modules():
             mods |= {a.name.split(".")[0] for a in n.names}
         elif isinstance(n, ast.ImportFrom):
             mods.add((n.module or "").split(".")[0])
-    assert mods <= {"hmac", "json", "os", "sys", "urllib", "pathlib", "kiwoom_demo_account_audit"}
+    assert mods <= {"hmac", "json", "os", "sys", "time", "pathlib", "kiwoom_demo_account_audit"}   # urllib 등 HTTP 클라이언트 없음
     text = SCRIPT.read_text()
     assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "open"
-                   for n in ast.walk(tree))               # 파일 open 금지 (urllib opener.open 은 전송용)
+                   for n in ast.walk(tree))               # 파일 open 금지
     assert "write" not in text
 
 
@@ -319,55 +325,14 @@ def test_account_mode_failure_stage_ka00001(capsys):
     assert ACCT not in out and "MSG-SENTINEL" not in out
 
 
-def test_bounded_transport_reads_limited_body(monkeypatch):
-    import io
-    import urllib.error
-
-    class Resp(io.BytesIO):
-        status = 200
-        headers = {}
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    class Opener:
-        def __init__(self, resp):
-            self.resp = resp
-
-        def open(self, req, timeout=None):
-            if isinstance(self.resp, Exception):
-                raise self.resp
-            return self.resp
-
-    class Big(io.BytesIO):
-        pos_at_close = None
-
-        def close(self):
-            self.pos_at_close = self.tell()
-            super().close()
-
-    big = Big(b"x" * (probe.MAX_BODY_BYTES * 3))
-    err = urllib.error.HTTPError("u", 401, "m", {}, big)
-    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener(err))
-    assert probe.bounded_transport("https://x", {}, b"", 1) == (401, {}, b"")
-    assert big.pos_at_close <= probe.MAX_BODY_BYTES + 1          # 상한 + 1바이트까지만 읽음
-    small = urllib.error.HTTPError("u", 400, "m", {}, io.BytesIO(b'{"return_code": 2}'))
-    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener(small))
-    assert probe.bounded_transport("https://x", {}, b"", 1) == (400, {}, b'{"return_code": 2}')
-
-
 @pytest.mark.parametrize("mode,fail_at,stage,code", [
     ("token_only", 0, "token", 7), ("account", 0, "token", 7), ("account", 1, "ka00001", 9)])
 def test_default_transport_http_error_diagnostics(monkeypatch, capsys, mode, fail_at, stage, code):
-    """토큰은 기본(실제 HTTPAdapter) 경로에서 소켓 전송 단계만 대체, ka00001 은 urllib opener 를 대체한다."""
+    """실제 HTTPAdapter 경로에서 소켓 전송 단계(HTTPAdapter.send)만 대체한다. 토큰·ka00001 모두 같은 requests 경로."""
     import io
-    import urllib.error
 
     import requests
-    opened, closed, sent = [], [], []
+    sent, closed = [], []
 
     class Body(io.BytesIO):
         def close(self):
@@ -379,28 +344,23 @@ def test_default_transport_http_error_diagnostics(monkeypatch, capsys, mode, fai
 
     def fake_send(self, request, **kwargs):
         sent.append(request.url)
+        failing = len(sent) - 1 == fail_at
         resp = requests.Response()
-        resp.status_code = 400 if fail_at == 0 else 200
+        resp.status_code = 400 if failing else 200
         resp.url = request.url
         resp.request = request
-        resp.raw = Body(err_body() if fail_at == 0 else json.dumps({"return_code": 0, "token": TOKEN}).encode())
+        resp.raw = Body(err_body() if failing else json.dumps({"return_code": 0, "token": TOKEN}).encode())
         return resp
 
-    class Opener:
-        def open(self, req, timeout=None):
-            opened.append(req.full_url)
-            raise urllib.error.HTTPError(req.full_url, 400, "RAW-REASON", {}, Body(err_body()))
-
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
-    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener())
-    rc = probe.main(env={**ENV, "KIWOOM_PROBE_MODE": mode})
+    rc = probe.main(env={**ENV, "KIWOOM_PROBE_MODE": mode}, sleep=lambda s: None)
     out = capsys.readouterr().out
-    assert rc == 1 and sent == [TOKEN_URL]                    # 토큰 1회, 재시도 없음
-    assert len(opened) == fail_at                             # ka00001 은 토큰 성공 때만 1회
+    assert rc == 1
+    assert sent == ([TOKEN_URL] if fail_at == 0 else [TOKEN_URL, "https://mockapi.kiwoom.com/api/dostk/acnt"])
     assert out.strip() == (f"FORMAT_PROBE_FAILED reason=http_status_400 stage={stage} "
                            f"http_status=400 return_code={code}")
     assert closed                                              # 응답 닫음
-    for s in (KEY, SECRET, TOKEN, ACCT, "MSG-SENTINEL", "RAW-REASON"):
+    for s in (KEY, SECRET, TOKEN, ACCT, "MSG-SENTINEL"):
         assert s not in out
 
 

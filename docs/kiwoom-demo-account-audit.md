@@ -37,7 +37,12 @@ Actions → `Kiwoom Demo account audit (read-only)` → Run workflow (ref = `mai
 그 호출 동안만 `auth.requests` 를 좁은 범위의 `requests.Session` 래퍼로 바꿔 고정 모의 토큰 URL 1회·리다이렉트 금지(3xx 는 `http_status_3xx` 로 거부, 후속 요청 0건)·
 재시도/환경 프록시 없음·응답 4096바이트 상한을 강제하고, HTTP 상태와 안전한 숫자 `return_code` 만 진단으로 기록합니다.
 래퍼는 모든 종료 경로에서 원복되고 메모리 토큰 캐시는 호출 전후에 비우므로(매 실행 새 프로세스에서 실제 인증) 캐시된 성공이 없습니다.
-조회 TR 전송은 기존 `urllib` 전송을 그대로 씁니다. 워크플로는 `uv sync --frozen --no-dev` 로 잠금 파일의 의존성(requests)을 설치한 뒤
+조회 TR(ka00001 포함 5개)은 운영과 **같은** `src/broker/kiwoom/session.py` `KiwoomSession.request_with_tr` 로만 보냅니다(`urllib` 등 별도 HTTP 클라이언트 없음, `session.py` 는 변경하지 않음).
+`tr_registry.py` 에는 읽기 전용 조회용 `ka00001`(POST `/api/dostk/acnt`)·`ust21050`(POST `/api/us/acnt`) 두 항목만 추가했고 기존 매핑·전략·어댑터 동작은 그대로입니다.
+감사/프로브는 그 세션의 `requests.Session` 만 좁은 범위 세션(리다이렉트 후속 요청 없음·재시도 없음·환경 프록시 없음·스트리밍)으로 교체합니다.
+오류 응답 본문은 4096바이트까지만 읽고, 성공(200) 응답은 1 MiB 상한(`response_too_large`)이며 페이지 응답 헤더(`cont-yn`/`next-key`)는 그대로 사용합니다.
+모의 서버 제한을 지키기 위해 토큰 전송 시작부터 첫 조회까지, 이후 모든 조회·페이지·TR 사이에 최소 1.1초(`MIN_INTERVAL`) 간격을 둡니다(`Pacer`, 시계/sleep 주입 가능 — 테스트는 가짜 시계 사용).
+워크플로는 `uv sync --frozen --no-dev` 로 잠금 파일의 의존성(requests)을 설치한 뒤
 `uv run --frozen --no-dev --no-sync python -I` 로 실행합니다 (비밀값은 실행 step 에만 주입).
 
 | TR | 경로 | 요청 | 검증하는 응답 필드 |
@@ -72,4 +77,4 @@ Actions → `Kiwoom Demo account audit (read-only)` → Run workflow (ref = `mai
 ## 한계
 
 - 공식 가이드에서 확인한 스키마 기준이며 실서버 응답은 미검증입니다. 어긋나면 fail closed 로 실패하므로 첫 실행 결과로 보정이 필요할 수 있습니다.
-- 모의 서버는 초당 1회 제한이라 구간이 길수록 오래 걸립니다 (호출 사이 1초 대기).
+- 모의 서버는 초당 1회 제한이라 구간이 길수록 오래 걸립니다 (전송 사이 최소 1.1초 간격).

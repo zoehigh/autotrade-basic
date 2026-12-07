@@ -15,7 +15,13 @@ for _p in (ROOT / "ops",):
         sys.path.insert(0, str(_p))
 
 import kiwoom_demo_account_audit as audit  # noqa: E402
-from kiwoom_token_fakes import TokenAdapter  # noqa: E402
+from kiwoom_token_fakes import TokenAdapter, allow_guarded_session_request  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _guarded_session_request(monkeypatch):
+    allow_guarded_session_request(monkeypatch, audit)
+
 
 SCRIPT = ROOT / "ops" / "kiwoom_demo_account_audit.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "kiwoom_demo_account_audit.yml"
@@ -70,8 +76,9 @@ def ok(rows):
     return 200, {"cont-yn": "N"}, {"return_code": 0, "result_list": rows}
 
 
-def run(fake, start="20261206", end="20261207", sleep=lambda s: None, expected=ACCT, now=NOW):
-    return audit.run_audit(fake, KEY, SECRET, expected, start, end, sleep, now=now, token_adapter=TokenAdapter(fake))
+def run(fake, start="20261206", end="20261207", sleep=lambda s: None, expected=ACCT, now=NOW, clock=None):
+    kw = {} if clock is None else {"clock": clock}
+    return audit.run_audit(TokenAdapter(fake), KEY, SECRET, expected, start, end, sleep, now=now, **kw)
 
 
 def fail_code(fake, **kw):
@@ -108,7 +115,7 @@ def test_non_allowlisted_tr_never_sent():
     for tr in ("ust20000", "ust20001", "ust20003", "ust21100", "usa20100", ""):
         fake = FakeKiwoom()
         with pytest.raises(audit.AuditError) as ei:
-            audit.call_tr(fake, TOKEN, tr, {})
+            audit.call_tr(audit.QueryClient(TOKEN, TokenAdapter(fake)), tr, {})
         assert ei.value.code == "tr_not_allowed"
         assert fake.calls == []
 
@@ -136,8 +143,7 @@ def test_auth_failures_fail_closed_without_further_calls(resp):
 def test_missing_credentials_no_calls():
     fake = FakeKiwoom()
     with pytest.raises(audit.AuditError) as ei:
-        audit.run_audit(fake, "", SECRET, ACCT, "20261207", "20261207", lambda s: None, now=NOW,
-                        token_adapter=TokenAdapter(fake))
+        audit.run_audit(TokenAdapter(fake), "", SECRET, ACCT, "20261207", "20261207", lambda s: None, now=NOW)
     assert ei.value.code == "credentials_missing" and fake.calls == []
 
 
@@ -398,7 +404,7 @@ def _all_output(capsys, fake, argv=None, expected=ACCT):
     env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main",
            "KIWOOM_APP_KEY": KEY, "KIWOOM_APP_SECRET": SECRET,
            "KIWOOM_AUDIT_EXPECTED_ACCOUNT": expected}
-    rc = audit.main(list(argv), env, fake, lambda s: None, NOW, TokenAdapter(fake))
+    rc = audit.main(list(argv), env, TokenAdapter(fake), lambda s: None, NOW)
     out = capsys.readouterr()
     return rc, out.out + out.err
 
@@ -441,7 +447,7 @@ def test_mismatch_and_bad_field_output_has_no_values(capsys, monkeypatch):
 def test_main_refuses_outside_main_in_actions(env):
     fake = FakeKiwoom()
     env = dict(env, KIWOOM_APP_KEY=KEY, KIWOOM_APP_SECRET=SECRET, KIWOOM_AUDIT_EXPECTED_ACCOUNT=ACCT)
-    assert audit.main(["20261101", "20261101"], env, fake, lambda s: None, token_adapter=TokenAdapter(fake)) == 1
+    assert audit.main(["20261101", "20261101"], env, TokenAdapter(fake), lambda s: None) == 1
     assert fake.calls == []
 
 
@@ -454,10 +460,11 @@ def test_script_imports_no_trading_code():
         elif isinstance(node, ast.ImportFrom):
             mods.add((node.module or "").split(".")[0])
     # 표준 라이브러리 + requests(세션 래퍼) + broker.kiwoom.auth(운영 토큰 발급 재사용)뿐
-    assert mods <= {"decimal", "hmac", "json", "os", "sys", "time", "urllib", "datetime", "zoneinfo",
+    assert mods <= {"decimal", "hmac", "json", "os", "sys", "time", "datetime", "zoneinfo",
                     "pathlib", "requests", "broker"}, mods
+    assert "urllib" not in mods                            # 중복 HTTP 클라이언트 없음
     broker_imports = [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and (n.module or "").startswith("broker")]
-    assert broker_imports == ["broker.kiwoom"]            # from broker.kiwoom import auth 만
+    assert broker_imports == ["broker.kiwoom", "broker.kiwoom.session"]   # auth(토큰)·KiwoomSession(조회)만
     text = SCRIPT.read_text()
     assert "ust2000" not in text and "place_order" not in text
     assert "501724" not in text          # 자료 없음 특례 제거
