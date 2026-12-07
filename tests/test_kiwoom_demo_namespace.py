@@ -454,15 +454,82 @@ def test_non_namespaced_brokers_keep_existing_bootstrap_rule(monkeypatch):
 
 
 # ── 6. 전략/안전 임계값 불변 ────────────────────────────────────────
+_BASE_SHA = "7cedc1a9d4f148ca1532454588d2e1f182e62150"
+_REGISTRY_PATH = "src/broker/kiwoom/tr_registry.py"
+# 사용자 승인된 읽기 전용 조회 매핑 (감사/프로브 전용). 이 둘 외의 추가·변경은 허용하지 않는다.
+_APPROVED_READONLY_TRS = {"ka00001": ("POST", "/api/dostk/acnt"), "ust21050": ("POST", "/api/us/acnt")}
+
+
+def _registry_without_approved(source: str) -> str:
+    """_REGISTRY 딕셔너리에서 승인된 두 항목(키·값이 정확히 일치)을 각각 1개씩 제거한 모듈 AST 덤프를 반환.
+    항목이 없거나 값이 다르거나 중복이면 AssertionError. 나머지 코드(주석 제외)는 AST 로 그대로 비교된다."""
+    import ast
+    tree = ast.parse(source)
+    target = next(n for n in tree.body if isinstance(n, ast.AnnAssign) and getattr(n.target, "id", "") == "_REGISTRY")
+    d = target.value
+    assert isinstance(d, ast.Dict)
+    kept_keys, kept_vals, found = [], [], {}
+    for k, v in zip(d.keys, d.values):
+        key = k.value if isinstance(k, ast.Constant) else None
+        if key in _APPROVED_READONLY_TRS:
+            assert key not in found, f"중복 항목: {key}"
+            assert (isinstance(v, ast.Call) and getattr(v.func, "id", "") == "TrEndpoint" and not v.keywords
+                    and tuple(a.value for a in v.args if isinstance(a, ast.Constant))
+                    == _APPROVED_READONLY_TRS[key] and len(v.args) == 2), f"승인되지 않은 값: {key}"
+            found[key] = True
+            continue
+        kept_keys.append(k)
+        kept_vals.append(v)
+    assert set(found) == set(_APPROVED_READONLY_TRS), "승인된 매핑이 없습니다"
+    d.keys, d.values = kept_keys, kept_vals
+    return ast.dump(tree)
+
+
+def _assert_registry_only_approved_additions(base_source: str, current_source: str) -> None:
+    import ast
+    assert _registry_without_approved(current_source) == ast.dump(ast.parse(base_source)), \
+        "tr_registry.py 가 승인된 두 매핑 외에 변경되었습니다"
+
+
 def test_strategy_calendar_and_price_safety_files_unchanged_vs_base():
-    base = "7cedc1a9d4f148ca1532454588d2e1f182e62150"
     try:
         out = subprocess.run(
-            ["git", "diff", "--name-only", base, "--", "src/strategy.py",
+            ["git", "diff", "--name-only", _BASE_SHA, "--", "src/strategy.py",
              "src/broker/market_utils.py", "src/broker/kiwoom", "src/market_data.py"],
             cwd=ROOT, capture_output=True, text=True, timeout=30, check=True,
         ).stdout.strip()
+        base_registry = subprocess.run(
+            ["git", "show", f"{_BASE_SHA}:{_REGISTRY_PATH}"],
+            cwd=ROOT, capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
     except (OSError, subprocess.SubprocessError):
         pytest.skip("base commit 을 읽을 수 없습니다")
         return
-    assert out == ""
+    changed = set(out.split()) if out else set()
+    assert changed <= {_REGISTRY_PATH}, changed          # 전략/캘린더/시세/다른 키움 파일은 base 와 동일
+    if changed:                                          # 레지스트리는 승인된 읽기 전용 두 항목 추가만 허용
+        _assert_registry_only_approved_additions(base_registry, (ROOT / _REGISTRY_PATH).read_text())
+
+
+def _registry_source():
+    return (ROOT / _REGISTRY_PATH).read_text()
+
+
+def test_registry_guard_accepts_current_and_rejects_mutations():
+    cur = _registry_source()
+    base_like = cur.replace('    "ka00001": TrEndpoint("POST", "/api/dostk/acnt"),  # 계좌번호 목록\n', "") \
+                   .replace('    "ust21050": TrEndpoint("POST", "/api/us/acnt"),    # 원장 미체결\n', "")
+    assert "ka00001" not in base_like and "ust21050" not in base_like
+    _assert_registry_only_approved_additions(base_like, cur)              # 정상: 승인된 두 항목만 추가
+    mutations = {
+        "기존 매핑 변경": cur.replace('"ust21070": TrEndpoint("POST", "/api/us/acnt")', '"ust21070": TrEndpoint("POST", "/api/us/ordr")'),
+        "주문 경로 추가 항목": cur.replace('    "usa06012":', '    "ust20009": TrEndpoint("POST", "/api/us/ordr"),\n    "usa06012":'),
+        "승인 항목 값 변경": cur.replace('"ust21050": TrEndpoint("POST", "/api/us/acnt")', '"ust21050": TrEndpoint("POST", "/api/us/ordr")'),
+        "승인 항목 누락": cur.replace('    "ka00001": TrEndpoint("POST", "/api/dostk/acnt"),  # 계좌번호 목록\n', ""),
+        "함수 로직 변경": cur.replace("ep = _REGISTRY.get(tr_id)", "ep = _REGISTRY.get(tr_id.lower())"),
+        "기존 항목 삭제": cur.replace('    "ust21110": TrEndpoint("POST", "/api/us/acnt"),   # 예수금\n', ""),
+    }
+    for name, mutated in mutations.items():
+        assert mutated != cur, name
+        with pytest.raises(AssertionError):
+            _assert_registry_only_approved_additions(base_like, mutated)

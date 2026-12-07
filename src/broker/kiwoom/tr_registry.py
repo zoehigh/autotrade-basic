@@ -36,6 +36,10 @@ _REGISTRY: dict[str, TrEndpoint] = {
     "usa20100": TrEndpoint("POST", "/api/us/mrkcond"), # 현재가
     "usa20101": TrEndpoint("POST", "/api/us/mrkcond"), # 10호가
 
+    # 읽기 전용 감사/프로브 조회 (ops/kiwoom_demo_account_*.py 전용 — 전략·어댑터는 사용하지 않음)
+    "ka00001": TrEndpoint("POST", "/api/dostk/acnt"),  # 계좌번호 목록
+    "ust21050": TrEndpoint("POST", "/api/us/acnt"),    # 원장 미체결
+
     # 차트 — /api/us/chart
     "usa06012": TrEndpoint("POST", "/api/us/chart"),   # 일 차트
 }
