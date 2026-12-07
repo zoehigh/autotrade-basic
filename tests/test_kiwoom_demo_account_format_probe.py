@@ -15,6 +15,9 @@ if str(ROOT / "ops") not in sys.path:
 
 import kiwoom_demo_account_audit as audit  # noqa: E402
 import kiwoom_demo_account_format_probe as probe  # noqa: E402
+from kiwoom_token_fakes import TokenAdapter  # noqa: E402
+
+TOKEN_URL = "https://mockapi.kiwoom.com/oauth2/token"
 
 SCRIPT = ROOT / "ops" / "kiwoom_demo_account_format_probe.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "kiwoom_demo_account_format_probe.yml"
@@ -40,7 +43,7 @@ class Fake:
 
 
 def run(fake, env=None, capsys=None):
-    rc = probe.main(env=env or ENV, transport=fake)
+    rc = probe.main(env=env or ENV, transport=fake, token_adapter=TokenAdapter(fake))
     return rc, capsys.readouterr().out
 
 
@@ -142,58 +145,41 @@ def test_exception_output_sanitized(capsys):
         assert s not in out
 
 
-@pytest.mark.parametrize("calls", [
-    [("https://api.kiwoom.com/oauth2/token", {})],                       # 실전 도메인
-    [("https://mockapi.kiwoom.com/oauth2/token?x=1", {})],
-    [("https://mockapi.kiwoom.com/api/dostk/acnt", {"api-id": "ka00001"})],   # 토큰 전에 ka
+@pytest.mark.parametrize("url,headers", [
+    ("https://api.kiwoom.com/api/dostk/acnt", {"api-id": "ka00001"}),            # 실전 도메인
+    ("https://mockapi.kiwoom.com/api/dostk/acnt?x=1", {"api-id": "ka00001"}),
+    (TOKEN_URL, {}),                                                              # 토큰은 이 전송으로 못 보냄
+    (probe.ACCOUNT_URL, {"api-id": "ust21070"}), (probe.ACCOUNT_URL, {}),
+    ("https://mockapi.kiwoom.com/api/us/acnt", {"api-id": "ka00001"}),
 ])
-def test_wrapper_blocks_disallowed_first_call(calls):
+def test_account_guard_blocks_disallowed_first_call(url, headers):
     inner = Fake()
-    w = probe.TwoCallTransport(inner)
+    w = probe.SingleAccountCall(inner)
     with pytest.raises(probe.FormatProbeError):
-        w(calls[0][0], calls[0][1], b"", 1)
+        w(url, headers, b"", 1)
     assert inner.calls == []
 
 
-def test_wrapper_state_machine():
+def test_account_guard_allows_exactly_one_call():
     inner = Fake()
-    w = probe.TwoCallTransport(inner)
-    w(probe.TOKEN_URL, {}, b"", 1)
-    with pytest.raises(probe.FormatProbeError):          # 토큰 재호출
-        w(probe.TOKEN_URL, {}, b"", 1)
-    assert len(inner.calls) == 1
-    # 차단 후에는 정상 ka 호출도 불가 (fail closed)
-    with pytest.raises(probe.FormatProbeError):
+    w = probe.SingleAccountCall(inner)
+    w(probe.ACCOUNT_URL, {"api-id": "ka00001"}, b"", 1)
+    with pytest.raises(probe.FormatProbeError):          # 2번째 호출 불가
         w(probe.ACCOUNT_URL, {"api-id": "ka00001"}, b"", 1)
     assert len(inner.calls) == 1
 
 
-@pytest.mark.parametrize("url,api", [
-    (probe.ACCOUNT_URL, "ust21070"), (probe.ACCOUNT_URL, None),
-    ("https://mockapi.kiwoom.com/api/us/acnt", "ka00001"),
-    ("https://api.kiwoom.com/api/dostk/acnt", "ka00001"),
-    (probe.TOKEN_URL, None),
-])
-def test_wrapper_blocks_second_call_variants(url, api):
-    inner = Fake()
-    w = probe.TwoCallTransport(inner)
-    w(probe.TOKEN_URL, {}, b"", 1)
-    with pytest.raises(probe.FormatProbeError):
-        w(url, {"api-id": api} if api else {}, b"", 1)
-    assert len(inner.calls) == 1
-
-
-def test_wrapper_no_third_call_and_no_retry_after_inner_error():
+def test_account_guard_no_retry_after_inner_error():
     calls = []
 
     def inner(url, headers, body, timeout):
         calls.append(url)
         raise OSError("x")
-    w = probe.TwoCallTransport(inner)
+    w = probe.SingleAccountCall(inner)
     with pytest.raises(OSError):
-        w(probe.TOKEN_URL, {}, b"", 1)
-    with pytest.raises(probe.FormatProbeError):          # 실패한 단계 재시도 불가
-        w(probe.TOKEN_URL, {}, b"", 1)
+        w(probe.ACCOUNT_URL, {"api-id": "ka00001"}, b"", 1)
+    with pytest.raises(probe.FormatProbeError):          # 실패한 호출 재시도 불가
+        w(probe.ACCOUNT_URL, {"api-id": "ka00001"}, b"", 1)
     assert len(calls) == 1
 
 
@@ -241,7 +227,11 @@ def test_workflow_hardening():
     assert "inputs." not in tok["run"] + acct["run"]       # 입력은 shell 에 보간하지 않음
     assert "upload-artifact" not in text and "cache" not in text
     for st in (tok, acct):
-        assert "python3 -I ops/kiwoom_demo_account_format_probe.py" in st["run"]
+        assert "uv run --frozen --no-dev --no-sync python -I ops/kiwoom_demo_account_format_probe.py" in st["run"]
+        assert "python3" not in st["run"]
+    sync = next(s for s in steps if "uv sync" in s.get("run", ""))       # 비밀값 없는 단계에서만 의존성 설치
+    assert "env" not in sync and "uv sync --frozen --no-dev" in sync["run"]
+    assert steps.index(sync) < steps.index(tok)
 
 
 TOKEN_ENV = {k: v for k, v in ENV.items()
@@ -251,7 +241,7 @@ TOKEN_ENV = {k: v for k, v in ENV.items()
 def test_token_only_default_one_call_no_account_secret(capsys):
     f = Fake()
     rc, out = run(f, TOKEN_ENV, capsys)          # 모드 미지정 = token_only, 계좌 Secret 없음
-    assert rc == 0 and len(f.calls) == 1 and f.calls[0][0] == probe.TOKEN_URL
+    assert rc == 0 and len(f.calls) == 1 and f.calls[0][0] == TOKEN_URL
     assert out.strip() == "TOKEN_ONLY_OK stage=token http_status=200 return_code=0"
     for secret in (KEY, SECRET, TOKEN):
         assert secret not in out
@@ -372,51 +362,49 @@ def test_bounded_transport_reads_limited_body(monkeypatch):
 @pytest.mark.parametrize("mode,fail_at,stage,code", [
     ("token_only", 0, "token", 7), ("account", 0, "token", 7), ("account", 1, "ka00001", 9)])
 def test_default_transport_http_error_diagnostics(monkeypatch, capsys, mode, fail_at, stage, code):
+    """토큰은 기본(실제 HTTPAdapter) 경로에서 소켓 전송 단계만 대체, ka00001 은 urllib opener 를 대체한다."""
     import io
     import urllib.error
-    opened, closed = [], []
+
+    import requests
+    opened, closed, sent = [], [], []
 
     class Body(io.BytesIO):
         def close(self):
             closed.append(1)
             super().close()
 
+    def err_body():
+        return json.dumps({"return_code": code, "return_msg": "MSG-SENTINEL", "token": TOKEN}).encode()
+
+    def fake_send(self, request, **kwargs):
+        sent.append(request.url)
+        resp = requests.Response()
+        resp.status_code = 400 if fail_at == 0 else 200
+        resp.url = request.url
+        resp.request = request
+        resp.raw = Body(err_body() if fail_at == 0 else json.dumps({"return_code": 0, "token": TOKEN}).encode())
+        return resp
+
     class Opener:
         def open(self, req, timeout=None):
             opened.append(req.full_url)
-            if len(opened) - 1 == fail_at:
-                body = json.dumps({"return_code": code, "return_msg": "MSG-SENTINEL", "token": TOKEN}).encode()
-                raise urllib.error.HTTPError(req.full_url, 400, "RAW-REASON", {}, Body(body))
-            return _Ok()
+            raise urllib.error.HTTPError(req.full_url, 400, "RAW-REASON", {}, Body(err_body()))
 
-    class _Ok:
-        status = 200
-
-        def read(self, n=-1):
-            return json.dumps({"return_code": 0, "token": TOKEN}).encode()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
     monkeypatch.setattr(probe.urllib.request, "build_opener", lambda *a: Opener())
     rc = probe.main(env={**ENV, "KIWOOM_PROBE_MODE": mode})
     out = capsys.readouterr().out
-    assert rc == 1 and len(opened) == fail_at + 1             # 재시도 없음
+    assert rc == 1 and sent == [TOKEN_URL]                    # 토큰 1회, 재시도 없음
+    assert len(opened) == fail_at                             # ka00001 은 토큰 성공 때만 1회
     assert out.strip() == (f"FORMAT_PROBE_FAILED reason=http_status_400 stage={stage} "
                            f"http_status=400 return_code={code}")
-    assert closed                                              # HTTPError 응답 닫음
+    assert closed                                              # 응답 닫음
     for s in (KEY, SECRET, TOKEN, ACCT, "MSG-SENTINEL", "RAW-REASON"):
         assert s not in out
 
 
-def test_existing_audit_unchanged():
-    import subprocess as sp
-    r = sp.run(["git", "diff", "--name-only", "c32b375", "--",
-                "ops/kiwoom_demo_account_audit.py", ".github/workflows/kiwoom_demo_account_audit.yml",
-                "tests/test_kiwoom_demo_account_audit.py", "docs/kiwoom-demo-account-audit.md"],
-               cwd=ROOT, capture_output=True, text=True)
-    assert r.stdout.strip() == ""
+def test_audit_trs_and_domain_unchanged():
     assert audit.ALLOWED_TRS["ka00001"] == "/api/dostk/acnt"
+    assert set(audit.ALLOWED_TRS) == {"ka00001", "ust21070", "ust21110", "ust21150", "ust21050"}
+    assert audit.DEMO_DOMAIN == "https://mockapi.kiwoom.com"

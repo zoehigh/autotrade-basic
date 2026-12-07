@@ -162,6 +162,13 @@ def _block_external_http(monkeypatch):
 
     monkeypatch.setattr(requests.sessions.Session, "request", _blocked)
 
+    # Session.send 로 직접 전송하는 코드(ops 진단 래퍼)도 실제 소켓 전송 단계에서 막습니다.
+    # 테스트는 커스텀 전송 어댑터를 mount 하므로 영향이 없습니다.
+    def _blocked_send(self, request, **kwargs):
+        raise RuntimeError(f"[테스트 차단] 외부 HTTP 호출 금지: {request.method} {request.url}")
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", _blocked_send)
+
 
 def _get_marked_brokers(item) -> set:
     """테스트에 지정된 브로커 마커 집합을 반환합니다."""

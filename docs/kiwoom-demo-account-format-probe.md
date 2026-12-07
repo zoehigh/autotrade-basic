@@ -9,10 +9,13 @@
 - 진단은 단계, HTTP 상태, 엄격 검증한 return_code(정수, bool 제외, 절대값 ≤ 999999, 아니면 `none`)만 냅니다.
   오류 본문은 4096바이트까지만 읽어 `return_code` 만 추출하며, 원문·`return_msg`·예외·토큰·자격증명은 출력하지 않습니다.
 - 재시도·실전 폴백 없음. 실패해도 재호출하지 않습니다.
+- 토큰은 감사와 동일하게 운영 `src/broker/kiwoom/auth.py` `get_access_token` 을 호출해 발급합니다 (중복 구현 없음, 매 실행 새 프로세스에서 실제 인증,
+  메모리 캐시 호출 전후 비움, 리다이렉트는 `http_status_3xx` 로 거부). 자세한 내용은 `docs/kiwoom-demo-account-audit.md`.
+  워크플로는 `uv sync --frozen --no-dev` 후 `uv run --frozen --no-dev --no-sync python -I` 로 실행합니다.
 
 ## 동작 (account 모드)
 - 모의 토큰 URL 1회 → 모의 `/api/dostk/acnt` `ka00001` 1회. 재시도·실전 폴백·리다이렉트·다른 TR 없음.
-  전송 계층은 2단계 상태기계 허용목록으로 감싸 이 두 호출 외에는 네트워크 전에 차단합니다.
+  토큰은 래퍼가 고정 URL 1회만 허용하고, ka00001 전송은 정확한 URL·`api-id=ka00001` 1회만 통과시키며 그 밖의 호출은 네트워크 전에 차단합니다.
 - `return_code` 는 정수 0 이어야 하고, `acctNo` 는 ASCII 숫자 정확히 10자리 문자열이어야 합니다 (정규화·패딩 없음).
 - 실제 앞 8자리와 기대값을 메모리에서 `hmac.compare_digest` 로 비교합니다.
 - 성공 출력은 JSON 한 줄뿐: `length`, `numeric`, `suffix2`, `prefix_match`.

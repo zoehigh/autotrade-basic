@@ -31,7 +31,14 @@ Actions → `Kiwoom Demo account audit (read-only)` → Run workflow (ref = `mai
 ## 호출 범위 (코드의 명시적 허용 목록, 공식 가이드 스키마 확인 완료)
 
 토큰 발급 + 아래 TR. 도메인은 `https://mockapi.kiwoom.com` 고정(실전 폴백 없음), 재시도·리다이렉트 없음.
-주문/취소 TR, state·캐시·원장·텔레그램·거래 코드 import 는 없습니다 (stdlib 만).
+주문/취소 TR, state·캐시·원장·텔레그램·config·브로커 어댑터 import 는 없습니다.
+
+토큰 발급은 운영 코드와 **같은** `src/broker/kiwoom/auth.py` `get_access_token` 을 호출합니다 (별도 토큰 구현 없음, `auth.py` 는 변경하지 않음).
+그 호출 동안만 `auth.requests` 를 좁은 범위의 `requests.Session` 래퍼로 바꿔 고정 모의 토큰 URL 1회·리다이렉트 금지(3xx 는 `http_status_3xx` 로 거부, 후속 요청 0건)·
+재시도/환경 프록시 없음·응답 4096바이트 상한을 강제하고, HTTP 상태와 안전한 숫자 `return_code` 만 진단으로 기록합니다.
+래퍼는 모든 종료 경로에서 원복되고 메모리 토큰 캐시는 호출 전후에 비우므로(매 실행 새 프로세스에서 실제 인증) 캐시된 성공이 없습니다.
+조회 TR 전송은 기존 `urllib` 전송을 그대로 씁니다. 워크플로는 `uv sync --frozen --no-dev` 로 잠금 파일의 의존성(requests)을 설치한 뒤
+`uv run --frozen --no-dev --no-sync python -I` 로 실행합니다 (비밀값은 실행 step 에만 주입).
 
 | TR | 경로 | 요청 | 검증하는 응답 필드 |
 |---|---|---|---|
