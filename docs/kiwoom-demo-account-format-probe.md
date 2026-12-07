@@ -1,6 +1,6 @@
 # Kiwoom Demo 계좌번호 형식 프로브
 
-최소 범위의 수동 dispatch 프로브입니다 (`kiwoom_demo_account_format_probe.yml`, main 전용, 입력 없음).
+최소 범위의 수동 dispatch 프로브입니다 (`kiwoom_demo_account_format_probe.yml`, main 전용, 입력 `mode`).
 
 ## 모드 (workflow 입력 `mode`)
 - `token_only`(기본): 모의 토큰 발급 **최대 1회** 후 종료. ka00001·계좌 Secret(`KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE`) 미사용
