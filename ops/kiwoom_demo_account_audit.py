@@ -144,6 +144,14 @@ class _CheckedResponse:
         return self._data
 
 
+class _NoRedirectSession(requests.Session):
+    """리다이렉트 후속 요청 준비 자체를 하지 않는 세션. requests 는 allow_redirects=False 여도 resolve_redirects 로
+    r._next 를 준비하며 3xx 본문 전체(resp.content)를 읽으므로, 빈 이터레이터로 막아 상한 4096B 를 지킨다."""
+
+    def resolve_redirects(self, resp, req, **kwargs):
+        return iter(())
+
+
 class _TokenRequests:
     """auth.requests 대신 끼우는 좁은 범위 래퍼. 고정 모의 토큰 URL 1회만, 리다이렉트·재시도·환경 프록시 없음.
     HTTP 상태와 안전한 숫자 return_code 만 diag 에 기록하고(본문·헤더 미저장), 비정상 응답은 고정 코드로 거부한다."""
@@ -157,7 +165,7 @@ class _TokenRequests:
         self._calls += 1
         if self._calls != 1 or url != DEMO_DOMAIN + TOKEN_PATH:
             raise AuditError("request_not_allowed")
-        with requests.Session() as session:
+        with _NoRedirectSession() as session:
             session.trust_env = False
             session.mount("https://", self._adapter or requests.adapters.HTTPAdapter(max_retries=0))
             prepared = session.prepare_request(requests.Request("POST", url, headers=headers, json=json))

@@ -488,3 +488,22 @@ def test_workflow_static_constraints():
     for banned in ("TELEGRAM", "trading_bot", "TRADE_MODE", "repository_dispatch", "schedule:"):
         assert banned not in text, banned
     assert "actions/cache" not in text and "upload-artifact" not in text
+
+
+def test_redirect_with_large_body_is_bounded_and_not_followed(capsys):
+    """3xx 큰 본문도 requests 의 resolve_redirects 가 통째로 읽지 못하게 상한(4096+청크)만 읽고 고정 코드로 거부."""
+    original = audit._kiwoom_auth.requests
+    big = b"X" * 5_000_000
+    adapter = TokenAdapter(lambda url, headers, body, timeout: (302, {"location": "https://api.kiwoom.com/x"}, big))
+    diag = audit.TokenDiag()
+    with pytest.raises(audit.AuditError) as ei:
+        audit.fetch_token(KEY, SECRET, adapter=adapter, diag=diag)
+    assert ei.value.code == "http_status_302"        # transport_error 아님
+    assert len(adapter.sent) == 1                     # 후속 요청 없음
+    assert adapter.sent[0]["url"] == audit.DEMO_DOMAIN + audit.TOKEN_PATH
+    assert adapter.bodies[0].max_pos <= 4096 + 1024   # 상한 + 1청크
+    assert diag.status == 302
+    assert audit._kiwoom_auth.requests is original
+    assert audit._kiwoom_auth._cached_token is None
+    out = capsys.readouterr()
+    assert KEY not in out.out + out.err and SECRET not in out.out + out.err
