@@ -1,11 +1,14 @@
 """Kiwoom Demo 읽기 전용 계좌 감사 (수동 dispatch 전용).
 
 호출: 토큰 발급 + 허용 목록의 조회 TR 5개(ka00001 ust21070 ust21110 ust21150 ust21050)뿐입니다.
+토큰 발급은 운영 코드와 같은 src/broker/kiwoom/auth.py get_access_token 을 그대로 호출합니다(중복 구현 없음).
+그 호출 동안만 auth 모듈의 requests 를 좁은 범위의 Session 래퍼로 바꿔(리다이렉트 금지·재시도 없음·고정 모의 URL 1회·응답 4096바이트 상한)
+진단(HTTP 상태·안전한 숫자 return_code)을 기록하고, 모든 종료 경로에서 원복하며 메모리 토큰 캐시를 호출 전후에 비웁니다.
 도메인은 모의(mockapi.kiwoom.com) 고정이며 실전 도메인 폴백은 없습니다.
 요청·응답 스키마는 공식 가이드(키움 OpenAPI 포털 API 가이드) 문서 기준입니다.
 
 이 파일이 하지 않는 것:
-  - broker/config/state/pipeline/trading_bot/market_data/telegram import (주문 가능 코드 미사용, stdlib 만)
+  - config/state/pipeline/trading_bot/market_data/telegram/어댑터 import (주문 가능 코드 미사용; broker.kiwoom.auth 와 requests 만 추가 사용)
   - state·캐시·원장 읽기/쓰기, 주문·취소, 재시도, 리다이렉트 추적
   - 원본 응답·토큰·자격증명·계좌번호·보유/금액 값 출력 (개수와 0/비0 불리언, 고정 코드만 출력)
 계좌 소유는 ka00001 의 acctNo 를 기대 계좌(KIWOOM_AUDIT_EXPECTED_ACCOUNT)와 메모리에서 상수시간 비교하고,
@@ -18,9 +21,19 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
+
+import requests
+
+# python3 -I 는 스크립트 디렉터리를 sys.path 에 넣지 않으므로 src/ 만 명시적으로 추가한다 (broker.kiwoom.auth 재사용).
+_SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from broker.kiwoom import auth as _kiwoom_auth  # noqa: E402  (운영과 동일한 토큰 발급 구현)
 
 DEMO_DOMAIN = "https://mockapi.kiwoom.com"
 OPERATIONAL_REF = "refs/heads/main"
@@ -38,6 +51,8 @@ ALLOWED_TRS = {
 MAX_PAGES = 50
 MAX_RANGE_DAYS = 31
 HTTP_TIMEOUT = 15
+MAX_BODY_BYTES = 4096     # 응답 본문 상한 (초과 시 파싱하지 않음)
+MAX_RETURN_CODE = 999999  # 출력 허용 return_code 절대값 상한
 RATE_WAIT = 1.0           # 모의 계좌 1회/초
 ET = ZoneInfo("America/New_York")
 KST = ZoneInfo("Asia/Seoul")
@@ -101,17 +116,117 @@ def _return_code(data: dict):
     return code
 
 
-# ── 인증 ─────────────────────────────────────────────────────────────
-def fetch_token(transport, app_key: str, app_secret: str) -> str:
+# ── 인증 (운영 auth.get_access_token 재사용) ──────────────────────────
+def safe_return_code(raw):
+    """본문에서 return_code 만 엄격하게 추출: 크기 상한 이내 JSON 객체의 정수(bool 제외, 절대값 상한 이내). 아니면 None."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_BODY_BYTES:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    code = data.get("return_code") if isinstance(data, dict) else None
+    if isinstance(code, bool) or not isinstance(code, int) or abs(code) > MAX_RETURN_CODE:
+        return None
+    return code
+
+
+class _CheckedResponse:
+    """auth 가 쓰는 raise_for_status()/json() 만 제공. 상태·본문은 이미 검증이 끝난 값입니다."""
+
+    def __init__(self, data: dict):
+        self._data = data
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._data
+
+
+class _NoRedirectSession(requests.Session):
+    """리다이렉트 후속 요청 준비 자체를 하지 않는 세션. requests 는 allow_redirects=False 여도 resolve_redirects 로
+    r._next 를 준비하며 3xx 본문 전체(resp.content)를 읽으므로, 빈 이터레이터로 막아 상한 4096B 를 지킨다."""
+
+    def resolve_redirects(self, resp, req, **kwargs):
+        return iter(())
+
+
+class _TokenRequests:
+    """auth.requests 대신 끼우는 좁은 범위 래퍼. 고정 모의 토큰 URL 1회만, 리다이렉트·재시도·환경 프록시 없음.
+    HTTP 상태와 안전한 숫자 return_code 만 diag 에 기록하고(본문·헤더 미저장), 비정상 응답은 고정 코드로 거부한다."""
+
+    def __init__(self, adapter, diag):
+        self._adapter = adapter
+        self._diag = diag
+        self._calls = 0
+
+    def post(self, url, headers=None, json=None, timeout=None):   # requests.post 시그니처
+        self._calls += 1
+        if self._calls != 1 or url != DEMO_DOMAIN + TOKEN_PATH:
+            raise AuditError("request_not_allowed")
+        with _NoRedirectSession() as session:
+            session.trust_env = False
+            session.mount("https://", self._adapter or requests.adapters.HTTPAdapter(max_retries=0))
+            prepared = session.prepare_request(requests.Request("POST", url, headers=headers, json=json))
+            resp = session.send(prepared, timeout=timeout, allow_redirects=False, stream=True)
+            try:
+                status = resp.status_code
+                raw = b""
+                for chunk in resp.iter_content(1024):
+                    raw += chunk
+                    if len(raw) > MAX_BODY_BYTES:
+                        raw = b""                     # 상한 초과 → 파싱하지 않음
+                        break
+            finally:
+                resp.close()
+        self._diag.status = status if isinstance(status, int) and not isinstance(status, bool) else None
+        self._diag.return_code = safe_return_code(raw)
+        if status != 200:                             # 3xx(리다이렉트 거부)·4xx·5xx
+            raise AuditError(f"http_status_{status}" if self._diag.status is not None else "http_status_invalid")
+        try:
+            data = _loads(raw)
+        except (ValueError, TypeError):
+            raise AuditError("response_not_json") from None
+        if not isinstance(data, dict):
+            raise AuditError("response_not_object")
+        _return_code(data)                            # 없음/비정수(bool 포함)는 여기서 fail-closed
+        return _CheckedResponse(data)
+
+
+_loads = json.loads   # post() 의 매개변수 json 이 모듈 json 을 가리므로 별칭 사용
+
+
+class TokenDiag:
+    """토큰 호출의 HTTP 상태/return_code 기록용 (기본 진단 객체)."""
+
+    def __init__(self):
+        self.status = None
+        self.return_code = None
+
+
+def fetch_token(app_key: str, app_secret: str, adapter=None, diag=None) -> str:
+    """운영과 같은 auth.get_access_token 으로 모의 토큰 1회 발급. adapter 는 테스트용 requests 전송 어댑터.
+    메모리 토큰 캐시를 호출 전후에 비우고 auth.requests 는 모든 종료 경로에서 원복한다. 실패는 고정 코드만."""
     if not app_key or not app_secret:
         raise AuditError("credentials_missing")
-    _, data = _post_json(
-        transport, TOKEN_PATH, {},
-        {"grant_type": "client_credentials", "appkey": app_key, "secretkey": app_secret},
-    )
-    if _return_code(data) != 0:
-        raise AuditError("auth_failed")
-    token = data.get("token")
+    diag = TokenDiag() if diag is None else diag
+    original = _kiwoom_auth.requests
+    _kiwoom_auth.clear_cached_token()
+    _kiwoom_auth.requests = _TokenRequests(adapter, diag)
+    try:
+        token = _kiwoom_auth.get_access_token(DEMO_DOMAIN, app_key, app_secret, timeout=HTTP_TIMEOUT)
+    except AuditError:
+        raise
+    except RuntimeError:                              # auth: return_code != 0
+        raise AuditError("auth_failed") from None
+    except KeyError:                                  # auth: token 필드 없음
+        raise AuditError("token_missing") from None
+    except Exception:                                 # 연결·타임아웃·SSL 등 (원문 미노출)
+        raise AuditError("transport_error") from None
+    finally:
+        _kiwoom_auth.requests = original
+        _kiwoom_auth.clear_cached_token()
     if not isinstance(token, str) or not token:
         raise AuditError("token_missing")
     return token
@@ -313,13 +428,13 @@ def audit_unfilled(transport, token: str, start: date, end: date, sleep) -> dict
 
 
 def run_audit(transport, app_key: str, app_secret: str, expected_account: str,
-              start_raw: str, end_raw: str, sleep=time.sleep, now=None) -> dict:
+              start_raw: str, end_raw: str, sleep=time.sleep, now=None, token_adapter=None) -> dict:
     """감사 실행. 실패 시 AuditError(code) — 부분 결과는 반환하지 않습니다."""
     kst_today, et_today = current_dates(now)
     start, end = resolve_range(start_raw, end_raw, kst_today, et_today)   # 네트워크 호출 전에 검증
     if not isinstance(expected_account, str) or not expected_account:
         raise AuditError("expected_account_missing")
-    token = fetch_token(transport, app_key, app_secret)
+    token = fetch_token(app_key, app_secret, token_adapter)
     report = {"domain": "demo",
               "coverage": {"start": start.isoformat(), "end": end.isoformat(),
                            "range_days": (end - start).days + 1,
@@ -339,7 +454,7 @@ def run_audit(transport, app_key: str, app_secret: str, expected_account: str,
     return report
 
 
-def main(argv=None, env=None, transport=default_transport, sleep=time.sleep, now=None) -> int:
+def main(argv=None, env=None, transport=default_transport, sleep=time.sleep, now=None, token_adapter=None) -> int:
     env = os.environ if env is None else env
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 2:
@@ -350,7 +465,7 @@ def main(argv=None, env=None, transport=default_transport, sleep=time.sleep, now
         return 1
     try:
         report = run_audit(transport, env.get("KIWOOM_APP_KEY", ""), env.get("KIWOOM_APP_SECRET", ""),
-                           env.get("KIWOOM_AUDIT_EXPECTED_ACCOUNT", ""), args[0], args[1], sleep, now)
+                           env.get("KIWOOM_AUDIT_EXPECTED_ACCOUNT", ""), args[0], args[1], sleep, now, token_adapter)
     except AuditError as e:
         print(f"AUDIT_FAILED reason={e.code}")
         return 1

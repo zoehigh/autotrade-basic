@@ -1,6 +1,6 @@
 # Kiwoom Demo 읽기 전용 계좌 감사 — 수동 dispatch 전용
 #
-# 토큰 + ka00001/ust21070/ust21110/ust21150/ust21050 조회만 호출합니다 (모의 도메인 고정).
+# 토큰(운영 src/broker/kiwoom/auth.py 재사용; uv sync --frozen 으로 프로젝트 의존성 설치) + ka00001/ust21070/ust21110/ust21150/ust21050 조회만 호출합니다 (모의 도메인 고정).
 # 주문·취소·state·캐시·원장·텔레그램 접근 없음. 출력은 집계 개수와 고정 코드뿐입니다.
 # 계좌 소유는 Environment Secret KIWOOM_AUDIT_EXPECTED_ACCOUNT(사용자가 화면 확인 후 등록)와
 # ka00001 acctNo 를 메모리에서 상수시간 비교하며, 불일치면 이후 TR 을 호출하지 않습니다.
@@ -50,6 +50,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: uv 설치
+        uses: astral-sh/setup-uv@v5
+
+      - name: 의존성 설치 (잠금 파일 고정, 비밀값 없음)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-dev
+
       - name: 읽기 전용 감사
         shell: bash
         env:
@@ -60,4 +69,4 @@ jobs:
           IN_END: ${{ inputs.end_date }}
         run: |
           set -euo pipefail
-          python3 -I ops/kiwoom_demo_account_audit.py "$IN_START" "$IN_END"
+          uv run --frozen --no-dev --no-sync python -I ops/kiwoom_demo_account_audit.py "$IN_START" "$IN_END"

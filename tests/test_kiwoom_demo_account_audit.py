@@ -15,6 +15,7 @@ for _p in (ROOT / "ops",):
         sys.path.insert(0, str(_p))
 
 import kiwoom_demo_account_audit as audit  # noqa: E402
+from kiwoom_token_fakes import TokenAdapter  # noqa: E402
 
 SCRIPT = ROOT / "ops" / "kiwoom_demo_account_audit.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "kiwoom_demo_account_audit.yml"
@@ -70,7 +71,7 @@ def ok(rows):
 
 
 def run(fake, start="20261206", end="20261207", sleep=lambda s: None, expected=ACCT, now=NOW):
-    return audit.run_audit(fake, KEY, SECRET, expected, start, end, sleep, now=now)
+    return audit.run_audit(fake, KEY, SECRET, expected, start, end, sleep, now=now, token_adapter=TokenAdapter(fake))
 
 
 def fail_code(fake, **kw):
@@ -135,7 +136,8 @@ def test_auth_failures_fail_closed_without_further_calls(resp):
 def test_missing_credentials_no_calls():
     fake = FakeKiwoom()
     with pytest.raises(audit.AuditError) as ei:
-        audit.run_audit(fake, "", SECRET, ACCT, "20261207", "20261207", lambda s: None, now=NOW)
+        audit.run_audit(fake, "", SECRET, ACCT, "20261207", "20261207", lambda s: None, now=NOW,
+                        token_adapter=TokenAdapter(fake))
     assert ei.value.code == "credentials_missing" and fake.calls == []
 
 
@@ -396,7 +398,7 @@ def _all_output(capsys, fake, argv=None, expected=ACCT):
     env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main",
            "KIWOOM_APP_KEY": KEY, "KIWOOM_APP_SECRET": SECRET,
            "KIWOOM_AUDIT_EXPECTED_ACCOUNT": expected}
-    rc = audit.main(list(argv), env, fake, lambda s: None, NOW)
+    rc = audit.main(list(argv), env, fake, lambda s: None, NOW, TokenAdapter(fake))
     out = capsys.readouterr()
     return rc, out.out + out.err
 
@@ -439,11 +441,11 @@ def test_mismatch_and_bad_field_output_has_no_values(capsys, monkeypatch):
 def test_main_refuses_outside_main_in_actions(env):
     fake = FakeKiwoom()
     env = dict(env, KIWOOM_APP_KEY=KEY, KIWOOM_APP_SECRET=SECRET, KIWOOM_AUDIT_EXPECTED_ACCOUNT=ACCT)
-    assert audit.main(["20261101", "20261101"], env, fake, lambda s: None) == 1
+    assert audit.main(["20261101", "20261101"], env, fake, lambda s: None, token_adapter=TokenAdapter(fake)) == 1
     assert fake.calls == []
 
 
-def test_script_imports_only_stdlib_no_trading_code():
+def test_script_imports_no_trading_code():
     tree = ast.parse(SCRIPT.read_text())
     mods = set()
     for node in ast.walk(tree):
@@ -451,10 +453,16 @@ def test_script_imports_only_stdlib_no_trading_code():
             mods |= {a.name.split(".")[0] for a in node.names}
         elif isinstance(node, ast.ImportFrom):
             mods.add((node.module or "").split(".")[0])
-    assert mods <= {"decimal", "hmac", "json", "os", "sys", "time", "urllib", "datetime", "zoneinfo"}, mods
+    # 표준 라이브러리 + requests(세션 래퍼) + broker.kiwoom.auth(운영 토큰 발급 재사용)뿐
+    assert mods <= {"decimal", "hmac", "json", "os", "sys", "time", "urllib", "datetime", "zoneinfo",
+                    "pathlib", "requests", "broker"}, mods
+    broker_imports = [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and (n.module or "").startswith("broker")]
+    assert broker_imports == ["broker.kiwoom"]            # from broker.kiwoom import auth 만
     text = SCRIPT.read_text()
-    assert "ust2000" not in text and "place_order" not in text and "requests" not in text
+    assert "ust2000" not in text and "place_order" not in text
     assert "501724" not in text          # 자료 없음 특례 제거
+    assert "/oauth2/token" not in text.replace("TOKEN_PATH = \"/oauth2/token\"", "")   # 토큰 요청 본문 중복 구현 없음
+    assert '"grant_type"' not in text and '"secretkey"' not in text
 
 
 def test_workflow_static_constraints():
@@ -475,6 +483,27 @@ def test_workflow_static_constraints():
     for name in ("KIWOOM_APP_KEY", "KIWOOM_APP_SECRET", "KIWOOM_AUDIT_EXPECTED_ACCOUNT"):
         assert f"secrets.{name}" in text
     assert text.count("secrets.") == 3
+    assert "uv sync --frozen --no-dev" in text and "python3 -I" not in text
+    assert "uv run --frozen --no-dev --no-sync python -I ops/kiwoom_demo_account_audit.py" in text
     for banned in ("TELEGRAM", "trading_bot", "TRADE_MODE", "repository_dispatch", "schedule:"):
         assert banned not in text, banned
     assert "actions/cache" not in text and "upload-artifact" not in text
+
+
+def test_redirect_with_large_body_is_bounded_and_not_followed(capsys):
+    """3xx 큰 본문도 requests 의 resolve_redirects 가 통째로 읽지 못하게 상한(4096+청크)만 읽고 고정 코드로 거부."""
+    original = audit._kiwoom_auth.requests
+    big = b"X" * 5_000_000
+    adapter = TokenAdapter(lambda url, headers, body, timeout: (302, {"location": "https://api.kiwoom.com/x"}, big))
+    diag = audit.TokenDiag()
+    with pytest.raises(audit.AuditError) as ei:
+        audit.fetch_token(KEY, SECRET, adapter=adapter, diag=diag)
+    assert ei.value.code == "http_status_302"        # transport_error 아님
+    assert len(adapter.sent) == 1                     # 후속 요청 없음
+    assert adapter.sent[0]["url"] == audit.DEMO_DOMAIN + audit.TOKEN_PATH
+    assert adapter.bodies[0].max_pos <= 4096 + 1024   # 상한 + 1청크
+    assert diag.status == 302
+    assert audit._kiwoom_auth.requests is original
+    assert audit._kiwoom_auth._cached_token is None
+    out = capsys.readouterr()
+    assert KEY not in out.out + out.err and SECRET not in out.out + out.err

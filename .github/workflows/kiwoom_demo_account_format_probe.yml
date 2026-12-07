@@ -43,6 +43,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: uv 설치
+        uses: astral-sh/setup-uv@v5
+
+      - name: 의존성 설치 (잠금 파일 고정, 비밀값 없음)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-dev
+
       - name: 토큰 프로브 (token_only)
         if: github.ref == 'refs/heads/main' && inputs.mode == 'token_only'
         shell: bash
@@ -52,7 +61,7 @@ jobs:
           KIWOOM_APP_SECRET: ${{ secrets.KIWOOM_APP_SECRET }}
         run: |
           set -euo pipefail
-          python3 -I ops/kiwoom_demo_account_format_probe.py
+          uv run --frozen --no-dev --no-sync python -I ops/kiwoom_demo_account_format_probe.py
 
       - name: 형식 프로브 (account)
         if: github.ref == 'refs/heads/main' && inputs.mode == 'account'
@@ -64,4 +73,4 @@ jobs:
           KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE: ${{ secrets.KIWOOM_AUDIT_EXPECTED_ACCOUNT_BASE }}
         run: |
           set -euo pipefail
-          python3 -I ops/kiwoom_demo_account_format_probe.py
+          uv run --frozen --no-dev --no-sync python -I ops/kiwoom_demo_account_format_probe.py
