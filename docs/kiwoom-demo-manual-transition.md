@@ -24,18 +24,19 @@ Kiwoom Demo 정기 실행(DRY/LIVE/PREVIEW/APPROVE/EXECUTE)은 **state 를 만�
    (아니면 초기 state 가 틀립니다 — 중단).
 2. **epoch/라벨 정리**: 새 계좌 = 새 `KIWOOM_ACCOUNT_BINDING` 라벨 + **새 epoch**. 이전에 쓴 epoch 를 재사용하지 않습니다.
    `ACCOUNT_FINGERPRINT_SECRET` 은 회전하지 않습니다. epoch/비밀값 관리는 운영자가 기록합니다.
-3. **오프라인 생성**: 브로커 키 없이 `ACCOUNT_FINGERPRINT_SECRET`/라벨만 환경에 두고 (`.env` 는 읽지 않음)
-   ```
-   python3 ops/kiwoom_manual_transition.py generate --symbols TQQQ:NAS,SOXL:NYS --epoch N --out initial.state.json
-   ```
-   출력의 `sha256`·`guard_digest`(비밀 아님)를 기록합니다. 종목은 운영 `SYMBOLS` 와 같아야 합니다.
-4. **독립 검증**: 다른 사람/다른 환경이 같은 입력으로 다시 생성(또는 `validate`)해 **같은 sha256** 임을 확인합니다.
-   `ack-text` 로 설치 확인 문구를 계산합니다. 중복 생성은 주문이 아니며 같은 해시가 나오는 것이 정상입니다.
+3. **생성 확인 (`generate_only`, 기본)**: Actions `Kiwoom Demo manual state install` 을 `mode=generate_only`,
+   `symbols` 만 입력해 실행합니다. `ACCOUNT_FINGERPRINT_SECRET` 은 Environment 밖으로 꺼내지 않습니다.
+   main ref·전체 종목·epoch·같은 epoch 캐시 0건을 확인한 뒤 초기 state 를 임시로 만들어 검증하고 지웁니다.
+   state·캐시·artifact 는 남기지 않습니다.
+4. **재현성 확인과 값 검토**: 같은 실행의 새 러너가 다시 만들어 `sha256`·`guard_digest` 가 같을 때만
+   `expected_sha256`·`expected_guard_digest`·`confirm` 문구를 요약에 출력합니다(비밀 아님).
+   이것은 **실행 재현성 확인**이며 독립적인 코드 검증이 아닙니다 (같은 코드·같은 비밀값).
+   잘못 설정한 계좌 라벨/epoch 는 잡지 못하므로 승인자가 Environment 변수를 직접 확인합니다.
 5. **승인 + 비공개 기록**: 작업자≠승인자 승인. 비공개 기록에 아래를 묶어 남깁니다 (저장소/공개 로그 밖).
    - epoch · 계좌 라벨/가드 요약 · initial state sha256 · 설치 캐시 키(`state-vN-kiwoom-demo-<run_id>`)
    - 설치 workflow 의 run id + attempt · 새 러너 확인 결과 · 운영 시작 승인 · 복구 결정
-6. **설치**: Actions `Kiwoom Demo manual state install`(수동 dispatch) 를 실행합니다 (입력: symbols, expected_sha256,
-   expected_guard_digest, confirm). 이 워크플로는 (a) 같은 epoch 캐시가 **0건**임을 캐시 API 로 확인 — 서비스 오류·
+6. **설치 (별도 승인)**: 같은 워크플로를 `mode=install` 로 실행합니다 (입력: symbols, 승인한 expected_sha256,
+   expected_guard_digest, confirm). install 은 (a) 같은 epoch 캐시가 **0건**임을 캐시 API 로 확인 — 서비스 오류·
    해석 불가는 실패, (b) 오프라인과 같은 코드로 생성·검증·no-clobber 설치, (c) gpg 암호화 + 복호화 왕복 +
    바이트·해시 비교(실패 시 이후 단계 없음), (d) 정확한 키로 캐시 저장, (e) 암호화본만 artifact 업로드합니다.
    워크플로는 캐시에 접근하기 **전에** (두 잡 모두) ① 실행 ref 가 운영 ref(`refs/heads/main`)인지, ② 입력 종목이 운영
@@ -53,6 +54,18 @@ Kiwoom Demo 정기 실행(DRY/LIVE/PREVIEW/APPROVE/EXECUTE)은 **state 를 만�
    (저장소 밖 안전한 곳에 암호화본 + sha256)을 반드시 별도로 합니다. 암호화·해시는 "최신/미사용"을 증명하지 않습니다.
 9. **운영 시작 (별도 승인)**: 위가 모두 끝난 뒤 별도 승인으로만 정기 거래를 켭니다. 첫 SETTLE/DRY 로 state 채택을 확인하고
    LIVE 는 그 다음입니다.
+
+## 모의계좌 갱신 시
+
+1. 정기 실행을 끄고 진행 중 실행·미정산이 없는지 확인한 뒤 기존 state 를 백업합니다.
+2. API 키 두 개 갱신, **epoch 증가**, `KIWOOM_ACCOUNT_BINDING` 갱신. 지문 비밀값은 유지합니다.
+3. 전체 계좌 대조([감사 문서](kiwoom-demo-account-audit.md))를 실행합니다. 인증도 여기서 확인되므로
+   토큰/계좌 프로브는 장애 진단용입니다. 예수금은 사용자가 앱에서 확인합니다.
+4. `generate_only` → 승인 → `install` → DRY → Demo LIVE (각 단계 별도 승인).
+
+현재 전체 대조는 `KIWOOM_AUDIT_EXPECTED_ACCOUNT` 에 **10자리**가 필요합니다. 앱에 표시되는 8자리 기준 대조는
+후속 유지보수 과제이며 아직 구현되지 않았습니다. 그때까지는 [형식 프로브](kiwoom-demo-account-format-probe.md)로
+뒤 2자리를 확인합니다.
 
 ## 금지·주의
 
@@ -73,6 +86,6 @@ Kiwoom Demo 정기 실행(DRY/LIVE/PREVIEW/APPROVE/EXECUTE)은 **state 를 만�
 |---|---|
 | `src/kiwoom_manual_state.py` | 순수 생성/검증/설치 (stdlib + `kiwoom_trusted_guard` 만) |
 | `ops/kiwoom_manual_transition.py` | CLI: `generate` · `validate` · `ack-text` · `install` · `verify-restored` |
-| `.github/workflows/kiwoom_manual_state_install.yml` | 수동 dispatch 전용 캐시 핸드오프 (권한 최소, 브로커 비밀 없음) |
+| `.github/workflows/kiwoom_manual_state_install.yml` | 수동 dispatch 전용: 생성 확인(`generate_only`)·캐시 설치(`install`) (권한 최소, 브로커 비밀 없음) |
 
 테스트: `tests/test_kiwoom_manual_transition.py` (기술 요건), 이 문서 체크리스트는 사람 절차이며 기술 테스트로 대체되지 않습니다.

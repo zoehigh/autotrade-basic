@@ -916,11 +916,77 @@ def test_workflow_cache_key_matches_trade_base_kiwoom_demo_format():
     assert "path: .state.json" in trade
 
 
+def test_workflow_defaults_to_generate_only_and_install_inputs_are_optional():
+    inputs = (_wf().get("on") or _wf().get(True))["workflow_dispatch"]["inputs"]
+    assert inputs["mode"]["default"] == "generate_only"
+    assert inputs["mode"]["options"] == ["generate_only", "install"]
+    for name in ("expected_sha256", "expected_guard_digest", "confirm"):
+        assert inputs[name]["required"] is False
+
+
+def test_workflow_generate_only_jobs_persist_nothing():
+    wf = _wf()
+    assert wf["jobs"]["generate"]["if"] == "inputs.mode == 'generate_only'"
+    assert wf["jobs"]["reproduce"]["needs"] == "generate" and "if" not in wf["jobs"]["reproduce"]
+    assert wf["jobs"]["generate"]["permissions"] == {"contents": "read", "actions": "read"}
+    assert wf["jobs"]["reproduce"]["permissions"] == {"contents": "read"}
+    for name in ("generate", "reproduce"):
+        steps = wf["jobs"][name]["steps"]
+        assert [s["uses"] for s in steps if "uses" in s] == ["actions/checkout@v4"]  # cache/artifact 없음
+        runs = "\n".join(s.get("run", "") for s in steps)
+        for token in (" install \\", ".state.json .", "--target", "gpg", "-X ", "gh cache"):
+            assert token not in runs, token
+        assert '"$GITHUB_REF" != "$OPERATIONAL_REF"' in steps[0]["run"]
+        assert "STATE_BACKUP_PASSPHRASE" not in str(steps)
+    check = [next(s for s in wf["jobs"][j]["steps"] if s.get("name", "").startswith("같은 epoch 캐시 부재"))
+             for j in ("generate", "install")]
+    for step in check:
+        assert '!= "0"' in step["run"] and "exit 1" in step["run"]
+
+
+def _run_step(job, step_name, cwd, env):
+    step = next(s for s in _wf()["jobs"][job]["steps"] if s.get("name", "").startswith(step_name))
+    return subprocess.run(["bash", "-c", step["run"]], cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def test_workflow_generate_only_scripts_reproduce_and_values_are_accepted_by_install(tmp_path):
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    output, summary = tmp_path / "output", tmp_path / "summary"
+    env = {"PATH": os.environ["PATH"], "RUNNER_TEMP": str(runner), "GITHUB_OUTPUT": str(output),
+           "GITHUB_STEP_SUMMARY": str(summary), "KIWOOM_STATE_EPOCH": "2",
+           "ACCOUNT_FINGERPRINT_SECRET": "synthetic-fingerprint-secret",
+           "KIWOOM_ACCOUNT_BINDING": "synthetic-label", "IN_SYMBOLS": "TQQQ:NAS,SOXL:NYS",
+           "OPERATIONAL_SYMBOLS": ""}
+    first = _run_step("generate", "초기 state 생성·검증", ROOT, env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    env.update(FIRST_SHA256=values["sha256"], FIRST_DIGEST=values["guard_digest"])
+    second = _run_step("reproduce", "새 러너 재생성", ROOT, env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert list(runner.iterdir()) == []  # 임시 state 를 남기지 않음
+    ack = next(l for l in summary.read_text().splitlines() if l.startswith("- confirm: "))[len("- confirm: "):]
+    assert ack == f"INSTALL v2-kiwoom-demo guard={values['guard_digest']} sha256={values['sha256']}"
+    assert "synthetic-fingerprint-secret" not in first.stdout + second.stdout + summary.read_text()
+
+    guard = ms.guard_from_env(env, "2")
+    data, sha = ms.generate(["TQQQ", "SOXL"], guard)
+    assert sha == values["sha256"] and ms.install_ack_text(guard, sha) == ack
+
+    # 두 번째 러너의 설정이 달라지면 실패하고 설치 입력값을 내지 않음
+    for change in ({"KIWOOM_ACCOUNT_BINDING": "other-label"}, {"ACCOUNT_FINGERPRINT_SECRET": "other"},
+                   {"FIRST_SHA256": "0" * 64}, {"FIRST_DIGEST": ""}):
+        summary.write_text("")
+        bad = _run_step("reproduce", "새 러너 재생성", ROOT, {**env, **change})
+        assert bad.returncode != 0 and summary.read_text() == "", change
+        assert list(runner.iterdir()) == []
+
+
 # ═══════════════ 7. 절차 문서 (사람 절차 — 기술 보증이 아님) ═══════════════
 def test_procedure_doc_lists_required_manual_steps_and_honest_limits():
     text = DOC.read_text(encoding="utf-8")
     required = [
-        "동시", "읽기 전용", "오프라인 생성", "독립", "승인", "비공개 기록", "설치", "새 러너", "init 종료",
+        "동시", "읽기 전용", "generate_only", "재현성", "독립", "승인", "비공개 기록", "설치", "새 러너", "init 종료",
         "운영 시작", "별도 승인", "재초기화", "금지", "탐지", "epoch", "불확실", "자동 재시도",
         "중복 생성", "만료", "독립 보관", "최신", "복구", "초기 state 로 자동", "잔여 위험",
     ]
@@ -1054,7 +1120,9 @@ def test_workflow_enforces_operational_ref_before_any_cache_access_in_both_jobs(
         assert '"$GITHUB_REF" != "$OPERATIONAL_REF"' in first["run"] and "exit 1" in first["run"]
         assert "if" not in first and "continue-on-error" not in first
         assert _first_cache_or_checkout_index(steps) > 0  # 캐시/checkout 보다 앞
-        assert "if" not in wf["jobs"][name]  # 조건부로 건너뛰어 '성공'처럼 보이게 하지 않음
+    # 조건은 mode 선택뿐 — confirm 은 needs: install 로만 따라감
+    assert wf["jobs"]["install"]["if"] == "inputs.mode == 'install'"
+    assert "if" not in wf["jobs"]["confirm"]
 
 
 def test_workflow_checks_symbols_against_operational_vars_before_cache_in_both_jobs():
