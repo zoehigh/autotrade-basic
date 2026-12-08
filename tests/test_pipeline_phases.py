@@ -2936,6 +2936,66 @@ class TestVerifyOrderAcceptance:
         assert any("허용오차 정책" in p for p in problems), problems
 
 
+class TestVerifyNoHoldingBalance:
+    """get_balance() 의 None 은 보유 0주입니다 — VERIFY 가 '확인 불가'로 오판하지 않아야 합니다."""
+
+    def _setup(self, monkeypatch, tmp_path, *, consumed, history=(), evidence_qty=0):
+        helper = TestVerifyOrderAcceptance()
+        approval, state, broker = helper._setup(
+            monkeypatch, tmp_path,
+            meta_session="2026-10-24", history=list(history), balance_qty=0,
+            order_metas=None if consumed else {},
+        )
+        approval["consumed"] = consumed
+        _write_evidence(tmp_path, balance_qty=evidence_qty)
+        broker.get_balance.return_value = None
+        return approval, state, broker
+
+    def test_unexecuted_approval_with_no_holding_passes(self, monkeypatch, tmp_path):
+        approval, state, broker = self._setup(monkeypatch, tmp_path, consumed=False)
+        assert trading_bot._verify_broker_readonly(approval, state, broker) == []
+
+    def test_accepted_unfilled_order_with_no_holding_passes(self, monkeypatch, tmp_path):
+        row = TestVerifyOrderAcceptance()._filled_row(filled="0", remaining="1")
+        approval, state, broker = self._setup(
+            monkeypatch, tmp_path, consumed=True, history=[row]
+        )
+        assert trading_bot._verify_broker_readonly(approval, state, broker) == []
+
+    def test_filled_buy_but_no_holding_fails(self, monkeypatch, tmp_path):
+        row = TestVerifyOrderAcceptance()._filled_row()
+        approval, state, broker = self._setup(
+            monkeypatch, tmp_path, consumed=True, history=[row]
+        )
+        problems = trading_bot._verify_broker_readonly(approval, state, broker)
+        assert any("기대=1, broker=0" in p for p in problems), problems
+
+    def test_evidence_holding_but_no_row_fails(self, monkeypatch, tmp_path):
+        approval, state, broker = self._setup(
+            monkeypatch, tmp_path, consumed=False, evidence_qty=3
+        )
+        problems = trading_bot._verify_broker_readonly(approval, state, broker)
+        assert any("broker=0" in p for p in problems), problems
+
+    def test_evidence_without_balance_stays_unverifiable(self, monkeypatch, tmp_path):
+        approval, state, broker = self._setup(
+            monkeypatch, tmp_path, consumed=False, evidence_qty=None
+        )
+        problems = trading_bot._verify_broker_readonly(approval, state, broker)
+        assert any("확인할 수 없습니다" in p for p in problems), problems
+
+    def test_full_sale_leaving_no_holding_passes(self, monkeypatch, tmp_path):
+        helper = TestVerifyOrderAcceptance()
+        row = helper._filled_row(side="매도")
+        approval, state, broker = self._setup(
+            monkeypatch, tmp_path, consumed=True, history=[row], evidence_qty=1
+        )
+        approval["orders"] = [dict(_orders_buy()[0], side="SELL")]
+        state["orders_meta"]["NEW1"]["side"] = "SELL"
+        state.update(T=1.0, net_invested=50.0, position_qty=1)
+        assert trading_bot._verify_broker_readonly(approval, state, broker) == []
+
+
 class TestVerifyDeferredBaseline:
     """P2: SETTLE 이 미룬 체결 근거를 VERIFY 가 live 이력과 대조하고 기대 잔고에 반영."""
 

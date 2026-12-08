@@ -28,6 +28,7 @@ from config import SYMBOLS, TRADE_MODE, COMMISSION_RATE, REINVEST, BROKER, BROKE
 from broker import create_broker, validate_run_phase
 from broker.base import (
     AccountFaultError,
+    Balance,
     Broker,
     OrderResult,
     OrderNotAcceptedError,
@@ -3168,6 +3169,11 @@ def _verify_broker_readonly(approval, state, broker):
         balance = broker.get_balance(symbol, exchange)
     except Exception as error:
         return [f"브로커 read-only 조회 실패: {error}"]
+    # get_balance() 의 None 은 "해당 종목 보유 없음"입니다 (조회 실패는 위의 예외) —
+    # SETTLE 과 같이 0주로 해석해야 재정산과 SETTLE 근거 대조가 성립합니다.
+    no_holding_row = balance is None
+    if no_holding_row:
+        balance = Balance(quantity=0, avg_price=0.0)
     problems = []
     consumed = bool(approval.get("consumed"))
     buy_filled = 0
@@ -3276,10 +3282,12 @@ def _verify_broker_readonly(approval, state, broker):
 
     if evidence_path:
         expected_qty = evidence.get("balance_qty")
-        broker_qty = int(balance.quantity) if balance is not None else None
-        if balance is None:
-            problems.append("브로커 잔고를 확인할 수 없습니다 (SETTLE 근거 대조 불가)")
-        elif expected_qty is not None:
+        broker_qty = int(balance.quantity)
+        if expected_qty is None:
+            # SETTLE 근거에 잔고가 없으면 "보유 없음" 응답만으로는 0주를 확인할 수 없습니다.
+            if no_holding_row:
+                problems.append("브로커 잔고를 확인할 수 없습니다 (SETTLE 근거 대조 불가)")
+        else:
             # SETTLE 의 balance_qty 는 미룬 체결을 되감은 "정산 세션 시점" 값입니다.
             # 미룬 순변동을 더한 뒤, 실행된 승인 주문의 체결 델타를 반영합니다.
             baseline_after = int(expected_qty) + deferred_net_qty
