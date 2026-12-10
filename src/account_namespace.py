@@ -117,6 +117,22 @@ def namespace_for(broker, broker_mode) -> str:
     return f"v{epoch_for(broker, broker_mode)}-{base}"
 
 
+def explicit_nhplug_demo_namespace(epoch) -> str:
+    """검증 전용(오프라인): 신뢰 경로가 넘긴 epoch 로 NHPlug Demo 네임스페이스를 계산합니다.
+
+    config.py 를 import 하지 않습니다(전략 시드/자격증명이 없는 verify job 용).
+    허용 집합은 config.parse_nhplug_state_epoch(`^[1-9][0-9]?$`)와 같고,
+    미설정/빈 값/형식 오류는 기본값으로 대체하지 않고 ValueError 로 중단합니다.
+    """
+    text = "" if epoch is None else str(epoch)
+    if not (1 <= len(text) <= 2 and text.isascii() and text.isdigit()) or text[0] == "0":
+        raise ValueError(
+            "NHPLUG_STATE_EPOCH 가 없거나 형식 오류입니다 — 1~99 의 0 으로 시작하지 않는 "
+            "정수여야 합니다"
+        )
+    return f"v{text}-{_base_namespace('nhplug', 'demo')}"
+
+
 def current_namespace() -> str:
     """현재 실행의 네임스페이스 (config.py 기준, 없으면 "")."""
     try:
@@ -193,7 +209,9 @@ def current_account_guard() -> dict:
     return make_guard(broker, broker_mode, identity.get("account_id", ""))
 
 
-def guard_problems(guard, *, broker, broker_mode, expected_account_id=None) -> list[str]:
+def guard_problems(
+    guard, *, broker, broker_mode, expected_account_id=None, expected_namespace=None
+) -> list[str]:
     """저장된 가드와 현재 브로커/모드(및 계좌 지문)를 대조해 문제 목록을 반환합니다.
 
     네임스페이스가 없는 브로커/모드는 **검사하지 않습니다**(기존 동작 불변).
@@ -201,7 +219,8 @@ def guard_problems(guard, *, broker, broker_mode, expected_account_id=None) -> l
     주어지지 않으면(예: verify job 에 지문 비밀값이 없음) 지문이 **존재**하는지만
     확인하고, 브로커/모드/네임스페이스 일치는 항상 검사합니다.
     """
-    namespace = namespace_for(broker, broker_mode)
+    # expected_namespace: 검증 전용 오프라인 경로가 미리 계산해 넘긴 기대값(config 미사용).
+    namespace = expected_namespace or namespace_for(broker, broker_mode)
     if not namespace:
         return []
     if not isinstance(guard, dict) or not guard:

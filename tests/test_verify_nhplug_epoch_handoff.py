@@ -19,12 +19,13 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 _VERIFY_SCRIPT = """
-import json, sys
+import json, os, sys
 root = sys.argv[1]
 sys.path[:0] = [root + "/src", root + "/ops"]
 import verify_run
 ok, problems = verify_run.verify_evidence_file(
-    sys.argv[2], sys.argv[3], "LIVE", run_id="r1", broker_mode=sys.argv[4]
+    sys.argv[2], sys.argv[3], "LIVE", run_id="r1", broker_mode=sys.argv[4],
+    trusted_nhplug_epoch=os.environ.get("NHPLUG_STATE_EPOCH", ""),
 )
 print("OK=" + json.dumps(ok))
 print("PROBLEMS=" + json.dumps(problems, ensure_ascii=False))
@@ -73,10 +74,6 @@ def _verify(tmp_path, evidence, *, broker, epoch):
         "BROKER": broker,
         "BROKER_MODE": "demo",
         "NHPLUG_STATE_EPOCH": epoch,  # 빈 문자열도 '존재'하므로 .env 가 덮어쓰지 않습니다
-        # src/config.py 가 import 시점에 요구하는 합성(비밀 아님) 전략 설정
-        "SYMBOLS": "TQQQ:NAS,SOXL:AMS",
-        "TQQQ_SEED": "1",
-        "SOXL_SEED": "1",
     }
     result = subprocess.run(
         [sys.executable, "-I", "-c", _VERIFY_SCRIPT, str(ROOT), str(evidence), broker, "demo"],
@@ -191,8 +188,8 @@ def test_nhplug_missing_or_invalid_epoch_fails_closed(tmp_path, epoch):
     # Evidence 에 일관된 v2 가드가 있어도 epoch 가 없으면 Evidence 에서 추정하지 않고 실패한다.
     evidence = _evidence(tmp_path, broker="nhplug", namespace="v2-nhplug-demo")
     rc, ok, problems, out = _verify(tmp_path, evidence, broker="nhplug", epoch=epoch)
-    assert rc != 0 and ok is None and problems is None, out
-    assert "NHPLUG_STATE_EPOCH" in out
+    assert rc == 0 and ok is False, out
+    assert any("NHPLUG_STATE_EPOCH" in p for p in problems)
 
 
 # ── 회귀: 다른 브로커 ────────────────────────────────────────────
