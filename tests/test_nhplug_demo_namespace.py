@@ -428,7 +428,6 @@ def test_old_evidence_without_guard_is_not_selected(monkeypatch, tmp_path):
     assert pipeline.latest_evidence_run_id("TQQQ") == ""
     ok, problems = verify_run.verify_evidence_file(
         path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo",
-        trusted_nhplug_epoch="2",
     )
     assert any("account_guard" in p for p in problems), problems
 
@@ -438,7 +437,6 @@ def test_old_evidence_without_guard_is_not_selected(monkeypatch, tmp_path):
     assert Path(pipeline.evidence_file_for_run("TQQQ", "run-1")).resolve() == path.resolve()
     ok, problems = verify_run.verify_evidence_file(
         path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo",
-        trusted_nhplug_epoch="2",
     )
     assert not any("account_guard" in p for p in problems), problems
     assert fp  # identity was used to build the guard
@@ -826,3 +824,22 @@ def test_repair_rewind_preview_and_apply_with_matching_guard(monkeypatch, epoch)
     assert after["T"] == 19.25
     assert after["account_guard"]["account_id"] == fp
     assert state.canonical_state_hash(state.load_state("TQQQ")) == tqqq_before
+
+
+def test_direct_verify_without_explicit_epoch_keeps_config_based_guard(
+    monkeypatch, tmp_path
+):
+    """파이프라인 최종 게이트 경로: 명시 epoch 없이도 config epoch 로 가드를 대조한다."""
+    _activate(monkeypatch, epoch="2")
+    path = tmp_path / "settlement-TQQQ-20260101T000000Z.json"
+    kwargs = dict(run_id="run-1", broker_mode="demo")
+
+    path.write_text(json.dumps(_evidence(account_guard=_guard("acct-A"))), encoding="utf-8")
+    ok, problems = verify_run.verify_evidence_file(path, "nhplug", "LIVE", **kwargs)
+    assert not any("account_guard" in p or "NHPLUG_STATE_EPOCH" in p for p in problems), problems
+
+    # config epoch(2) 와 다른 namespace 의 가드는 여전히 거부
+    monkeypatch.setattr(config, "NHPLUG_STATE_EPOCH", "3")
+    ok, problems = verify_run.verify_evidence_file(path, "nhplug", "LIVE", **kwargs)
+    assert any("네임스페이스 불일치" in p for p in problems), problems
+    assert not any("NHPLUG_STATE_EPOCH" in p for p in problems), problems

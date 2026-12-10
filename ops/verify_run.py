@@ -2635,6 +2635,7 @@ def verify_evidence_file(
     max_t=None,
     trusted_guard=None,
     trusted_nhplug_epoch=None,
+    require_trusted_nhplug_epoch=False,
 ):
     """정산 근거 파일 1개를 **계좌 API 호출 없이** 검증합니다.
 
@@ -2687,10 +2688,14 @@ def verify_evidence_file(
         # Kiwoom Demo: Evidence 자체가 아니라 **독립적으로 공급된 현재 신뢰 가드**
         # (epoch+계좌 지문)와 정확히 비교합니다. 없으면 검증 불가(fail-closed).
         problems.extend(_kiwoom_guard_problems(evidence, trusted_guard))
-    elif _is_nhplug_demo(broker or ev_broker, guard_broker_mode):
+    elif (
+        trusted_nhplug_epoch is not None or require_trusted_nhplug_epoch
+    ) and _is_nhplug_demo(broker or ev_broker, guard_broker_mode):
         # NHPlug Demo 오프라인 검증: verify job 이 거래 job 에서 받은 epoch 로 기대
         # namespace 를 계산합니다 (config.py import 없음, Evidence 에서 도출 금지).
-        # epoch 누락(None)도 helper 가 거부하므로 config 경로로 우회하지 않습니다.
+        # 독립 verify 경로(require=True)는 epoch 누락(None)도 helper 가 거부해
+        # config 경로로 우회하지 않습니다. 파이프라인 최종 게이트(require=False,
+        # epoch 없음)는 기존 config 기반 namespace_for 동작을 유지합니다.
         try:
             expected_namespace = account_namespace.explicit_nhplug_demo_namespace(
                 trusted_nhplug_epoch
@@ -3067,6 +3072,7 @@ def verify_evidence_dir(
             final_state=final_state,
             trusted_guard=trusted_guard,
             trusted_nhplug_epoch=trusted_nhplug_epoch,
+            require_trusted_nhplug_epoch=True,
         )
         if not ok_file:
             problems.extend(f"{path.name}: {p}" for p in file_problems)
