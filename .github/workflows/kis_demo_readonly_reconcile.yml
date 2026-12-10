@@ -1,0 +1,91 @@
+# KIS Demo 읽기 전용 일괄 대조 + FC-2 구조 증거 — 수동 workflow_dispatch 전용, 1회 실행.
+#
+# 토큰 1회 + GET 최대 18회(총 19회 상한)로 잔고(NASD/AMEX)·미체결(NASD/AMEX, inquire-nccs)·주문체결내역·체결기준현재잔고 스키마만 조회합니다.
+# 주문·취소·state·cache 접근, 거래 workflow 호출, 스케줄/repository_dispatch 연결이 없습니다.
+# 출력/artifact 는 구조 사실(존재·타입·건수·분류)만이며 토큰·앱키·계좌·주문번호·금액·수량·원문은 담지 않습니다.
+# 현금 결론은 항상 CASH_UNVERIFIED 입니다. 실행 승인은 별도입니다 (docs/kis-demo-readonly-reconcile.md).
+name: KIS Demo read-only reconcile (one-shot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "이번 1회 실행 승인 문구 (docs/kis-demo-readonly-reconcile.md 참고)"
+        required: true
+        type: string
+      epoch:
+        description: "Environment KIS_STATE_EPOCH 와 같은 새 계좌 epoch (예: 1)"
+        required: true
+        type: string
+      account_issue_date:
+        description: "사용자가 확인한 새 Demo 계좌 개설일 (YYYY-MM-DD, 오늘 이전 366일 이내)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kis-demo-readonly-reconcile
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    environment: kis-demo
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: 운영 ref 확인 (Environment secret 사용 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" || "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "::error::main ref 의 workflow_dispatch 에서만 실행할 수 있습니다."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: uv 설치
+        uses: astral-sh/setup-uv@v5
+
+      - name: 의존성 설치 (잠금 파일 고정, 비밀값 없음)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-dev
+
+      - name: 읽기 전용 대조 실행 (토큰 1 + GET ≤18, 주문·state·cache 없음)
+        shell: bash
+        env:
+          BROKER: kis
+          BROKER_MODE: demo
+          KIS_MODE: demo
+          ACNT_PRDT_CD: "01"
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+          KIS_READONLY_EXPECTED_ACCOUNT_FINGERPRINT: ${{ vars.KIS_READONLY_EXPECTED_ACCOUNT_FINGERPRINT }}
+          IN_CONFIRM: ${{ inputs.confirm }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_ISSUE_DATE: ${{ inputs.account_issue_date }}
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-dev --no-sync python -I ops/kis_demo_readonly_reconcile.py \
+            --execute --approval "$IN_CONFIRM" --epoch "$IN_EPOCH" --issue-date "$IN_ISSUE_DATE" \
+            --out "$RUNNER_TEMP/kis-demo-reconcile.json"
+
+      - name: 구조 결과 artifact (비밀·금액·수량·식별자 없음)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kis-demo-readonly-reconcile-${{ github.run_id }}
+          path: ${{ runner.temp }}/kis-demo-reconcile.json
+          retention-days: 14
+          if-no-files-found: ignore
