@@ -35,7 +35,21 @@ BASELINE_KEY = (
     "format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) "
     "|| format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}"
 )
-# Kiwoom Demo epoch 네임스페이스 분기 — 다른 브로커(KIS 등)의 키는 baseline 과 동일해야 합니다.
+# Broker Demo epoch 네임스페이스 분기 — 나머지 키는 baseline 과 동일해야 합니다.
+KIS_KEY_BRANCH = (
+    "(inputs.broker == 'kis' && inputs.broker_mode == 'demo') && "
+    "format('state-v{0}-kis-demo-{1}', vars.KIS_STATE_EPOCH, github.run_id) || "
+)
+KIS_RESTORE_BRANCH = (
+    "(inputs.broker == 'kis' && inputs.broker_mode == 'demo') && "
+    "format('state-v{0}-kis-demo-', vars.KIS_STATE_EPOCH) || "
+)
+KIS_REAL_RESTORE_BRANCH = (
+    "(inputs.broker == 'kis' && inputs.broker_mode == 'real') && 'state-real-' || "
+)
+KIS_PRE_NAMESPACE_RESTORE_BRANCH = (
+    "(inputs.broker == 'kis') && format('state-{0}-', inputs.broker_mode) || "
+)
 KIWOOM_KEY_BRANCH = (
     "(inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && "
     "format('state-v{0}-kiwoom-demo-{1}', vars.KIWOOM_STATE_EPOCH, github.run_id) || "
@@ -47,8 +61,14 @@ KIWOOM_RESTORE_BRANCH = (
 
 
 def _without_kiwoom(expr):
-    """Kiwoom Demo 분기를 제거한 식 — 나머지는 baseline 과 byte-identical 이어야 합니다."""
-    return expr.replace(KIWOOM_KEY_BRANCH, "").replace(KIWOOM_RESTORE_BRANCH, "")
+    """Kiwoom/KIS Demo epoch 분기를 제외하면 legacy 식과 byte-identical 이어야 합니다."""
+    return (expr.replace(KIS_KEY_BRANCH, "").replace(KIS_RESTORE_BRANCH, "")
+            .replace(KIWOOM_KEY_BRANCH, "").replace(KIWOOM_RESTORE_BRANCH, ""))
+
+
+def _normalize_kis_real_restore(expr):
+    """KIS Real 전용 legacy 표현을 이전의 동등한 state-{mode}-식으로 정규화합니다."""
+    return expr.replace(KIS_REAL_RESTORE_BRANCH, KIS_PRE_NAMESPACE_RESTORE_BRANCH)
 BASELINE_RESTORE_KEYS = (
     "${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && "
     "format('state-v{0}-nhplug-demo-', vars.NHPLUG_STATE_EPOCH) "
@@ -103,9 +123,12 @@ def test_trading_keys_match_pre_pr36_baseline():
     save = _step(SAVE)
     assert _without_kiwoom(restore["with"]["key"]) == BASELINE_KEY
     assert _without_kiwoom(save["with"]["key"]) == BASELINE_KEY
-    assert _without_kiwoom(restore["with"]["restore-keys"]) == BASELINE_RESTORE_KEYS
+    assert _normalize_kis_real_restore(_without_kiwoom(restore["with"]["restore-keys"])) == BASELINE_RESTORE_KEYS
     assert KIWOOM_KEY_BRANCH in restore["with"]["key"] and KIWOOM_KEY_BRANCH in save["with"]["key"]
+    assert KIS_KEY_BRANCH in restore["with"]["key"] and KIS_KEY_BRANCH in save["with"]["key"]
     assert KIWOOM_RESTORE_BRANCH in restore["with"]["restore-keys"]
+    assert KIS_RESTORE_BRANCH in restore["with"]["restore-keys"]
+    assert KIS_REAL_RESTORE_BRANCH in restore["with"]["restore-keys"]
 
 
 def test_trading_keys_match_d8c9f4b_blob_when_available():
@@ -126,7 +149,7 @@ def test_trading_keys_match_d8c9f4b_blob_when_available():
     base_save = next(s for s in steps if s.get("name") == SAVE)
     assert _without_kiwoom(_step(RESTORE)["with"]["key"]) == base_restore["with"]["key"]
     assert (
-        _without_kiwoom(_step(RESTORE)["with"]["restore-keys"])
+        _normalize_kis_real_restore(_without_kiwoom(_step(RESTORE)["with"]["restore-keys"]))
         == base_restore["with"]["restore-keys"]
     )
     assert _without_kiwoom(_step(SAVE)["with"]["key"]) == base_save["with"]["key"]

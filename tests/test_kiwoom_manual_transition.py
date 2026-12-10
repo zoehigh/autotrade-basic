@@ -1034,7 +1034,7 @@ def test_progressed_state_with_open_fence_and_null_position_qty_is_still_valid(k
 
 def test_strict_loader_is_kiwoom_demo_only_other_brokers_keep_defaults(monkeypatch):
     """다른 브로커는 기존 동작 그대로 — 필드가 빠져도 기본값으로 로드, NaN/중복 키도 기존 json.load 규칙."""
-    monkeypatch.setattr(config, "BROKER", "kis")
+    monkeypatch.setattr(config, "BROKER", "ls")
     monkeypatch.setattr(config, "BROKER_MODE", "demo")
     Path(state._STATE_FILE).write_text('{"TQQQ": {"net_invested_status": "valid"}}', encoding="utf-8")
     loaded = state.load_state("TQQQ")

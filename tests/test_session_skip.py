@@ -255,7 +255,7 @@ def test_state_status_agrees_with_the_bot_loader(content, symbol, monkeypatch):
     import config
     import state as state_module
 
-    monkeypatch.setattr(config, "BROKER", "kis", raising=False)
+    monkeypatch.setattr(config, "BROKER", "ls", raising=False)
     monkeypatch.setattr(config, "BROKER_MODE", "demo", raising=False)
 
     path = Path(state_module._STATE_FILE)

@@ -35,12 +35,11 @@ pytestmark = [
 def _non_kiwoom_namespace(monkeypatch):
     """실행 환경(BROKER)과 무관하게 일반 브로커 경로를 고정합니다.
 
-    Kiwoom Demo 는 정기 경로가 state 를 만들지 않아 부트스트랩이 항상 차단되므로(수동 전환 절차)
-    이 파일이 고정하는 '보유·체결 0 이면 T=0 시작' 계약의 대상이 아닙니다.
+    KIS Demo REQUIRED 및 Kiwoom Demo 수동 전환 정책과 무관한 일반 브로커의 기존 동작을 고정합니다.
     """
     import config
 
-    monkeypatch.setattr(config, "BROKER", "kis", raising=False)
+    monkeypatch.setattr(config, "BROKER", "ls", raising=False)
     monkeypatch.setattr(config, "BROKER_MODE", "demo", raising=False)
 
 
