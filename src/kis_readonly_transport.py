@@ -159,6 +159,7 @@ class KISDemoReadOnlyClient:
             or values.get("TR_CRCY_CD") != "USD"
             or values.get("OVRS_EXCG_CD") not in ("NASD", "AMEX")
             or headers.get("tr_id") != BALANCE_TR_ID
+            or headers.get("custtype") != "P"
             or headers.get("authorization", "") != getattr(self, "_active_authorization", "")
             or headers.get("appkey") != self.app_key
             or headers.get("appsecret") != self.app_secret
@@ -237,6 +238,7 @@ class KISDemoReadOnlyClient:
             "appkey": self.app_key,
             "appsecret": self.app_secret,
             "tr_id": BALANCE_TR_ID,
+            "custtype": "P",
             **({"tr_cont": headers["tr_cont"]} if headers.get("tr_cont") else {}),
         }
         return self._send(method, url, headers=headers, params=params)

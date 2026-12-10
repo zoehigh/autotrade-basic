@@ -101,6 +101,7 @@ def test_token_and_two_exchange_reads_use_exact_demo_allowlist_and_scrub_output(
         "appsecret": APP_SECRET,
     }
     assert all(request.headers["tr_id"] == "VTTS3012R" for request, _ in calls[1:])
+    assert all(request.headers["custtype"] == "P" for request, _ in calls[1:])
     assert all(request.headers["authorization"] == "Bearer synthetic-token-value" for request, _ in calls[1:])
     assert result["read_only"] is True
     assert result["sends_used"] == 3
@@ -143,6 +144,36 @@ def test_non_allowlisted_order_path_never_reaches_session_send(monkeypatch):
                 DEMO_BASE_URL + "/uapi/overseas-stock/v1/trading/order",
                 headers={},
                 json_body={"ord_qty": "1"},
+            )
+    finally:
+        client.close()
+    assert sent == []
+
+
+def test_balance_request_without_official_custtype_header_is_refused(monkeypatch):
+    sent = []
+    monkeypatch.setattr(requests.Session, "send", lambda *a, **k: sent.append((a, k)))
+    client = _client()
+    client._active_authorization = "Bearer synthetic-token"
+    try:
+        with pytest.raises(probe.ProbeError, match="바인딩"):
+            client._send(
+                "GET",
+                DEMO_BASE_URL + probe.BALANCE_PATH,
+                headers={
+                    "authorization": "Bearer synthetic-token",
+                    "appkey": APP_KEY,
+                    "appsecret": APP_SECRET,
+                    "tr_id": "VTTS3012R",
+                },
+                params={
+                    "CANO": ACCOUNT,
+                    "ACNT_PRDT_CD": PRODUCT,
+                    "OVRS_EXCG_CD": "NASD",
+                    "TR_CRCY_CD": "USD",
+                    "CTX_AREA_FK200": "",
+                    "CTX_AREA_NK200": "",
+                },
             )
     finally:
         client.close()
