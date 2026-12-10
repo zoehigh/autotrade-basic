@@ -1,0 +1,490 @@
+# NHPlug Demo 수동 초기 state — 생성 확인·설치 (수동 dispatch 전용 · 주문/브로커 호출 없음)
+#
+# mode=generate_only(기본): Actions 안에서 초기 state 를 만들어 검증하고, 새 러너에서 다시 만들어
+#   sha256·guard digest 가 같은지 확인한 뒤 설치 입력값만 출력합니다. state·캐시·artifact 를 남기지 않습니다.
+#   두 러너는 같은 코드·같은 비밀값을 쓰므로 **실행 재현성 확인**이며 독립적인 코드 검증이 아닙니다.
+# mode=install: 승인된 값을 입력받아 독립 재생성·대조 후 설치하고 새 러너에서 복원을 확인합니다.
+#
+# 이 워크플로는 저장소 병합만으로 실행되지 않으며 스케줄·push·PR·외부 dispatch 트리거가 없습니다.
+# 사람이 docs/nhplug-demo-account-rotation.md §3 의 선행 절차(읽기 전용 계좌 확인, generate_only 확인,
+# 승인·비공개 기록)를 마친 뒤에만 install 로 수동 실행합니다.
+#
+# 이 워크플로가 하지 않는 것: 브로커 자격증명(APP KEY/SECRET) 사용, 브로커 API 호출, 거래 봇 실행, 주문,
+# 평문 업로드/로그 출력, 기존 캐시/state 덮어쓰기, expiry 캐시 복원·저장·삭제, 운영 시작 승인,
+# 캐시 저장 실패 후 자동 재시도/삭제/덮어쓰기.
+# 이 워크플로가 보장하지 않는 것: 초기 state 의 1회성/재생 방지(운영자 절차), 과거 이력(캐시 퇴출 후
+# 지식) — 운영자가 승인한 잔여 위험입니다.
+name: NHPlug Demo manual state install
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "generate_only = 생성·재현성 확인만 (저장 없음, 기본), install = 승인된 값으로 설치"
+        required: true
+        type: choice
+        options: [generate_only, install]
+        default: generate_only
+      symbols:
+        description: "거래 종목 (SYMBOLS 형식, 예: TQQQ:NAS,SOXL:AMS) — 운영 SYMBOLS 전체와 같아야 합니다"
+        required: true
+        type: string
+      epoch:
+        description: "NHPLUG_STATE_EPOCH (1~99) — Environment 설정값과 같아야 합니다"
+        required: true
+        type: string
+      expected_sha256:
+        description: "install 전용: 승인한 generate_only 결과의 sha256 (소문자 hex 64자)"
+        required: false
+        type: string
+      expected_guard_digest:
+        description: "install 전용: 승인한 generate_only 결과의 guard digest (비밀 아님)"
+        required: false
+        type: string
+      confirm:
+        description: "install 전용: 설치 확인 문구 전체 (INSTALL v<epoch>-nhplug-demo guard=... sha256=...)"
+        required: false
+        type: string
+
+# 운영 ref: 다른 ref(feature 브랜치)에서 만든 캐시는 운영 거래의 증거가 아니므로, 환경(비밀값)에
+# 들어가기 전(preflight)과 각 보호 잡의 첫 단계에서 이 ref 인지 확인하고 아니면 실패합니다.
+env:
+  OPERATIONAL_REF: refs/heads/main
+
+# 기본 권한은 읽기 전용입니다. 캐시 목록 조회가 필요한 잡만 actions: read 를 추가합니다.
+permissions:
+  contents: read
+
+# 동시성은 **실행 전체(workflow 수준)** 에 겁니다. job 수준 락은 install 잡이 끝나는 순간 풀려, 새로 저장했지만
+# 아직 confirm 되지 않은 캐시를 향해 거래 워크플로가 시작될 수 있기 때문입니다.
+#  - install: 거래 잡(trade_base.yml 의 trade-<증권사>-<모드>)과 같은 그룹 trade-nhplug-demo → preflight·install·confirm
+#    전체가 거래 실행과 직렬화되고, 설치 실행끼리도 직렬화됩니다.
+#  - generate_only: 캐시·state 를 만들지 않으므로 실행별 고유 그룹을 써서 거래 실행을 막거나 대기 중인
+#    거래 실행을 밀어내지 않습니다.
+# cancel-in-progress: false — 진행 중인 작업은 취소되지 않습니다 (GitHub 는 그룹당 대기 1건만 유지하므로 대기 중
+# 실행이 새 대기 실행으로 교체될 수는 있음 — 운영자는 설치 중 거래 dispatch 를 하지 않는 절차를 따릅니다).
+concurrency:
+  group: ${{ inputs.mode == 'install' && 'trade-nhplug-demo' || format('nhplug-manual-state-generate-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  # 환경(nhplug-demo) 승인·비밀값 접근 전에 ref 와 입력 형식을 확인합니다 (비밀값 없음).
+  preflight:
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: 운영 ref·입력 형식 확인
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF}) — 환경·캐시에 접근하지 않고 중단합니다."
+            exit 1
+          fi
+          if [[ "$MODE" != "generate_only" && "$MODE" != "install" ]]; then
+            echo "::error::mode 는 generate_only 또는 install 이어야 합니다."
+            exit 1
+          fi
+          if [[ ! "$IN_EPOCH" =~ ^[1-9][0-9]?$ ]]; then
+            echo "::error::epoch(1~99 정수)가 필요합니다."
+            exit 1
+          fi
+          if [[ "$MODE" == "install" && ( ! "$IN_SHA256" =~ ^[0-9a-f]{64}$ || ! "$IN_DIGEST" =~ ^[0-9a-f]{64}$ ) ]]; then
+            echo "::error::expected_sha256/expected_guard_digest 형식 오류 (소문자 hex 64자)."
+            exit 1
+          fi
+
+  generate:
+    needs: preflight
+    if: inputs.mode == 'generate_only'
+    runs-on: ubuntu-latest
+    environment: nhplug-demo
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.generate.outputs.sha256 }}
+      guard_digest: ${{ steps.generate.outputs.guard_digest }}
+    steps:
+      - name: 운영 ref 확인 (캐시 접근 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF})"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 입력 종목·epoch 확인
+        shell: bash
+        env:
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+        run: |
+          set -euo pipefail
+          python3 ops/nhplug_manual_transition.py check-symbols \
+            --symbols "$IN_SYMBOLS" --operational "${OPERATIONAL_SYMBOLS:-}"
+          python3 ops/nhplug_state_install_checks.py check-epoch \
+            --input "$IN_EPOCH" --configured "${NHPLUG_STATE_EPOCH:-}"
+
+      - name: 같은 epoch state/expiry 캐시 부재 확인 (서비스·페이지 오류는 실패)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IN_EPOCH: ${{ inputs.epoch }}
+        run: |
+          set -euo pipefail
+          python3 ops/nhplug_state_install_checks.py cache-absence --repo "$REPO" --epoch "$IN_EPOCH"
+
+      - name: 초기 state 생성·검증 (임시 파일, 저장 없음)
+        id: generate
+        shell: bash
+        env:
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          NHPLUG_ACCT_NO: ${{ secrets.NHPLUG_ACCT_NO }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/generate-only.state.json"
+          log="$RUNNER_TEMP/generate-only.log"
+          trap 'rm -f "$out" "$log"' EXIT
+          python3 ops/nhplug_manual_transition.py generate \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --out "$out" > "$log" || { cat "$log"; exit 1; }
+          sha="$(sed -n 's/^\[생성\] sha256=//p' "$log")"
+          digest="$(sed -n 's/^\[생성\] guard_digest=//p' "$log")"
+          [[ "$sha" =~ ^[0-9a-f]{64}$ && "$digest" =~ ^[0-9a-f]{64}$ ]]
+          python3 ops/nhplug_manual_transition.py validate \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-sha256 "$sha" --expected-guard-digest "$digest" --file "$out"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "guard_digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # 새 러너에서 다시 만들어 같은 값이 나오는지 확인합니다. 같은 코드·같은 비밀값이므로 실행 재현성
+  # 확인일 뿐 독립적인 코드 검증이 아니며, 잘못 설정한 계좌번호/epoch 는 잡지 못합니다(승인자 대조 필요).
+  reproduce:
+    needs: generate
+    runs-on: ubuntu-latest
+    environment: nhplug-demo
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: 운영 ref 확인 (비밀값 사용 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF})"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 새 러너 재생성·대조 (실행 재현성 확인)
+        shell: bash
+        env:
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          NHPLUG_ACCT_NO: ${{ secrets.NHPLUG_ACCT_NO }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+          FIRST_SHA256: ${{ needs.generate.outputs.sha256 }}
+          FIRST_DIGEST: ${{ needs.generate.outputs.guard_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$FIRST_SHA256" =~ ^[0-9a-f]{64}$ && "$FIRST_DIGEST" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::첫 러너의 sha256/guard digest 가 없습니다"; exit 1; }
+          python3 ops/nhplug_manual_transition.py check-symbols \
+            --symbols "$IN_SYMBOLS" --operational "${OPERATIONAL_SYMBOLS:-}"
+          python3 ops/nhplug_state_install_checks.py check-epoch \
+            --input "$IN_EPOCH" --configured "${NHPLUG_STATE_EPOCH:-}"
+          out="$RUNNER_TEMP/reproduce.state.json"
+          trap 'rm -f "$out"' EXIT
+          python3 ops/nhplug_manual_transition.py generate \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-guard-digest "$FIRST_DIGEST" --out "$out" > /dev/null || {
+            echo "::error::재생성 실패 또는 guard digest 불일치"; exit 1; }
+          python3 ops/nhplug_manual_transition.py validate \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-sha256 "$FIRST_SHA256" --expected-guard-digest "$FIRST_DIGEST" --file "$out"
+          ack="$(python3 ops/nhplug_manual_transition.py ack-text \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-sha256 "$FIRST_SHA256")"
+          {
+            echo "## generate_only 결과 (설치 아님)"
+            echo "- expected_sha256: $FIRST_SHA256"
+            echo "- expected_guard_digest: $FIRST_DIGEST"
+            echo "- confirm: $ack"
+            echo "- 두 러너 일치 = 실행 재현성 확인 (독립적인 코드 검증 아님)"
+            echo "- state·캐시·artifact 저장 없음. 설치는 epoch·계좌 대조와 별도 승인 후 mode=install"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # 동시성 락은 위의 workflow 수준 concurrency 가 install → confirm 까지 실행 전체에 대해 유지합니다.
+  install:
+    needs: preflight
+    if: inputs.mode == 'install'
+    runs-on: ubuntu-latest
+    environment: nhplug-demo
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 15
+    outputs:
+      cache_key: ${{ steps.key.outputs.cache_key }}
+    steps:
+      - name: 운영 ref 확인 (캐시 접근 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF}) — 캐시에 접근하지 않고 중단합니다."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 입력·epoch 확인 (설치 전)
+        id: key
+        shell: bash
+        env:
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+        run: |
+          set -euo pipefail
+          # 입력 종목 전체가 운영 SYMBOLS(비면 NHPlug 기본값)와 정확히 같아야 합니다 — 캐시 접근 전에 거부.
+          python3 ops/nhplug_manual_transition.py check-symbols \
+            --symbols "$IN_SYMBOLS" --operational "${OPERATIONAL_SYMBOLS:-}"
+          python3 ops/nhplug_state_install_checks.py check-epoch \
+            --input "$IN_EPOCH" --configured "${NHPLUG_STATE_EPOCH:-}"
+          if [[ ! "$IN_SHA256" =~ ^[0-9a-f]{64}$ || ! "$IN_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::expected_sha256/expected_guard_digest 형식 오류 (소문자 hex 64자)."
+            exit 1
+          fi
+          echo "cache_key=state-v${IN_EPOCH}-nhplug-demo-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      # 새 러너에 .state.json 이 없다는 사실만으로는 기존 state 가 없다는 증거가 아닙니다 — 캐시는 다른
+      # 실행에 있습니다. state/expiry 두 접두사를 각각 페이지 완전성까지 검증해 **0건**임을 확인하고,
+      # 조회 오류·권한·페이지·스키마 이상은 모두 실패(fail-closed) 처리합니다. expiry 캐시는 조회만 하며
+      # 복원·삭제·변경하지 않습니다.
+      - name: 같은 epoch state/expiry 캐시 부재 확인 (서비스·페이지 오류는 실패)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IN_EPOCH: ${{ inputs.epoch }}
+        run: |
+          set -euo pipefail
+          python3 ops/nhplug_state_install_checks.py cache-absence --repo "$REPO" --epoch "$IN_EPOCH"
+
+      - name: 초기 state 독립 재생성·대조·설치 (오프라인, 브로커 자격증명 없음)
+        shell: bash
+        env:
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          NHPLUG_ACCT_NO: ${{ secrets.NHPLUG_ACCT_NO }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+          IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+          IN_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          test ! -e .state.json && test ! -L .state.json
+          python3 ops/nhplug_manual_transition.py generate \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-guard-digest "$IN_DIGEST" --out "$RUNNER_TEMP/initial.state.json"
+          python3 ops/nhplug_manual_transition.py install \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-sha256 "$IN_SHA256" --expected-guard-digest "$IN_DIGEST" \
+            --source "$RUNNER_TEMP/initial.state.json" --target .state.json --ack "$IN_CONFIRM"
+          rm -f "$RUNNER_TEMP/initial.state.json"
+
+      # 평문은 업로드/출력하지 않습니다. 암호화 → 복호화 → 바이트 비교 → 해시 비교가 모두 통과해야 하며
+      # 어느 하나라도 실패하면 이후(암호화본 업로드·캐시 저장) 단계는 실행되지 않습니다.
+      - name: 암호화 및 왕복 검증 (실패 시 중단)
+        shell: bash
+        env:
+          PASSPHRASE: ${{ secrets.STATE_BACKUP_PASSPHRASE }}
+          IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          CACHE_KEY: ${{ steps.key.outputs.cache_key }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PASSPHRASE" ]]; then
+            echo "::error::STATE_BACKUP_PASSPHRASE is empty or unavailable"
+            exit 1
+          fi
+          printf '%s' "$PASSPHRASE" |
+            gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --symmetric \
+              --cipher-algo AES256 --s2k-digest-algo SHA256 \
+              --output initial-state-nhplug-demo.gpg .state.json
+          test -s initial-state-nhplug-demo.gpg
+          printf '%s' "$PASSPHRASE" |
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --decrypt --output "$RUNNER_TEMP/roundtrip.state.json" initial-state-nhplug-demo.gpg
+          cmp .state.json "$RUNNER_TEMP/roundtrip.state.json"
+          roundtrip_sha="$(sha256sum "$RUNNER_TEMP/roundtrip.state.json" | awk '{print $1}')"
+          rm -f "$RUNNER_TEMP/roundtrip.state.json"
+          if [[ "$roundtrip_sha" != "$IN_SHA256" ]]; then
+            echo "::error::왕복 복호화본 해시가 기대값과 다릅니다."
+            exit 1
+          fi
+          echo "왕복 검증 통과: 복호화본 == 설치본 == 기대 해시"
+
+          # 비공개 설치 기록 (ref·코드 SHA·run/attempt·epoch·해시·캐시 키) — 암호화본으로만 남깁니다.
+          python3 - > "$RUNNER_TEMP/install-record.json" <<'PY'
+          import json, os
+          keys = ("GITHUB_REF", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "WORKFLOW_REF",
+                  "NHPLUG_STATE_EPOCH", "IN_SYMBOLS", "IN_SHA256", "IN_DIGEST", "CACHE_KEY")
+          print(json.dumps({k: os.environ[k] for k in keys}, sort_keys=True, indent=2))
+          PY
+          test -s "$RUNNER_TEMP/install-record.json"
+          printf '%s' "$PASSPHRASE" |
+            gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --symmetric \
+              --cipher-algo AES256 --s2k-digest-algo SHA256 \
+              --output install-record-nhplug-demo.gpg "$RUNNER_TEMP/install-record.json"
+          printf '%s' "$PASSPHRASE" |
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --decrypt --output "$RUNNER_TEMP/record.roundtrip.json" install-record-nhplug-demo.gpg
+          cmp "$RUNNER_TEMP/install-record.json" "$RUNNER_TEMP/record.roundtrip.json"
+          rm -f "$RUNNER_TEMP/install-record.json" "$RUNNER_TEMP/record.roundtrip.json"
+
+      # 암호화본 백업은 캐시 저장 전에 올립니다 (백업 없는 캐시 생성 방지). 평문은 올리지 않습니다.
+      - name: 암호화본만 업로드 (독립 보관은 운영자 절차 — artifact 는 만료됨)
+        uses: actions/upload-artifact@v4
+        with:
+          name: nhplug-demo-initial-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            initial-state-nhplug-demo.gpg
+            install-record-nhplug-demo.gpg
+          if-no-files-found: error
+          retention-days: 7
+
+      # 저장 직전 재확인: 위 단계 사이에 같은 epoch 캐시가 생겼다면 저장하지 않습니다.
+      - name: 저장 직전 캐시 부재 재확인
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IN_EPOCH: ${{ inputs.epoch }}
+        run: |
+          set -euo pipefail
+          python3 ops/nhplug_state_install_checks.py cache-absence --repo "$REPO" --epoch "$IN_EPOCH"
+
+      # 모든 검증 통과 후에만 도달합니다. 정확한 키·.state.json 단일 경로·restore-keys 없음.
+      # 저장 후 확인이 실패해도 자동 재시도·삭제·덮어쓰기는 하지 않습니다 (운영자 판단).
+      - name: 캐시 저장 (정확한 키)
+        uses: actions/cache/save@v4
+        with:
+          path: .state.json
+          key: ${{ steps.key.outputs.cache_key }}
+
+  # 새 러너에서 정확한 키로 복원해 hash + 계좌 가드를 확인합니다. 캐시 저장 실패(경고로만 끝남)와
+  # 키 오타는 여기서 잡힙니다. 이 잡이 통과해도 '운영 시작 승인'이 아닙니다 (별도 승인).
+  # 실패해도 캐시를 삭제·재저장·덮어쓰지 않습니다.
+  confirm:
+    needs: install
+    runs-on: ubuntu-latest
+    environment: nhplug-demo
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: 운영 ref 확인 (캐시 접근 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "$OPERATIONAL_REF" ]]; then
+            echo "::error::운영 ref(${OPERATIONAL_REF})에서만 실행할 수 있습니다 (현재: ${GITHUB_REF}) — 캐시에 접근하지 않고 중단합니다."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 입력 종목·epoch 확인 (캐시 복원 전)
+        shell: bash
+        env:
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+        run: |
+          set -euo pipefail
+          python3 ops/nhplug_manual_transition.py check-symbols \
+            --symbols "$IN_SYMBOLS" --operational "${OPERATIONAL_SYMBOLS:-}"
+          python3 ops/nhplug_state_install_checks.py check-epoch \
+            --input "$IN_EPOCH" --configured "${NHPLUG_STATE_EPOCH:-}"
+
+      - name: 정확한 키로 복원 (restore-keys 없음, miss 면 실패)
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .state.json
+          key: ${{ needs.install.outputs.cache_key }}
+          fail-on-cache-miss: true
+
+      # cache-hit 은 **정확한 키 일치**일 때만 'true' 입니다 (접두사/부분 일치 복원은 'false', miss 는 빈 값).
+      # 내용 hash·가드 검증만으로는 정확한 키였는지 알 수 없으므로 검증 전에 정확히 'true' 인지 확인합니다.
+      - name: 정확한 키 적중(cache-hit == true) 확인
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [[ "$CACHE_HIT" != "true" ]]; then
+            echo "::error::정확한 키 적중이 아닙니다 (cache-hit='${CACHE_HIT}') — 검증하지 않고 중단합니다 (삭제·재저장 없음)."
+            exit 1
+          fi
+
+      - name: 복원본 hash + 계좌 가드 확인
+        shell: bash
+        env:
+          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          NHPLUG_ACCT_NO: ${{ secrets.NHPLUG_ACCT_NO }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+          IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+        run: |
+          set -euo pipefail
+          python3 ops/nhplug_manual_transition.py verify-restored \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-sha256 "$IN_SHA256" --expected-guard-digest "$IN_DIGEST" --file .state.json
+          echo "새 러너 복원 확인 완료 — 운영 시작은 별도 승인 후에만"
