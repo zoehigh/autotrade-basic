@@ -170,6 +170,7 @@ jobs:
           # 미설정/형식 오류면 근거 채택 전에 fail-closed 로 실패합니다.
           NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
           KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
           # Kiwoom Demo: 신뢰 기대 가드를 거래 job 이 독립 계산해 전달합니다 (Evidence 에서 도출 금지).
           EXPECTED_KIWOOM_NAMESPACE: ${{ inputs.expected_namespace }}
           EXPECTED_KIWOOM_ACCOUNT_FINGERPRINT: ${{ inputs.expected_account_fingerprint }}

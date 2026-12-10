@@ -189,6 +189,9 @@ jobs:
     # GitHub Environments: broker-mode 조합별 secrets/variables 분리
     # 환경 예: kis-demo, kis-real, kiwoom-demo, kiwoom-real, ls-demo, ls-real, toss-real
     environment: ${{ inputs.broker }}-${{ inputs.broker_mode }}
+    env:
+      KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+      ACCOUNT_FINGERPRINT_SECRET: ${{ (inputs.broker == 'kis' && inputs.broker_mode == 'demo') && secrets.ACCOUNT_FINGERPRINT_SECRET || '' }}
     # hosted 러너의 6시간 하드 제한보다 **먼저** 실패시켜, 강제 종료로 Evidence·검증 단계가
     # 통째로 사라지는 상황을 막습니다.
     # self-hosted(키움/토스 real)는 6시간 제한이 없고 프리장 대기(최대 ~7.5h)가 정상이므로
@@ -406,6 +409,19 @@ jobs:
           fi
           echo "Kiwoom Demo state epoch 확인: v${epoch}"
 
+      - name: KIS Demo state epoch 검증
+        if: ${{ inputs.broker == 'kis' && inputs.broker_mode == 'demo' }}
+        env:
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+        run: |
+          set -euo pipefail
+          epoch="${KIS_STATE_EPOCH:-}"
+          if [[ ! "$epoch" =~ ^[1-9][0-9]?$ ]]; then
+            echo "::error::KIS Demo 는 KIS_STATE_EPOCH(1~99 정수)가 필요합니다. 캐시 복원·API 호출 전에 중단합니다."
+            exit 1
+          fi
+          echo "KIS Demo state epoch 확인: v${epoch}"
+
       # Kiwoom Demo 신뢰 기대 가드 — epoch + 계좌 바인딩 라벨 + 지문 비밀값에서 **독립 계산**합니다
       # (브로커 자격증명·API 불필요). 값이 없으면 캐시 복원·봇 실행 전에 중단합니다.
       - name: Kiwoom Demo 신뢰 기대 가드 계산
@@ -439,7 +455,7 @@ jobs:
         # (옛 state-nhplug-demo- 나 다른 epoch 접두사는 넣지 않습니다).
         # 뒤에 덧붙이면 옛 접두사가 그대로 매칭되어 계좌가 섞이므로 "브로커 앞"에 둡니다.
         # (Environment/secrets 분리만으로는 캐시 매칭을 막을 수 없습니다.)
-        # 하위호환: KIS 브로커에 한해 기존 state-{mode}-* 캐시도 복원 (KIS 단일 브로커 시절)
+        # KIS Demo는 계좌 전환 이후 legacy state 캐시를 복원하지 않습니다.
         id: state-cache-restore
         uses: actions/cache/restore@v4
         with:
@@ -448,10 +464,9 @@ jobs:
           # 거래 state 는 PR #36 이전과 동일하게 **단일 .state.json** 만 사용합니다.
           # (NHPlug 예상 만료 북키핑은 아래 별도 캐시 패밀리로 분리 — 경로/키 공유 금지)
           path: .state.json
-          key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || (inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && format('state-v{0}-kiwoom-demo-{1}', vars.KIWOOM_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
+          key: ${{ (inputs.broker == 'kis' && inputs.broker_mode == 'demo') && format('state-v{0}-kis-demo-{1}', vars.KIS_STATE_EPOCH, github.run_id) || (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || (inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && format('state-v{0}-kiwoom-demo-{1}', vars.KIWOOM_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
           restore-keys: |
-            ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-', vars.NHPLUG_STATE_EPOCH) || (inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && format('state-v{0}-kiwoom-demo-', vars.KIWOOM_STATE_EPOCH) || format('state-{0}-{1}-', inputs.broker, inputs.broker_mode) }}
-            ${{ (inputs.broker == 'kis') && format('state-{0}-', inputs.broker_mode) || '_no-legacy_' }}
+            ${{ (inputs.broker == 'kis' && inputs.broker_mode == 'demo') && format('state-v{0}-kis-demo-', vars.KIS_STATE_EPOCH) || (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-', vars.NHPLUG_STATE_EPOCH) || (inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && format('state-v{0}-kiwoom-demo-', vars.KIWOOM_STATE_EPOCH) || format('state-{0}-{1}-', inputs.broker, inputs.broker_mode) }}
 
       # NHPlug Demo 예상 만료 북키핑은 **별도 캐시 패밀리**로 관리합니다. 거래 state
       # 캐시와 path/키를 공유하면 actions/cache version 충돌로 서로 miss 가 나므로
@@ -1366,7 +1381,7 @@ jobs:
         with:
           # 복원과 같은 단일 path/키 — NHPlug 예상 만료 북키핑은 별도 캐시 패밀리로 분리.
           path: .state.json
-          key: ${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || (inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && format('state-v{0}-kiwoom-demo-{1}', vars.KIWOOM_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
+          key: ${{ (inputs.broker == 'kis' && inputs.broker_mode == 'demo') && format('state-v{0}-kis-demo-{1}', vars.KIS_STATE_EPOCH, github.run_id) || (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || (inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && format('state-v{0}-kiwoom-demo-{1}', vars.KIWOOM_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
 
       # NHPlug Demo 예상 만료 북키핑 저장 — 거래 state 와 분리된 캐시 패밀리.
       # 저장 조건은 거래 state 저장 가드와 동일하게 유지하고(복사, 변경 금지),

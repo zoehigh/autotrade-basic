@@ -84,11 +84,9 @@ def test_cache_key_puts_namespace_before_broker_and_drops_old_restore_prefix(
         "state-nhplug-demo-"
     )
     # 다른 브로커/real 동작은 그대로.
-    assert account_namespace.cache_key_for("kis", "demo", "9") == "state-kis-demo-9"
-    assert account_namespace.restore_key_prefixes("kis", "demo") == [
-        "state-kis-demo-",
-        "state-demo-",
-    ]
+    monkeypatch.setattr(config, "KIS_STATE_EPOCH", "4")
+    assert account_namespace.cache_key_for("kis", "demo", "9") == "state-v4-kis-demo-9"
+    assert account_namespace.restore_key_prefixes("kis", "demo") == ["state-v4-kis-demo-"]
     assert account_namespace.cache_key_for("nhplug", "real", "9") == (
         "state-nhplug-real-9"
     )
@@ -113,9 +111,8 @@ def test_epoch_2_and_3_cache_keys_and_restore_prefixes_are_isolated(monkeypatch)
     assert not key3.startswith("state-v2-nhplug-demo-")
     assert not key2.startswith("state-v3-nhplug-demo-")
     # 다른 브로커/real 은 epoch 값과 무관하게 기존 키 그대로.
-    assert account_namespace.cache_key_for("kis", "demo", "777") == (
-        "state-kis-demo-777"
-    )
+    monkeypatch.setattr(config, "KIS_STATE_EPOCH", "1")
+    assert account_namespace.cache_key_for("kis", "demo", "777") == "state-v1-kis-demo-777"
     assert account_namespace.cache_key_for("nhplug", "real", "777") == (
         "state-nhplug-real-777"
     )
@@ -136,6 +133,8 @@ def test_workflow_cache_key_uses_configured_epoch_and_no_legacy_restore_key():
         assert "state-v{0}-nhplug-demo-{1}" in key
         assert "vars.NHPLUG_STATE_EPOCH" in key
         assert "inputs.broker == 'nhplug' && inputs.broker_mode == 'demo'" in key
+        assert "state-v{0}-kis-demo-{1}" in key
+        assert "vars.KIS_STATE_EPOCH" in key
         assert "format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode" in key
     restore_keys = restore["with"]["restore-keys"]
     assert "state-v{0}-nhplug-demo-" in restore_keys
@@ -147,9 +146,11 @@ def test_workflow_cache_key_uses_configured_epoch_and_no_legacy_restore_key():
     # 브로커 단순 치환(state-<broker>-<mode>-)이 NHPlug Demo 에 되살아나지 않는다.
     # 키 식의 **앞(primary)** 이 epoch 네임스페이스여야 하고, 브로커 치환은 fallback(||) 뒤에만 온다.
     key_expr = restore["with"]["key"]
-    assert key_expr.startswith(
-        "${{ (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && "
-        "format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id)"
+    assert key_expr.index("inputs.broker == 'kis' && inputs.broker_mode == 'demo'") < key_expr.index(
+        "format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode"
+    )
+    assert key_expr.index("inputs.broker == 'nhplug' && inputs.broker_mode == 'demo'") < key_expr.index(
+        "format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode"
     )
     assert key_expr.index("state-v{0}-nhplug-demo-") < key_expr.index(
         "format('state-{0}-{1}-{2}'"
@@ -536,16 +537,15 @@ def test_cross_epoch_evidence_plan_and_approval_are_rejected(monkeypatch, tmp_pa
 def test_other_broker_and_nhplug_real_guard_paths_are_unchanged(monkeypatch):
     fp = _fingerprint("acct-A")
     monkeypatch.setattr(config, "NHPLUG_STATE_EPOCH", "2")
-    assert account_namespace.make_guard("kis", "demo", fp) == {}
+    monkeypatch.setattr(config, "KIS_STATE_EPOCH", "1")
+    assert account_namespace.make_guard("kis", "demo", fp)["account_id"] == fp
     assert account_namespace.make_guard("kis", "real", fp) == {}
     assert account_namespace.make_guard("nhplug", "real", fp) == {}
-    assert account_namespace.guard_problems(
-        None, broker="kis", broker_mode="demo"
-    ) == []
+    assert account_namespace.guard_problems(None, broker="kis", broker_mode="demo")
     assert account_namespace.guard_problems(
         None, broker="nhplug", broker_mode="real"
     ) == []
-    assert account_namespace.namespace_for("kis", "demo") == ""
+    assert account_namespace.namespace_for("kis", "demo") == "v1-kis-demo"
     assert account_namespace.namespace_for("nhplug", "real") == ""
 
 
@@ -558,7 +558,8 @@ def test_missing_epoch_blocks_guard_and_cache_paths(monkeypatch):
     with pytest.raises(RuntimeError, match="NHPLUG_STATE_EPOCH"):
         account_namespace.make_guard("nhplug", "demo", "fingerprint")
     # 다른 브로커/real 경로는 epoch 가 없어도 그대로 동작한다.
-    assert account_namespace.cache_key_for("kis", "demo", "1") == "state-kis-demo-1"
+    monkeypatch.setattr(config, "KIS_STATE_EPOCH", "1")
+    assert account_namespace.cache_key_for("kis", "demo", "1") == "state-v1-kis-demo-1"
     assert account_namespace.make_guard("nhplug", "real", "fingerprint") == {}
 
 
@@ -725,8 +726,8 @@ def test_repair_workflow_epoch_validation_precedes_cache_access():
     assert apply_epoch < apply_latest
 
 
-def test_repair_workflow_non_nhplug_path_unchanged(tmp_path):
-    """타 브로커(demo)·Real 은 epoch 검증/파생의 영향을 받지 않는다 (기존 키 형식 유지)."""
+def test_repair_workflow_non_namespaced_paths_unchanged_and_kis_fails_closed(tmp_path):
+    """타 브로커/Real 동작은 유지하고, KIS Demo unguarded state 복원은 차단한다."""
     doc = _repair_workflow()
     epoch_steps = [
         s for job in doc["jobs"].values() for s in job["steps"]
@@ -740,7 +741,7 @@ def test_repair_workflow_non_nhplug_path_unchanged(tmp_path):
     ).read_text(encoding="utf-8")
     # 비-NHPlug 저장 키는 기존 형식 그대로 (epoch 미사용).
     assert "format('state-{0}-demo-{1}', inputs.broker, github.run_id)" in text
-    # epoch 환경변수가 없어도 타 브로커 복원 키는 통과한다.
+    # KIS Demo 는 guard 검증 구현 전까지 이 복구 경로에서 fail-closed 한다.
     step = next(
         s for s in doc["jobs"]["preview"]["steps"] if s.get("name") == "입력 형식 검증"
     )
@@ -748,7 +749,7 @@ def test_repair_workflow_non_nhplug_path_unchanged(tmp_path):
         tmp_path, step, IN_BROKER="kis", IN_RESTORE_KEY="state-kis-demo-1", MODE="backup",
         IN_FILE_SHA="", IN_EVIDENCE_RUN="",
     )
-    assert rc == 0, out
+    assert rc != 0 and "account_guard" in out
 
 
 def test_backup_workflow_accepts_epoch_namespace_and_rejects_legacy(tmp_path):

@@ -7,6 +7,10 @@ name: Backup state caches (encrypted)
 on:
   workflow_dispatch:
     inputs:
+      kis_cache_key:
+        description: 'KIS Demo legacy state cache exact key (state-kis-demo-<run_id>) — empty disables KIS backup'
+        required: false
+        type: string
       kiwoom_cache_key:
         description: 'Kiwoom Demo 백업 대상 캐시 키 (state-v<KIWOOM_STATE_EPOCH>-kiwoom-demo-<run_id>) — 비우면 Kiwoom 백업 안 함'
         required: false
@@ -18,7 +22,7 @@ permissions:
 
 jobs:
   backup:
-    if: ${{ inputs.kiwoom_cache_key == '' }}
+    if: ${{ inputs.kiwoom_cache_key == '' && inputs.kis_cache_key == '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -177,4 +181,65 @@ jobs:
         with:
           name: state-backup-kiwoom-demo-${{ github.run_id }}
           path: backup-kiwoom-demo.gpg
+          retention-days: 7
+
+  backup_kis:
+    if: ${{ inputs.kis_cache_key != '' }}
+    runs-on: ubuntu-latest
+    environment: kis-demo
+    steps:
+      - name: Validate exact legacy KIS cache key before restore
+        shell: bash
+        env:
+          CACHE_KEY: ${{ inputs.kis_cache_key }}
+          PASSPHRASE: ${{ secrets.STATE_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CACHE_KEY" =~ ^state-kis-demo-[0-9]+$ ]]; then
+            echo "::error::KIS backup only accepts an exact state-kis-demo-<run_id> key"
+            exit 1
+          fi
+          if [[ -z "$PASSPHRASE" ]]; then
+            echo "::error::STATE_BACKUP_PASSPHRASE is empty or unavailable"
+            exit 1
+          fi
+
+      - name: Restore exact KIS legacy snapshot
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .state.json
+          key: ${{ inputs.kis_cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Encrypt and verify without printing state
+        if: ${{ steps.restore.outputs.cache-hit == 'true' }}
+        shell: bash
+        env:
+          PASSPHRASE: ${{ secrets.STATE_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -s .state.json
+          python3 -m json.tool .state.json > /dev/null
+          printf '%s' "$PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+            --s2k-digest-algo SHA256 --output backup-kis-demo.gpg .state.json
+          printf '%s' "$PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --decrypt --output roundtrip.state.json backup-kis-demo.gpg
+          cmp .state.json roundtrip.state.json
+          rm -f roundtrip.state.json
+          sha256sum .state.json | awk '{print $1}' > backup-kis-demo.state.sha256
+          sha256sum backup-kis-demo.gpg | awk '{print $1}' > backup-kis-demo.gpg.sha256
+          echo "KIS legacy snapshot encrypted; roundtrip verified"
+
+      - name: Upload encrypted KIS snapshot only
+        if: ${{ steps.restore.outputs.cache-hit == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-kis-demo-${{ github.run_id }}
+          path: |
+            backup-kis-demo.gpg
+            backup-kis-demo.state.sha256
+            backup-kis-demo.gpg.sha256
+          if-no-files-found: error
           retention-days: 7

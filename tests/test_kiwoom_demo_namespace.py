@@ -150,8 +150,9 @@ def test_cache_key_and_restore_prefix_are_epoch_scoped(monkeypatch):
     # 기존/다른 브로커 키는 불변
     assert account_namespace.cache_key_for("kiwoom", "real", "55") == "state-kiwoom-real-55"
     assert account_namespace.restore_key_prefixes("kiwoom", "real") == ["state-kiwoom-real-"]
-    assert account_namespace.cache_key_for("kis", "demo", "55") == "state-kis-demo-55"
-    assert account_namespace.restore_key_prefixes("kis", "demo") == ["state-kis-demo-", "state-demo-"]
+    monkeypatch.setattr(config, "KIS_STATE_EPOCH", "4")
+    assert account_namespace.cache_key_for("kis", "demo", "55") == "state-v4-kis-demo-55"
+    assert account_namespace.restore_key_prefixes("kis", "demo") == ["state-v4-kis-demo-"]
     assert account_namespace.cache_key_for("meritz", "real", "55") == "state-meritz-real-55"
 
 
@@ -446,8 +447,8 @@ def test_kiwoom_demo_has_no_automatic_bootstrap_hook(monkeypatch):
     assert not (ROOT / "src" / "state_bootstrap.py").exists()
 
 
-def test_non_namespaced_brokers_keep_existing_bootstrap_rule(monkeypatch):
-    for broker, mode in (("kis", "demo"), ("kiwoom", "real"), ("meritz", "real"), ("nhplug", "real"), ("nhplug", "demo")):
+def test_non_required_brokers_keep_existing_bootstrap_rule(monkeypatch):
+    for broker, mode in (("kis", "real"), ("kiwoom", "real"), ("meritz", "real"), ("nhplug", "real"), ("nhplug", "demo")):
         monkeypatch.setattr(config, "BROKER", broker)
         monkeypatch.setattr(config, "BROKER_MODE", mode)
         assert pipeline._authorize_namespaced_bootstrap("TQQQ", "missing") is None

@@ -89,6 +89,23 @@ if BROKER == "kiwoom" and BROKER_MODE == "demo":
     KIWOOM_STATE_EPOCH = parse_kiwoom_state_epoch(_raw_kiwoom_state_epoch)
 else:
     KIWOOM_STATE_EPOCH = _raw_kiwoom_state_epoch.strip()
+# KIS Demo state epoch: explicit and fail-closed, with no legacy fallback.
+# The epoch is not provisioned here; adding it to the kis-demo Environment is a separate
+# activation step and is deliberately not part of this code change.
+def parse_kis_state_epoch(raw) -> str:
+    text = "" if raw is None else str(raw)
+    if not text:
+        raise ValueError("KIS_STATE_EPOCH is required for KIS Demo (1..99)")
+    if not _NHPLUG_STATE_EPOCH_RE.fullmatch(text):
+        raise ValueError("KIS_STATE_EPOCH must be an integer from 1 to 99 without leading zeroes")
+    return text
+
+
+_raw_kis_state_epoch = os.getenv("KIS_STATE_EPOCH", "")
+if BROKER == "kis" and BROKER_MODE == "demo":
+    KIS_STATE_EPOCH = parse_kis_state_epoch(_raw_kis_state_epoch)
+else:
+    KIS_STATE_EPOCH = _raw_kis_state_epoch.strip()
 
 
 # 메리츠증권 Open API 운영 서버 기본 주소 (공식 예제 기본값).

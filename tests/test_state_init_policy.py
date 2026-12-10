@@ -47,14 +47,14 @@ def _set_namespace(monkeypatch, broker, mode):
     monkeypatch.setattr(config, "BROKER_MODE", mode, raising=False)
 
 
-def _make_required(monkeypatch, broker="kis", mode="demo"):
+def _make_required(monkeypatch, broker="ls", mode="demo"):
     _set_namespace(monkeypatch, broker, mode)
     monkeypatch.setitem(state_policy.STATE_INIT_POLICY, (broker, mode), state_policy.REQUIRED)
 
 
 @pytest.fixture(autouse=True)
 def _default_namespace(monkeypatch):
-    _set_namespace(monkeypatch, "kis", "demo")
+    _set_namespace(monkeypatch, "ls", "demo")
 
 
 def _write_state(content):
@@ -75,7 +75,7 @@ def _valid_record(**overrides):
 def test_policy_defaults_and_special_cases():
     table = state_policy.STATE_INIT_POLICY
     assert set(table.values()) <= set(state_policy.VALID_POLICIES)
-    assert state_policy.REQUIRED not in table.values(), "required 는 별도 PR+승인으로만 켭니다"
+    assert state_policy.init_policy("kis", "demo") == state_policy.REQUIRED
     assert state_policy.init_policy("kiwoom", "demo") == state_policy.MANUAL_ONLY
     assert state_policy.init_policy("meritz", "real") == state_policy.EXEMPT_LEGACY
     assert state_policy.init_policy(" KIS ", "Real") == state_policy.EXEMPT

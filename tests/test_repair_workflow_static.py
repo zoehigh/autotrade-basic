@@ -744,7 +744,7 @@ def _hash_run(tmp_path, before, after, *, symbol="SOXL", guard="TQQQ"):
         [sys.executable, script, "--before", str(tmp_path / "before.json"), "--after", str(tmp_path / "after.json"),
          "--symbol", symbol, "--guard", guard, "--out", str(out)],
         capture_output=True, text=True, timeout=60, cwd=os.path.dirname(script),
-        env={**os.environ, "TQQQ_SEED": "10000", "SOXL_SEED": "5000"},
+        env={**os.environ, "BROKER": "ls", "BROKER_MODE": "demo", "TQQQ_SEED": "10000", "SOXL_SEED": "5000"},
     )
     return r, out
 
@@ -781,7 +781,7 @@ def test_감사용_해시_계산은_실패하면_출력파일을_만들지_않�
     r = subprocess.run(
         [sys.executable, script, "--before", str(tmp_path / "before.json"), "--after", str(tmp_path / "after.json"),
          "--symbol", "SOXL", "--guard", "TQQQ", "--out", str(out)],
-        capture_output=True, text=True, timeout=60, env={**os.environ, "TQQQ_SEED": "10000", "SOXL_SEED": "5000"},
+        capture_output=True, text=True, timeout=60, env={**os.environ, "BROKER": "ls", "BROKER_MODE": "demo", "TQQQ_SEED": "10000", "SOXL_SEED": "5000"},
     )
     assert r.returncode == 1 and not out.exists()
     assert "복구·검증 결과와 무관" in r.stderr
@@ -789,7 +789,7 @@ def test_감사용_해시_계산은_실패하면_출력파일을_만들지_않�
     r = subprocess.run(
         [sys.executable, script, "--before", str(tmp_path / "nope.json"), "--after", str(tmp_path / "after.json"),
          "--symbol", "SOXL", "--guard", "TQQQ", "--out", str(out)],
-        capture_output=True, text=True, timeout=60, env={**os.environ, "TQQQ_SEED": "10000", "SOXL_SEED": "5000"},
+        capture_output=True, text=True, timeout=60, env={**os.environ, "BROKER": "ls", "BROKER_MODE": "demo", "TQQQ_SEED": "10000", "SOXL_SEED": "5000"},
     )
     assert r.returncode == 1 and not out.exists()
 
@@ -989,7 +989,7 @@ def _fp(tmp_path, data, *extra):
     summary.unlink(missing_ok=True)
     script = os.path.join(_ROOT, "ops", "repair_state_fingerprint.py")
     r = subprocess.run([sys.executable, script, "--state", str(state_file), "--summary", str(summary), *extra],
-                       capture_output=True, text=True, timeout=60, env={**os.environ, **_SEEDS})
+                       capture_output=True, text=True, timeout=60, env={**os.environ, **_SEEDS, "BROKER": "ls", "BROKER_MODE": "demo"})
     return r, (summary.read_text() if summary.exists() else "")
 
 
@@ -998,7 +998,7 @@ def _canonical_via_state(tmp_path, symbol):
     code = ("import sys,json; sys.path.insert(0,'src'); import state; state._STATE_FILE=sys.argv[1];"
             "print(state.canonical_state_hash(state.load_state(sys.argv[2])))")
     r = subprocess.run([sys.executable, "-c", code, str(tmp_path / ".state.json"), symbol], cwd=_ROOT,
-                       capture_output=True, text=True, timeout=60, env={**os.environ, **_SEEDS})
+                       capture_output=True, text=True, timeout=60, env={**os.environ, **_SEEDS, "BROKER": "ls", "BROKER_MODE": "demo"})
     return r.stdout.strip().splitlines()[-1]
 
 
@@ -1063,7 +1063,7 @@ for fn in (trading_bot._reverse_ledger_rewind, trading_bot._reverse_watermark_re
 print("UNCHANGED", json.load(open(path))["SOXL"]["T"] == 14.25)
 '''
     r = subprocess.run([sys.executable, "-c", code], cwd=_ROOT, capture_output=True, text=True, timeout=120,
-                       env={**os.environ, **_SEEDS})
+                       env={**os.environ, **_SEEDS, "BROKER": "ls", "BROKER_MODE": "demo"})
     lines = [ln for ln in r.stdout.splitlines() if ln.startswith(("RESULT", "UNCHANGED"))]
     assert lines[0].startswith("RESULT _reverse_ledger_rewind 실패") and "후보 0개" in lines[0], r.stdout + r.stderr
     assert lines[1].startswith("RESULT _reverse_watermark_restore 실패"), lines

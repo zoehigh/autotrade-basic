@@ -2,7 +2,7 @@ name: 무한매수법 실행 (KIS Demo)
 
 # KIS 모의투자 계좌 실행
 # GitHub Environment: kis-demo (secrets/variables 분리)
-# 캐시 키: state-kis-demo-*
+# 캐시 키: state-v<KIS_STATE_EPOCH>-kis-demo-* (no legacy restore fallback)
 
 on:
   repository_dispatch:
