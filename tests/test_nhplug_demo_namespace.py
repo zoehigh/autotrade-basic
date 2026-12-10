@@ -427,7 +427,8 @@ def test_old_evidence_without_guard_is_not_selected(monkeypatch, tmp_path):
     assert pipeline.evidence_file_for_run("TQQQ", "run-1") == ""
     assert pipeline.latest_evidence_run_id("TQQQ") == ""
     ok, problems = verify_run.verify_evidence_file(
-        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo"
+        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo",
+        trusted_nhplug_epoch="2",
     )
     assert any("account_guard" in p for p in problems), problems
 
@@ -436,7 +437,8 @@ def test_old_evidence_without_guard_is_not_selected(monkeypatch, tmp_path):
     )
     assert Path(pipeline.evidence_file_for_run("TQQQ", "run-1")).resolve() == path.resolve()
     ok, problems = verify_run.verify_evidence_file(
-        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo"
+        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo",
+        trusted_nhplug_epoch="2",
     )
     assert not any("account_guard" in p for p in problems), problems
     assert fp  # identity was used to build the guard

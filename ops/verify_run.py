@@ -2687,11 +2687,10 @@ def verify_evidence_file(
         # Kiwoom Demo: Evidence 자체가 아니라 **독립적으로 공급된 현재 신뢰 가드**
         # (epoch+계좌 지문)와 정확히 비교합니다. 없으면 검증 불가(fail-closed).
         problems.extend(_kiwoom_guard_problems(evidence, trusted_guard))
-    elif trusted_nhplug_epoch is not None and _is_nhplug_demo(
-        broker or ev_broker, guard_broker_mode
-    ):
+    elif _is_nhplug_demo(broker or ev_broker, guard_broker_mode):
         # NHPlug Demo 오프라인 검증: verify job 이 거래 job 에서 받은 epoch 로 기대
         # namespace 를 계산합니다 (config.py import 없음, Evidence 에서 도출 금지).
+        # epoch 누락(None)도 helper 가 거부하므로 config 경로로 우회하지 않습니다.
         try:
             expected_namespace = account_namespace.explicit_nhplug_demo_namespace(
                 trusted_nhplug_epoch

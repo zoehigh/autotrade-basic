@@ -91,6 +91,14 @@ def test_missing_or_invalid_epoch_fails_closed(tmp_path, epoch):
     assert out["CONFIG_IMPORTED"] is False
 
 
+def test_omitted_epoch_fails_closed_without_config(tmp_path):
+    result, out = _run(tmp_path, broker="nhplug", namespace="v3-nhplug-demo", epoch="__omit__")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert out["OK"] is False
+    assert any("NHPLUG_STATE_EPOCH" in p for p in out["PROBLEMS"])
+    assert out["CONFIG_IMPORTED"] is False
+
+
 def test_guardless_evidence_rejected_even_with_valid_epoch(tmp_path):
     result, out = _run(tmp_path, broker="nhplug", namespace=None, epoch="3")
     assert out["OK"] is False
