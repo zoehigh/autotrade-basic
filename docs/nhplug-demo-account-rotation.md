@@ -129,8 +129,34 @@ uv run pytest tests/test_nhplug_expiry.py tests/test_nhplug_account_guard.py tes
      (`ack-text`)를 승인 ③ **별도 승인 후** `install` (대상이 있으면 심볼릭 링크·경쟁 포함
      **덮어쓰지 않음**, 검증 실패 시 아무것도 만들지 않음) ④ `verify-restored` 로 설치/복원
      파일의 hash + 가드 재확인.
-   - 이 도구는 주문·브로커 호출이 없고 **캐시를 저장하지 않습니다.** Actions 캐시에 올리는
-     방법(워크플로)은 이 문서의 범위가 아니며 별도 승인·별도 작업입니다.
+   - 오프라인 CLI 자체는 주문·브로커 호출이 없고 **캐시를 저장하지 않습니다.** Actions
+     설치 경로는 `.github/workflows/nhplug_manual_state_install.yml` 이며, 다음의 수동
+     절차를 따른다.
+     1. `workflow_dispatch` 에서 `mode=generate_only` 를 선택하고 실제 운영 `SYMBOLS` 전체와
+        `NHPLUG_STATE_EPOCH` 을 입력한다. 워크플로는 `main` ref 및 `nhplug-demo` Environment,
+        입력과 Environment 설정 일치, 실제 운영 종목 전체 일치, state/expiry 양쪽 epoch cache
+        부재를 확인한다. 결과는 SHA-256·guard digest·확인 문구를 제시하며 state/cache/artifact 를
+        남기지 않는다. 이 모드는 같은 코드·Environment 설정으로 재현성을 확인할 뿐 계좌/예수금
+        유효성 또는 운영 승인을 대신하지 않는다.
+     2. 승인자는 계좌 귀속, 전체 보유·주문 대조, 시드 충당 및 현금 기준, 실제 운영 `SYMBOLS`,
+        epoch와 출력 hash/guard를 독립적으로 확인한다. `generate_only` 결과만으로 설치하지 않는다.
+     3. 별도 명시 승인을 받은 경우에만 새 `workflow_dispatch` 에서 `mode=install` 을 선택하고
+        승인된 SHA-256, guard digest, epoch, 전체 종목 및 정확한 확인 문구를 입력한다. install 은
+        재생성·승인값 대조, 계좌 HMAC 가드, no-clobber, state/expiry cache 부재를 재확인한다.
+        암호화 백업의 복호화 왕복·바이트·SHA 검증 후에만 `.state.json` 단일 경로를
+        `state-v<epoch>-nhplug-demo-<run_id>` 키로 저장하고, 별도 fresh runner 에서 exact key hit,
+        hash 및 guard 를 확인한다. expiry 북키핑 cache 는 읽기 전용 부재 조회만 하며 복원·저장·삭제하지 않는다.
+     4. install 전체는 `trade-nhplug-demo` concurrency 로 거래 및 다른 설치와 직렬화된다.
+        캐시 목록 조회는 페이지·`total_count` 완전성을 확인하지만 원자적 snapshot 은 아니므로,
+        운영자는 설치 중 다른 cache writer/거래 dispatch 가 없도록 통제해야 한다. 어떤 단계든
+        조회 불가·권한 오류·기존 cache·입력 불일치면 fail-closed 한다. 캐시 저장 후 fresh-runner
+        확인이 실패해도 자동 재시도·삭제·덮어쓰기는 하지 않는다.
+     5. PR 병합 및 `generate_only` 결과는 실제 state 설치나 거래 승인이 아니다. `install` dispatch,
+        운영 state/cache 사용, 이후 DRY/LIVE/VERIFY 및 스케줄 재개는 각각 별도 승인을 요구한다.
+        실제 GitHub Actions cache E2E 가 필요하면 운영 Environment/자격증명/운영 cache 를 사용하지
+        않는 synthetic probe 를 별도 격리 저장소 또는 승인된 `probe-` namespace 에서 실행하고,
+        단일 save → fresh-runner exact restore → SHA/바이트 대조만 검증한다. 이 probe 도 설치 workflow
+        전체의 운영 E2E 나 계좌 유효성 증명은 아니다.
    - 보증하지 않는 것(사람 절차): **운영 중 재초기화·초기 state 재사용 금지**(진행된 사이클을
      T=0 으로 되돌립니다), 이전 이력(캐시 퇴출 후 과거) 인지. 확인 문구는 절차적 확인이며 1회용
      암호학적 증명이 아닙니다. 복구 수단으로 쓰지 말고, 기존 사이클이 있으면 아래 5절/복구
