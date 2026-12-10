@@ -21,9 +21,20 @@ NHPlug 모의투자(demo) 계좌는 가입 후 약 3개월이 지나면 예고 �
 - 가입일/발송 마일스톤은 `.state.json` 과 같은 디렉터리의 `.nhplug_expiry.json`
   (git 미추적)에 저장됩니다. 경로를 바꾸려면 `NHPLUG_EXPIRY_BOOKKEEPING_PATH` 를
   설정하세요. 파일에는 계좌번호 원문이 아니라 HMAC 지문만 남습니다.
-- 이 북키핑 파일은 `.state.json` 과 **같은 캐시 키/복원·저장 path 목록**에 포함됩니다
-  (NHPlug Demo 는 epoch 네임스페이스 키). 새 러너에서 캐시 miss 면 빈 기록으로
-  시작하고, 다른 네임스페이스(옛 epoch/다른 계좌)의 파일은 복원하지 않습니다.
+- **거래 state 와 예상 만료 북키핑은 서로 다른 캐시 패밀리입니다 (PR #37).**
+  두 파일이 한 캐시에 있으면 actions/cache 의 version(path 목록 해시)이 달라져 서로
+  miss 가 나므로 경로와 키를 분리했습니다.
+
+  | 구분 | path | 캐시 키 | restore-keys |
+  |------|------|---------|--------------|
+  | 거래 state | `.state.json` (단일) | `state-v<epoch>-nhplug-demo-<run_id>` | `state-v<epoch>-nhplug-demo-` |
+  | 예상 만료 북키핑 | `.nhplug_expiry.json` | `expiry-v<epoch>-nhplug-demo-<run_id>` | `expiry-v<epoch>-nhplug-demo-` |
+
+  북키핑 캐시는 NHPlug Demo 에서만 복원·저장하고 저장 조건은 state 캐시 가드와 같습니다
+  (LIVE/REPAIR). 새 러너에서 캐시 miss 면 빈 기록으로 시작하고, 다른 네임스페이스(옛
+  epoch/다른 계좌)의 파일은 복원하지 않습니다. **북키핑이 miss 여도 거래 state 에는
+  영향이 없고, 거래 state 가 miss 여도 북키핑 판정에 영향이 없습니다.** 반대로 새 epoch 의
+  거래 state 를 설치해도 북키핑 캐시는 만들어지지 않습니다(첫 LIVE 실행이 만듭니다).
 - 알림은 기존 urgent 알림 경로(`notify(..., urgent=True)`)로 나가며, 같은 계좌·같은
   마일스톤은 **발송 성공 후에만** 기록되어 다시 보내지 않습니다. 발송 실패 시 기록을
   남기지 않아 다음 실행에서 가장 긴급한 미발송 마일스톤으로 재시도합니다. 알림
@@ -49,6 +60,7 @@ NHPlug 모의투자(demo) 계좌는 가입 후 약 3개월이 지나면 예고 �
 
 1. 현재 epoch 와 계좌 지문을 기록합니다 (지문은 마스킹/짧은 가명으로만 공유).
 2. `.state.json` 과 북키핑 파일을 저장소 밖(또는 git 미추적 `backup/`)으로 복사합니다.
+   (Actions 에서는 두 파일이 **서로 다른 캐시**(`state-v…` / `expiry-v…`)이므로 각각 복원해 백업합니다.)
 
 ```bash
 mkdir -p backup
@@ -76,34 +88,77 @@ GitHub Environment(또는 로컬 `.env`)에서 다음을 **함께** 바꿉니다
 
 ## 3. 새 계좌 검증 순서
 
+각 단계는 **별도 승인 경계**입니다. 앞 단계의 승인이 다음 단계를 승인하지 않습니다
+(작업자≠승인자, 승인 기록은 저장소 밖 비공개 기록).
+
 1. **정적/모의 테스트** (네트워크 없음):
 
 ```bash
-uv run pytest tests/test_nhplug_expiry.py tests/test_nhplug_account_guard.py tests/test_nhplug_demo_namespace.py -v
+uv run pytest tests/test_nhplug_expiry.py tests/test_nhplug_account_guard.py tests/test_nhplug_demo_namespace.py tests/test_nhplug_manual_transition.py -v
 ```
 
-2. **probe-with-refusal preflight** (실 API — 승인된 창에서만, 이 작업 지시에서는
-   실행 금지): 이름은 "probe"지만 **읽기 전용이 아닙니다**. NHPLUG 는 취소 API 가
-   없어 preflight 가 `place_order()` 의 주문 거부 경로를 실제로 호출합니다. 주문이
-   체결되는 경로는 아니지만 **실제 주문 API 호출**이므로 운영 승인 없이 돌리지
-   마세요.
+2. **읽기 전용 조회 (별도 승인)**: 계좌 신원·보유·미체결 주문·예수금을 **조회만** 하는
+   사람 절차입니다(예: NH 앱/HTS 화면 확인, 또는 승인된 조회 전용 도구). 주문 API 를
+   호출하지 않으며 상태를 바꾸지 않습니다. 보유 0 · 미체결 0 일 때만 3단계로 갑니다.
+   이 저장소의 수동 초기화 도구(3단계)는 API 를 호출하지 않으므로 이 확인을 대신하지
+   않습니다.
+
+3. **수동 초기 state 설치 (별도 승인, 오프라인)** — 새 epoch(예: 3 → `v3-nhplug-demo`)
+   의 첫 거래 state 를 사람이 통제해 만듭니다.
+   - 도구: `src/nhplug_manual_state.py` + CLI `ops/nhplug_manual_transition.py`
+     (`generate` · `validate` · `ack-text` · `install` · `verify-restored` · `check-symbols`).
+     config/.env·브로커 클라이언트·API/토큰/주문·trading_bot 을 import 하지 않고,
+     실제 state/캐시를 읽지 않습니다. 필요한 환경변수는 `ACCOUNT_FINGERPRINT_SECRET`,
+     `NHPLUG_ACCT_NO` 뿐이며 epoch 는 `--epoch` 로 명시합니다(`.env` 를 읽지 않음).
+   - 내용: 설정된 **전체 종목**만 허용합니다. `generate`·`validate`·`ack-text`·`install`·
+     `verify-restored` 는 `--symbols` 와 별도로 확인한 `--operational-symbols` 를 모두 요구하고,
+     두 값의 종목+거래소 쌍 전체가 일치하지 않으면 중단합니다. 도구는 config/.env 를 읽지 않으므로
+     운영자는 승인된 운영 설정의 실제 `SYMBOLS` 원문(미설정 시 기본값
+     `TQQQ:NAS,SOXL:AMS`)을 독립 확인해 두 인자에 전달해야 합니다. 축약 목록은 생성 전에 거부됩니다.
+     통과 시 T=0 · 보유 0 · 순투입 0 · 빈 `orders_meta`/pending/정산 원장/
+     주문 원장 · 비활성 리버스로 만듭니다. `effective_seed=0.0` 이므로 시드·분할수·추가매수
+     단계는 기존 환경변수(`{SYMBOL}_SEED` 등) 설정이 그대로 쓰이고 도구는 바꾸지 않습니다.
+   - 가드: `account_guard` = `v<epoch>-nhplug-demo` + `nhplug`/`demo` + HMAC 지문
+     (`pipeline._account_fingerprint` 와 같은 계약: 키=`ACCOUNT_FINGERPRINT_SECRET`,
+     메시지=`NHPLUG_ACCT_NO`). 모든 종목 레코드의 가드 4필드가 기대값과 정확히 같아야
+     하며, 같은 계약임은 `tests/test_nhplug_manual_transition.py` 가 pipeline/
+     account_namespace 와 대조합니다.
+   - 순서: ① 운영 설정에서 전체 `SYMBOLS` 를 독립 확인하고 이를 `--operational-symbols` 에 전달해
+     `generate` 로 임시 파일 생성 → sha256·`guard_digest` 확인 ② 승인자가 epoch·계좌번호
+     설정(Environment)을 직접 대조하고 `expected_sha256`·`expected_guard_digest`·확인 문구
+     (`ack-text`)를 승인 ③ **별도 승인 후** `install` (대상이 있으면 심볼릭 링크·경쟁 포함
+     **덮어쓰지 않음**, 검증 실패 시 아무것도 만들지 않음) ④ `verify-restored` 로 설치/복원
+     파일의 hash + 가드 재확인.
+   - 이 도구는 주문·브로커 호출이 없고 **캐시를 저장하지 않습니다.** Actions 캐시에 올리는
+     방법(워크플로)은 이 문서의 범위가 아니며 별도 승인·별도 작업입니다.
+   - 보증하지 않는 것(사람 절차): **운영 중 재초기화·초기 state 재사용 금지**(진행된 사이클을
+     T=0 으로 되돌립니다), 이전 이력(캐시 퇴출 후 과거) 인지. 확인 문구는 절차적 확인이며 1회용
+     암호학적 증명이 아닙니다. 복구 수단으로 쓰지 말고, 기존 사이클이 있으면 아래 5절/복구
+     절차를 쓰세요.
+
+4. **주문 거부 프로브 preflight** (실 API — 별도 승인된 창에서만, 이 작업 지시에서는
+   실행 금지): 이름은 "probe"지만 2단계의 **읽기 전용 조회와 다릅니다**. NHPLUG 는 취소
+   API 가 없어 preflight 가 `place_order()` 의 주문 거부 경로를 실제로 호출합니다. 주문이
+   체결되는 경로는 아니지만 **실제 주문 API 호출**이므로 읽기 전용 확인으로 취급하거나 운영
+   승인 없이 돌리지 마세요.
 
 ```bash
 uv run python tests/test_broker_preflight.py --broker nhplug --symbol TQQQ
 ```
 
-3. **첫 LIVE 사이클 (실행 단계 — 검증 아님)**: `trading_bot.py` 가 state/근거/주문보다
-   먼저 `N2ACCTINFO` 사전검증을 수행합니다. 새 계좌가 `acct_type=03` 목록에 없거나
-   실전 계좌/불일치면 `AccountFaultError` 로 fail-closed 중단됩니다. 이 실제 검증
-   결과만 계좌 유효성의 근거로 삼습니다. 이 단계는 검증이 아니라 실제 실행입니다.
+5. **첫 LIVE 사이클 (실행 단계 — 검증 아님, 별도 승인)**: `trading_bot.py` 가
+   state/근거/주문보다 먼저 `N2ACCTINFO` 사전검증을 수행합니다. 새 계좌가 `acct_type=03`
+   목록에 없거나 실전 계좌/불일치면 `AccountFaultError` 로 fail-closed 중단됩니다. 이 실제
+   검증 결과만 **계좌 유효성**의 근거로 삼습니다. 수동 초기화·예상 만료일은 계좌 유효성의
+   근거가 아닙니다. 이 단계는 검증이 아니라 실제 실행입니다.
 
-4. 회전 후 근거 검증 (아래 `ops/verify_run.py` 만 검증 단계):
+6. 회전 후 근거 검증 (아래 `ops/verify_run.py` 만 검증 단계):
 
 ```bash
 uv run python ops/verify_run.py YYYYMMDD --expect-live
 ```
 
-5. 기존 스케줄러/런처 실행 (검증이 아니라 **실행 단계**):
+7. 기존 스케줄러/런처 실행 (검증이 아니라 **실행 단계**):
 
 ```bash
 ./ops/run_daily.sh   # 기존 스케줄러/런처 실행 (새 cron 등록 없음)
