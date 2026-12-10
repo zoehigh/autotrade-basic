@@ -15,9 +15,14 @@
 
 Actions → `Kiwoom Demo account audit (read-only)` → Run workflow (ref = `main`)
 
+`mode` 기본값은 `full_account` 이며 기존 전체 감사 동작을 유지합니다. 종목별 응답 구조 확인은 `soxl_balance_probe`를 선택합니다. 이 모드는 고정 SOXL만 조회하며 임의 심볼 입력을 받지 않습니다. 전체 감사와 달리 날짜 입력은 사용하지 않습니다.
+
 | 입력 | 설명 |
 |---|---|
-| `start_date` / `end_date` | **필수**. `YYYYMMDD` 또는 `YYYY-MM-DD`. 시작≤종료, **종료 = 현재 KST 날짜**, 시작 ≤ 현재 ET 날짜, 최대 31일. 기본값 없음 |
+| `mode` | 선택. `full_account` (기본값) 또는 고정 `soxl_balance_probe` |
+| `start_date` / `end_date` | `full_account`에서 **필수**. `YYYYMMDD` 또는 `YYYY-MM-DD`. 시작≤종료, **종료 = 현재 KST 날짜**, 시작 ≤ 현재 ET 날짜, 최대 31일. 기본값 없음 |
+
+`full_account`에서는 두 날짜가 모두 필요합니다. `soxl_balance_probe`에서는 두 날짜를 무시하며, 종목 필터는 고정 요청 `{"stex_tp":"NY","stk_cd":"SOXL"}`입니다.
 
 초기화 감사는 "지금" 미체결이 없음을 보여야 하므로 과거 날짜에서 끝나는 구간은 현재 상태를 증명하지 못해 거부합니다(`date_end_not_current_kst`).
 선언한 `start..end` 의 **매 날짜**를 조회하므로 현재 KST·ET 날짜가 모두 포함됩니다.
@@ -53,6 +58,8 @@ Actions → `Kiwoom Demo account audit (read-only)` → Run workflow (ref = `mai
 | `ust21150` 일별 주문체결 | `/api/us/acnt` | 날짜마다 `ord_dt`, `query_tp=1`, `slby_tp=0`, `stex_tp`/`stk_cd` 빈 값 | 행마다 `stk_cd`, `ord_qty`, `cntr_qty`, `ord_remnq` |
 | `ust21050` 원장 미체결 | `/api/us/acnt` | 날짜마다 `ord_dt`, `slby_tp=0`, `stex_tp`/`stk_cd` 빈 값 (**기간 필드 없음**) | 행마다 `stk_cd`, `ord_qty`, `cntr_qty`, `ord_remnq` |
 
+`soxl_balance_probe`의 호출 예산은 최대 3회입니다: 토큰 1회, `ka00001` 계좌 바인딩 확인 1회, `ust21070` SOXL 잔고 1회. 재시도는 없고 첫 continuation 헤더만 읽습니다. `cont-yn=Y`이면 후속 페이지를 호출하지 않고 불완전으로 종료합니다.
+
 수량 필드는 `Decimal` 로 검증하며 유한한 0 이상 숫자여야 합니다(NaN/inf/음수/빈 값/누락/지수 표기(`1e-999` 등)/float = 실패). float 반올림으로 0 이 되는 값을 허용하지 않고 값은 출력하지 않습니다.
 잔고는 `qty`(결제기준) 또는 `poss_qty`(보유) 중 하나라도 0 보다 크면 비0 으로 집계합니다(불일치가 빈 계좌를 뜻하지 않음).
 
@@ -73,6 +80,8 @@ Actions → `Kiwoom Demo account audit (read-only)` → Run workflow (ref = `mai
 `AUDIT_OK {json}` — 조회 구간(`coverage`), TR별 행·페이지 **개수**, 보유/예수금의 **0·비0 불리언**,
 날짜별 미체결 커버리지(`days_queried`, `days_with_rows`, `unfilled_rows`, `days_with_unfilled`), `pagination_complete`, 소유 일치 상태, `decision=HOLD` 만 포함합니다.
 원본 응답·토큰·자격증명·계좌번호·종목/수량/금액은 출력하지 않습니다.
+
+SOXL 프로브는 HTTP 상태, `return_code`, 결과 리스트 키/타입/행 수, 필드명 및 숫자 표기 형식, continuation 상태만 출력합니다. 행의 실제 코드·수량·평단 값, 원문 JSON, 응답 본문은 출력·저장하지 않습니다. `return_code`가 0이 아니면(501724 포함) 실패이며 정상 무보유로 취급하지 않습니다. 이 프로브는 계좌 감사나 거래 승인 용도가 아닙니다.
 
 ## 한계
 

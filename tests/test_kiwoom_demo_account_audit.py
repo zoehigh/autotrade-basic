@@ -420,6 +420,163 @@ def test_success_output_has_no_sensitive_values(capsys, monkeypatch):
     json.loads(text[len("AUDIT_OK "):])
 
 
+def _soxl_probe_output(capsys, fake, mode="soxl_balance_probe"):
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main",
+           "KIWOOM_AUDIT_MODE": mode, "KIWOOM_APP_KEY": KEY, "KIWOOM_APP_SECRET": SECRET,
+           "KIWOOM_AUDIT_EXPECTED_ACCOUNT": ACCT}
+    rc = audit.main([], env, TokenAdapter(fake), lambda s: None, NOW)
+    out = capsys.readouterr()
+    return rc, out.out + out.err, fake
+
+
+def test_soxl_probe_is_fixed_single_read_and_emits_schema_only(capsys):
+    row = {"stk_cd": "SOXL", "qty": "000000000000", "poss_qty": "000000000000",
+           "frgn_stk_book_uv": "000000.0000"}
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, {"return_code": 0, "result_list": [row]})})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 0 and text.startswith("SOXL_PROBE_OK ")
+    report = json.loads(text[len("SOXL_PROBE_OK "):])
+    assert report["http_status"] == 200 and report["return_code"] == 0
+    assert report["top_level_keys"] == ["result_list", "return_code"]
+    assert report["list_candidates"] == {
+        "result_list": {"present": True, "type": "list"},
+        "output": {"present": False, "type": "missing"},
+    }
+    assert report["list_key"] == "result_list" and report["list_type"] == "list"
+    assert report["result_rows"] == 1 and report["soxl_symbol_match_rows"] == 1
+    assert report["continuation"] == {"cont_yn": "N", "next_key_present": False}
+    assert report["field_formats"]["qty"] == [{"type": "string", "digits": 12,
+                                                  "leading_sign": "none", "zero_padded": True,
+                                                  "fraction_digits": 0}]
+    assert report["field_formats"]["frgn_stk_book_uv"] == [{"type": "string", "digits": 6,
+                                                               "leading_sign": "none", "zero_padded": True,
+                                                               "fraction_digits": 4}]
+    assert len(fake.calls) == 3  # token + ka00001 + exactly one balance query
+    assert [h.get("api-id") for _, h, _ in fake.calls] == [None, "ka00001", "ust21070"]
+    url, headers, body = fake.calls[-1]
+    assert url == audit.DEMO_DOMAIN + "/api/us/acnt"
+    assert headers["api-id"] == "ust21070"
+    assert headers["cont-yn"] == "N" and headers["next-key"] == ""
+    assert body == {"stex_tp": "NY", "stk_cd": "SOXL"}
+    for value in (KEY, SECRET, TOKEN, ACCT, "000000000000", "000000.0000"):
+        assert value not in text
+
+
+def test_soxl_probe_empty_list_and_output_fallback(capsys):
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, {"return_code": 0, "result_list": []})})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    report = json.loads(text[len("SOXL_PROBE_OK "):])
+    assert rc == 0 and report["result_rows"] == 0 and report["row_fields"] == []
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, {"return_code": 0, "output": []})})
+    rc, text, _ = _soxl_probe_output(capsys, fake)
+    report = json.loads(text[len("SOXL_PROBE_OK "):])
+    assert rc == 0 and report["list_key"] == "output" and report["result_rows"] == 0
+
+
+def test_soxl_probe_reports_presence_and_type_for_both_list_candidates(capsys):
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"},
+        {"return_code": 0, "result_list": [], "output": {"unexpected": True}})})
+    rc, text, _ = _soxl_probe_output(capsys, fake)
+    report = json.loads(text[len("SOXL_PROBE_OK "):])
+    assert rc == 0
+    assert report["list_candidates"] == {
+        "result_list": {"present": True, "type": "list"},
+        "output": {"present": True, "type": "dict"},
+    }
+
+
+@pytest.mark.parametrize("row", [
+    {"qty": "0", "poss_qty": "0"},
+    {"stk_cd": "TQQQ", "qty": "0", "poss_qty": "0"},
+])
+def test_soxl_probe_rejects_nonempty_rows_without_confirmed_symbol(capsys, row):
+    fake = FakeKiwoom({"ust21070": ok([row])})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 1 and "reason=balance_symbol_unconfirmed" in text
+    assert "SOXL_PROBE_OK" not in text
+    assert len(fake.calls) == 3
+
+
+def test_soxl_probe_never_follows_continuation(capsys):
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "Y", "next-key": "SENSITIVE-PAGE-KEY"},
+                                    {"return_code": 0, "result_list": []})})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 1 and text.startswith("SOXL_PROBE_INCOMPLETE ")
+    report = json.loads(text[len("SOXL_PROBE_INCOMPLETE "):])
+    assert report["pagination_complete"] is False
+    assert report["continuation"] == {"cont_yn": "Y", "next_key_present": True}
+    assert "SENSITIVE-PAGE-KEY" not in text
+    assert len(fake.calls) == 3 and fake.calls[-1][1]["api-id"] == "ust21070"
+
+
+def test_soxl_probe_501724_is_error_and_raw_response_is_hidden(capsys):
+    body = {"return_code": 501724, "return_msg": f"no rows {TOKEN} {ACCT}"}
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, body)})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 1 and text.startswith("SOXL_PROBE_FAILED reason=api_error http_status=200 return_code=501724 structure=")
+    structure = json.loads(text.split(" structure=", 1)[1])
+    assert structure["top_level_keys"] == ["return_code", "return_msg"]
+    assert structure["list_candidates"]["result_list"] == {"present": False, "type": "missing"}
+    assert structure["list_candidates"]["output"] == {"present": False, "type": "missing"}
+    assert len(fake.calls) == 3
+    for value in (SECRET, TOKEN, ACCT, "no rows"):
+        assert value not in text
+
+
+def test_soxl_probe_error_preserves_only_safe_structure_metadata(capsys):
+    body = {"return_code": 501724, "result_list": [{
+        "qty": "-00012.340", "poss_qty": "+0007", "frgn_stk_book_uv": "001.20"}],
+        "private_field": "DO-NOT-PRINT"}
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, body)})
+    rc, text, _ = _soxl_probe_output(capsys, fake)
+    structure = json.loads(text.split(" structure=", 1)[1])
+    assert rc == 1
+    assert structure["top_level_keys"] == ["private_field", "result_list", "return_code"]
+    assert structure["list_candidates"]["result_list"] == {"present": True, "type": "list"}
+    assert structure["field_formats"]["qty"] == [{"type": "string", "digits": 5,
+        "leading_sign": "minus", "zero_padded": True, "fraction_digits": 3}]
+    assert structure["field_formats"]["poss_qty"] == [{"type": "string", "digits": 4,
+        "leading_sign": "plus", "zero_padded": True, "fraction_digits": 0}]
+    assert structure["field_formats"]["frgn_stk_book_uv"] == [{"type": "string", "digits": 3,
+        "leading_sign": "none", "zero_padded": True, "fraction_digits": 2}]
+    assert "DO-NOT-PRINT" not in text and "-00012.340" not in text
+
+
+@pytest.mark.parametrize("value,expected", [
+    (7, {"type": "integer", "digits": 1, "leading_sign": "none", "zero_padded": False, "fraction_digits": 0}),
+    (True, {"type": "boolean"}),
+    (None, {"type": "non_string"}),
+    ("", {"type": "string", "empty": True}),
+    ("n/a", {"type": "string", "format": "other"}),
+])
+def test_probe_value_format_reports_only_type_and_shape(value, expected):
+    assert audit._probe_value_format(value) == expected
+
+
+@pytest.mark.parametrize("response,expected", [
+    ((200, {"cont-yn": "N"}, {"return_code": 0}), "balance_list_missing"),
+    ((200, {"cont-yn": "N"}, {"return_code": 0, "result_list": {}}), "balance_list_malformed"),
+    ((200, {}, {"return_code": 0, "result_list": []}), "pagination_cont_yn_invalid"),
+    ((200, {"cont-yn": "N"}, {"return_code": 1, "return_msg": "private"}), "api_error"),
+])
+def test_soxl_probe_fails_closed_on_bad_response(capsys, response, expected):
+    fake = FakeKiwoom({"ust21070": response})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 1 and text.startswith("SOXL_PROBE_FAILED ")
+    assert f"reason={expected}" in text
+    assert "private" not in text
+    assert len(fake.calls) == 3
+
+
+def test_soxl_probe_mode_only_allowed_on_main_and_rejects_args():
+    fake = FakeKiwoom()
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/feature",
+           "KIWOOM_AUDIT_MODE": "soxl_balance_probe"}
+    assert audit.main([], env, TokenAdapter(fake)) == 1 and fake.calls == []
+    env["GITHUB_REF"] = "refs/heads/main"
+    assert audit.main(["unexpected"], env, TokenAdapter(fake)) == 2 and fake.calls == []
+
+
 @pytest.mark.parametrize("tr", ["ka00001", "ust21070", "ust21110", "ust21150", "ust21050"])
 def test_failure_output_has_no_raw_response(capsys, monkeypatch, tr):
     leak = {"return_code": 9, "return_msg": f"{ACCT} {TOKEN} {KEY}", "acctNo": ACCT}
@@ -476,8 +633,11 @@ def test_workflow_static_constraints():
     wf = yaml.safe_load(WORKFLOW.read_text())
     on = wf[True]
     assert list(on) == ["workflow_dispatch"]
-    assert set(on["workflow_dispatch"]["inputs"]) == {"start_date", "end_date"}
-    assert all(i["required"] for i in on["workflow_dispatch"]["inputs"].values())
+    assert set(on["workflow_dispatch"]["inputs"]) == {"mode", "start_date", "end_date"}
+    assert on["workflow_dispatch"]["inputs"]["mode"]["default"] == "full_account"
+    assert on["workflow_dispatch"]["inputs"]["mode"]["options"] == ["full_account", "soxl_balance_probe"]
+    assert on["workflow_dispatch"]["inputs"]["start_date"]["required"] is False
+    assert on["workflow_dispatch"]["inputs"]["end_date"]["required"] is False
     assert wf["permissions"] == {"contents": "read"}
     job = wf["jobs"]["audit"]
     assert job["if"] == "github.ref == 'refs/heads/main'"          # job 수준 main 가드
