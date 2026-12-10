@@ -160,9 +160,10 @@ def test_workflow_cache_key_uses_configured_epoch_and_no_legacy_restore_key():
 def _run_workflow_step(tmp_path, step, **env):
     import subprocess
 
+    github_output = tmp_path / "github-output"
     result = subprocess.run(
         ["bash", "-c", step["run"]],
-        env={"PATH": "/usr/bin:/bin", **env},
+        env={"PATH": "/usr/bin:/bin", **env, "GITHUB_OUTPUT": str(github_output)},
         cwd=str(tmp_path),
         capture_output=True,
         text=True,
@@ -200,6 +201,7 @@ def test_workflow_epoch_validation_accepts_valid_values(tmp_path, epoch):
     validate = next(s for s in steps if s.get("name") == "NHPlug Demo state epoch 검증")
     rc, out = _run_workflow_step(tmp_path, validate, NHPLUG_STATE_EPOCH=epoch)
     assert rc == 0, out
+    assert (tmp_path / "github-output").read_text(encoding="utf-8") == f"epoch={epoch}\n"
 
 
 def test_config_epoch_validation_rejects_unset_empty_and_malformed():
@@ -428,7 +430,7 @@ def test_old_evidence_without_guard_is_not_selected(monkeypatch, tmp_path):
     assert pipeline.evidence_file_for_run("TQQQ", "run-1") == ""
     assert pipeline.latest_evidence_run_id("TQQQ") == ""
     ok, problems = verify_run.verify_evidence_file(
-        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo"
+        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo",
     )
     assert any("account_guard" in p for p in problems), problems
 
@@ -437,7 +439,7 @@ def test_old_evidence_without_guard_is_not_selected(monkeypatch, tmp_path):
     )
     assert Path(pipeline.evidence_file_for_run("TQQQ", "run-1")).resolve() == path.resolve()
     ok, problems = verify_run.verify_evidence_file(
-        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo"
+        path, "nhplug", "LIVE", run_id="run-1", broker_mode="demo",
     )
     assert not any("account_guard" in p for p in problems), problems
     assert fp  # identity was used to build the guard
@@ -825,3 +827,22 @@ def test_repair_rewind_preview_and_apply_with_matching_guard(monkeypatch, epoch)
     assert after["T"] == 19.25
     assert after["account_guard"]["account_id"] == fp
     assert state.canonical_state_hash(state.load_state("TQQQ")) == tqqq_before
+
+
+def test_direct_verify_without_explicit_epoch_keeps_config_based_guard(
+    monkeypatch, tmp_path
+):
+    """파이프라인 최종 게이트 경로: 명시 epoch 없이도 config epoch 로 가드를 대조한다."""
+    _activate(monkeypatch, epoch="2")
+    path = tmp_path / "settlement-TQQQ-20260101T000000Z.json"
+    kwargs = dict(run_id="run-1", broker_mode="demo")
+
+    path.write_text(json.dumps(_evidence(account_guard=_guard("acct-A"))), encoding="utf-8")
+    ok, problems = verify_run.verify_evidence_file(path, "nhplug", "LIVE", **kwargs)
+    assert not any("account_guard" in p or "NHPLUG_STATE_EPOCH" in p for p in problems), problems
+
+    # config epoch(2) 와 다른 namespace 의 가드는 여전히 거부
+    monkeypatch.setattr(config, "NHPLUG_STATE_EPOCH", "3")
+    ok, problems = verify_run.verify_evidence_file(path, "nhplug", "LIVE", **kwargs)
+    assert any("네임스페이스 불일치" in p for p in problems), problems
+    assert not any("NHPLUG_STATE_EPOCH" in p for p in problems), problems

@@ -2582,6 +2582,13 @@ def _is_kiwoom_demo(broker, broker_mode):
     )
 
 
+def _is_nhplug_demo(broker, broker_mode):
+    return (
+        str(broker or "").strip().lower() == "nhplug"
+        and str(broker_mode or "").strip().lower() == "demo"
+    )
+
+
 def _resolve_trusted_kiwoom_guard(explicit=None):
     """신뢰 가능한 현재 기대 가드 — 인자 > EXPECTED_* env(verify job) > 전체 env 계산(거래 job).
 
@@ -2667,6 +2674,8 @@ def verify_evidence_file(
     final_state=None,
     max_t=None,
     trusted_guard=None,
+    trusted_nhplug_epoch=None,
+    require_trusted_nhplug_epoch=False,
 ):
     """정산 근거 파일 1개를 **계좌 API 호출 없이** 검증합니다.
 
@@ -2722,6 +2731,29 @@ def verify_evidence_file(
     elif _is_kis_demo(broker or ev_broker, guard_broker_mode):
         # KIS Demo: Kiwoom 과 같은 패턴 — 독립 공급된 기대 가드와 정확히 비교 (지문 존재만 보지 않음).
         problems.extend(_kis_guard_problems(evidence, trusted_guard))
+    elif (
+        trusted_nhplug_epoch is not None or require_trusted_nhplug_epoch
+    ) and _is_nhplug_demo(broker or ev_broker, guard_broker_mode):
+        # NHPlug Demo 오프라인 검증: verify job 이 거래 job 에서 받은 epoch 로 기대
+        # namespace 를 계산합니다 (config.py import 없음, Evidence 에서 도출 금지).
+        # 독립 verify 경로(require=True)는 epoch 누락(None)도 helper 가 거부해
+        # config 경로로 우회하지 않습니다. 파이프라인 최종 게이트(require=False,
+        # epoch 없음)는 기존 config 기반 namespace_for 동작을 유지합니다.
+        try:
+            expected_namespace = account_namespace.explicit_nhplug_demo_namespace(
+                trusted_nhplug_epoch
+            )
+        except ValueError as error:
+            problems.append(str(error))
+        else:
+            problems.extend(
+                account_namespace.guard_problems(
+                    evidence.get(account_namespace.GUARD_FIELD),
+                    broker=broker or ev_broker,
+                    broker_mode=guard_broker_mode,
+                    expected_namespace=expected_namespace,
+                )
+            )
     elif account_namespace.namespace_for(broker or ev_broker, guard_broker_mode):
         problems.extend(
             account_namespace.guard_problems(
@@ -2978,6 +3010,7 @@ def verify_evidence_dir(
     broker_mode=None,
     snapshot_path=None,
     trusted_guard=None,
+    trusted_nhplug_epoch=None,
 ):
     """evidence 디렉터리 전체를 검증합니다 (종목 누락·스냅샷 메타 포함).
 
@@ -3081,6 +3114,8 @@ def verify_evidence_dir(
             broker_mode=broker_mode,
             final_state=final_state,
             trusted_guard=trusted_guard,
+            trusted_nhplug_epoch=trusted_nhplug_epoch,
+            require_trusted_nhplug_epoch=True,
         )
         if not ok_file:
             problems.extend(f"{path.name}: {p}" for p in file_problems)
