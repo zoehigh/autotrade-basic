@@ -108,17 +108,30 @@ def _code(value) -> str:
     return text if re.fullmatch(r"[A-Za-z0-9_]{1,16}", text) else ("(absent)" if value is None else "(invalid)")
 
 
-def classify_text(value) -> str:
-    """연속조회 필드 분류: absent/non_string/empty/whitespace_only/padded_value/value."""
+_UNUSABLE_CTX = ("absent", "null", "non_string", "empty", "whitespace_only")
+
+
+def classify_field(body, key) -> dict:
+    """연속조회 본문 키 기록: 키 존재(present)·JSON 타입·분류를 분리합니다.
+
+    class: absent(키 없음) / null(키는 있고 값이 JSON null) / non_string / empty / whitespace_only /
+    padded_value(앞뒤 공백 있는 값) / value. 값 자체는 기록하지 않습니다.
+    """
+    if key not in body:
+        return {"present": False, "type": "absent", "class": "absent"}
+    value = body[key]
     if value is None:
-        return "absent"
+        return {"present": True, "type": "null", "class": "null"}
+    kind = type(value).__name__
     if not isinstance(value, str):
-        return "non_string"
+        return {"present": True, "type": kind, "class": "non_string"}
     if value == "":
-        return "empty"
-    if not value.strip():
-        return "whitespace_only"
-    return "padded_value" if value != value.strip() else "value"
+        label = "empty"
+    elif not value.strip():
+        label = "whitespace_only"
+    else:
+        label = "padded_value" if value != value.strip() else "value"
+    return {"present": True, "type": kind, "class": label}
 
 
 def _structure(body, key):
@@ -150,8 +163,8 @@ def _page_record(status, headers, body, sensitive):
             "present": tr_cont_present,
             "value": tr_cont if tr_cont in ("F", "M", "D", "E", "") else ("(other)" if tr_cont_present else None),
         },
-        "ctx_fk200": classify_text(body.get("ctx_area_fk200")),
-        "ctx_nk200": classify_text(body.get("ctx_area_nk200")),
+        "ctx_fk200": classify_field(body, "ctx_area_fk200"),
+        "ctx_nk200": classify_field(body, "ctx_area_nk200"),
     }
 
 
@@ -235,9 +248,7 @@ def probe_exchange(transport, exchange, *, base_url, access_token, account_no, a
             reasons.append("terminal_not_established")
             break
         fk, nk = body.get("ctx_area_fk200"), body.get("ctx_area_nk200")
-        if classify_text(fk) in ("absent", "non_string", "empty", "whitespace_only") or classify_text(nk) in (
-            "absent", "non_string", "empty", "whitespace_only",
-        ):
+        if record["ctx_fk200"]["class"] in _UNUSABLE_CTX or record["ctx_nk200"]["class"] in _UNUSABLE_CTX:
             reasons.append("continuation_fields_unusable")
             break
         headers["tr_cont"] = "N"

@@ -409,7 +409,8 @@ def test_continuation_uses_broker_fields_and_respects_page_cap():
     second = t.calls[1]
     assert second[2]["tr_cont"] == "N" and second[3]["CTX_AREA_FK200"] == "FK-VALUE  "
     assert second[3]["CTX_AREA_NK200"] == "NK-VALUE"
-    assert result["exchanges"][0]["pages"][0]["ctx_fk200"] == "padded_value"
+    assert result["exchanges"][0]["pages"][0]["ctx_fk200"] == {
+        "present": True, "type": "str", "class": "padded_value"}
     # 상한: 계속 'M' 이면 page cap 에서 멈추고 unavailable
     forever = [(200, {"tr_cont": "M"}, page1)] * 4
     capped = _run(FakeTransport(*forever, (200, {"tr_cont": "D"}, _body())), max_pages=2,
@@ -423,6 +424,37 @@ def test_more_pages_without_usable_continuation_fields_is_unavailable():
     result = _run(FakeTransport((200, {"tr_cont": "M"}, _body(ctx_area_fk200="   ")),
                                 (200, {"tr_cont": "D"}, _body())))
     assert "continuation_fields_unusable" in result["exchanges"][0]["reasons"]
+
+
+@pytest.mark.parametrize("overrides,expected", [
+    ({"ctx_area_fk200": ...}, {"present": False, "type": "absent", "class": "absent"}),
+    ({"ctx_area_fk200": None}, {"present": True, "type": "null", "class": "null"}),
+    ({"ctx_area_fk200": ""}, {"present": True, "type": "str", "class": "empty"}),
+    ({"ctx_area_fk200": "   "}, {"present": True, "type": "str", "class": "whitespace_only"}),
+    ({"ctx_area_fk200": " K "}, {"present": True, "type": "str", "class": "padded_value"}),
+    ({"ctx_area_fk200": "K"}, {"present": True, "type": "str", "class": "value"}),
+    ({"ctx_area_fk200": 7}, {"present": True, "type": "int", "class": "non_string"}),
+])
+def test_continuation_key_presence_is_kept_separate_from_null_and_blank(overrides, expected):
+    result = _run(FakeTransport((200, {"tr_cont": "D"}, _body(**overrides)), (200, {"tr_cont": "D"}, _body())))
+    page = result["exchanges"][0]["pages"][0]
+    assert page["ctx_fk200"] == expected
+    assert page["ctx_nk200"] == {"present": True, "type": "str", "class": "empty"}
+    assert "K" not in json.dumps(page["ctx_fk200"]).replace("class", "")  # 값은 기록하지 않음
+
+
+@pytest.mark.parametrize("key", ["ctx_area_fk200", "ctx_area_nk200"])
+@pytest.mark.parametrize("value", [..., None, "", "  ", 7])
+def test_nonterminal_page_with_unusable_continuation_field_is_unavailable_without_second_send(key, value):
+    page = _body(ctx_area_fk200="FK", ctx_area_nk200="NK")
+    page.pop(key)
+    if value is not ...:
+        page[key] = value
+    t = FakeTransport((200, {"tr_cont": "M"}, page), (200, {"tr_cont": "D"}, _body()))
+    result = _run(t, exchanges=("NASD",))
+    first = result["exchanges"][0]
+    assert first["status"] == "unavailable" and "continuation_fields_unusable" in first["reasons"]
+    assert len(t.calls) == 1
 
 
 def test_budget_exhaustion_stops_before_sending():
