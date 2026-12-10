@@ -63,6 +63,11 @@ on:
         required: false
         type: string
         default: ''
+      expected_nhplug_state_epoch:
+        description: 'NHPlug Demo 신뢰 기대 state epoch (거래 job 이 검증해 전달, Evidence 와 독립, 비밀 아님) — NHPlug Demo 에서는 필수'
+        required: false
+        type: string
+        default: ''
       artifact_name:
         description: '정산 근거 artifact 이름'
         required: false
@@ -122,6 +127,21 @@ jobs:
           fi
           echo "[정산 검증] 이 job 이 아래에서 독립 검산합니다 — 위 주문 실행 검증과는 별개 결과입니다."
 
+      # NHPlug Demo 는 거래 job 이 검증해 넘긴 epoch 없이는 근거를 내려받거나 채택하지 않습니다.
+      # 이 job 은 environment 가 없어 vars 를 읽지 못하므로 입력만 신뢰합니다 (Evidence 에서 도출 금지).
+      - name: NHPlug Demo state epoch 입력 검증
+        if: ${{ inputs.broker == 'nhplug' && inputs.broker_mode == 'demo' }}
+        env:
+          EXPECTED_NHPLUG_STATE_EPOCH: ${{ inputs.expected_nhplug_state_epoch }}
+        run: |
+          set -euo pipefail
+          epoch="${EXPECTED_NHPLUG_STATE_EPOCH:-}"
+          if [[ ! "$epoch" =~ ^[1-9][0-9]?$ ]]; then
+            echo "::error::NHPlug Demo 정산 검증에는 거래 job 이 전달한 state epoch(1~99 정수)가 필요합니다. 미전달/빈 값/형식 오류는 근거 채택 전에 중단합니다 (검증 불가)."
+            exit 1
+          fi
+          echo "NHPlug Demo 기대 state epoch 확인: v${epoch}"
+
       - name: 정산 근거 다운로드
         uses: actions/download-artifact@v4
         continue-on-error: true
@@ -167,8 +187,9 @@ jobs:
           CODE_VERSION: ${{ inputs.code_version }}
           BROKER_MODE: ${{ inputs.broker_mode }}
           # NHPlug Demo 는 정산 근거의 epoch namespace/가드를 검증하려면 같은 epoch 가 필요합니다.
-          # 미설정/형식 오류면 근거 채택 전에 fail-closed 로 실패합니다.
-          NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
+          # 이 job 은 environment 가 없어 vars 가 비어 있으므로, 거래 job 이 검증해 넘긴 입력만 씁니다.
+          # 미전달/형식 오류면 근거 채택 전에 fail-closed 로 실패합니다 (Evidence 에서 도출 금지).
+          NHPLUG_STATE_EPOCH: ${{ inputs.expected_nhplug_state_epoch }}
           KIWOOM_STATE_EPOCH: ${{ vars.KIWOOM_STATE_EPOCH }}
           # Kiwoom Demo: 신뢰 기대 가드를 거래 job 이 독립 계산해 전달합니다 (Evidence 에서 도출 금지).
           EXPECTED_KIWOOM_NAMESPACE: ${{ inputs.expected_namespace }}

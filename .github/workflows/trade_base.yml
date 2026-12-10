@@ -232,6 +232,10 @@ jobs:
       # 독립적으로 비교합니다. 다른 브로커는 빈 값입니다.
       kiwoom_guard_namespace: ${{ steps.kiwoom_guard.outputs.namespace }}
       kiwoom_guard_fingerprint: ${{ steps.kiwoom_guard.outputs.account_fingerprint }}
+      # NHPlug Demo state epoch — 'NHPlug Demo state epoch 검증' 단계가 형식(1~99)을 통과시킨 값만
+      # 담습니다 (비밀 아님). verify job 은 environment 가 없어 vars 를 읽을 수 없으므로
+      # 이 값을 입력으로만 받습니다. 다른 브로커/모드와 검증 미통과는 빈 값입니다 (Evidence 에서 도출 금지).
+      nhplug_state_epoch: ${{ steps.nhplug_epoch.outputs.epoch }}
     steps:
       # ── 실행 단계 정규화 (체크아웃 **이전**) ─────────────────────────────
       # actions/checkout 은 기본값 clean: true 로 `git clean -ffdx && git reset --hard HEAD` 를
@@ -378,6 +382,7 @@ jobs:
       # 병합만으로는 활성화되지 않습니다 — 활성화는 사용자가 Environment 변수
       # NHPLUG_STATE_EPOCH 를 설정하고 새 자격증명을 승인하는 별도 절차입니다.
       - name: NHPlug Demo state epoch 검증
+        id: nhplug_epoch
         if: ${{ inputs.broker == 'nhplug' && inputs.broker_mode == 'demo' }}
         env:
           NHPLUG_STATE_EPOCH: ${{ vars.NHPLUG_STATE_EPOCH }}
@@ -389,6 +394,8 @@ jobs:
             exit 1
           fi
           echo "NHPlug Demo state epoch 확인: v${epoch}"
+          # 정규식을 통과한 값만 출력합니다 (verify job 으로 전달 — 인젝션 불가한 1~2자리 숫자).
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
 
       # Kiwoom Demo 도 **명시적 epoch(KIWOOM_STATE_EPOCH)** 없이는 캐시 복원·API 를 하지
       # 않습니다 (NHPlug 와 같은 계약). 복원 단계 앞에서 중단합니다. 옛
@@ -1553,4 +1560,6 @@ jobs:
       order_verify_summary: ${{ needs.run-trade.outputs.order_verify_summary }}
       expected_namespace: ${{ needs.run-trade.outputs.kiwoom_guard_namespace }}
       expected_account_fingerprint: ${{ needs.run-trade.outputs.kiwoom_guard_fingerprint }}
+      # NHPlug Demo: 거래 job 이 검증한 epoch 를 그대로 전달합니다 (verify job 은 vars 미접근).
+      expected_nhplug_state_epoch: ${{ needs.run-trade.outputs.nhplug_state_epoch }}
       artifact_name: settlement-evidence-${{ github.run_id }}
