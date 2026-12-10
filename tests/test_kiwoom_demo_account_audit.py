@@ -420,6 +420,96 @@ def test_success_output_has_no_sensitive_values(capsys, monkeypatch):
     json.loads(text[len("AUDIT_OK "):])
 
 
+def _soxl_probe_output(capsys, fake, mode="soxl_balance_probe"):
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main",
+           "KIWOOM_AUDIT_MODE": mode, "KIWOOM_APP_KEY": KEY, "KIWOOM_APP_SECRET": SECRET,
+           "KIWOOM_AUDIT_EXPECTED_ACCOUNT": ACCT}
+    rc = audit.main([], env, TokenAdapter(fake), lambda s: None, NOW)
+    out = capsys.readouterr()
+    return rc, out.out + out.err, fake
+
+
+def test_soxl_probe_is_fixed_single_read_and_emits_schema_only(capsys):
+    row = {"stk_cd": "SOXL", "qty": "000000000000", "poss_qty": "000000000000",
+           "frgn_stk_book_uv": "000000.0000"}
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, {"return_code": 0, "result_list": [row]})})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 0 and text.startswith("SOXL_PROBE_OK ")
+    report = json.loads(text[len("SOXL_PROBE_OK "):])
+    assert report["http_status"] == 200 and report["return_code"] == 0
+    assert report["list_key"] == "result_list" and report["list_type"] == "list"
+    assert report["result_rows"] == 1 and report["soxl_symbol_match_rows"] == 1
+    assert report["continuation"] == {"cont_yn": "N", "next_key_present": False}
+    assert report["expected_field_formats"]["qty"] == ["zero_padded_integer_string"]
+    assert report["expected_field_formats"]["frgn_stk_book_uv"] == ["decimal_string_scale_4"]
+    assert len(fake.calls) == 3  # token + ka00001 + exactly one balance query
+    assert [h.get("api-id") for _, h, _ in fake.calls] == [None, "ka00001", "ust21070"]
+    url, headers, body = fake.calls[-1]
+    assert url == audit.DEMO_DOMAIN + "/api/us/acnt"
+    assert headers["api-id"] == "ust21070"
+    assert headers["cont-yn"] == "N" and headers["next-key"] == ""
+    assert body == {"stex_tp": "NY", "stk_cd": "SOXL"}
+    for value in (KEY, SECRET, TOKEN, ACCT, "000000000000", "000000.0000"):
+        assert value not in text
+
+
+def test_soxl_probe_empty_list_and_output_fallback(capsys):
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, {"return_code": 0, "result_list": []})})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    report = json.loads(text[len("SOXL_PROBE_OK "):])
+    assert rc == 0 and report["result_rows"] == 0 and report["row_fields"] == []
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, {"return_code": 0, "output": []})})
+    rc, text, _ = _soxl_probe_output(capsys, fake)
+    report = json.loads(text[len("SOXL_PROBE_OK "):])
+    assert rc == 0 and report["list_key"] == "output" and report["result_rows"] == 0
+
+
+def test_soxl_probe_never_follows_continuation(capsys):
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "Y", "next-key": "SENSITIVE-PAGE-KEY"},
+                                    {"return_code": 0, "result_list": []})})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 1 and text.startswith("SOXL_PROBE_INCOMPLETE ")
+    report = json.loads(text[len("SOXL_PROBE_INCOMPLETE "):])
+    assert report["pagination_complete"] is False
+    assert report["continuation"] == {"cont_yn": "Y", "next_key_present": True}
+    assert "SENSITIVE-PAGE-KEY" not in text
+    assert len(fake.calls) == 3 and fake.calls[-1][1]["api-id"] == "ust21070"
+
+
+def test_soxl_probe_501724_is_error_and_raw_response_is_hidden(capsys):
+    body = {"return_code": 501724, "return_msg": f"no rows {TOKEN} {ACCT}"}
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, body)})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 1 and text.strip() == "SOXL_PROBE_FAILED reason=api_error http_status=200 return_code=501724"
+    assert len(fake.calls) == 3
+    for value in (SECRET, TOKEN, ACCT, "no rows"):
+        assert value not in text
+
+
+@pytest.mark.parametrize("response,expected", [
+    ((200, {"cont-yn": "N"}, {"return_code": 0}), "balance_list_missing"),
+    ((200, {"cont-yn": "N"}, {"return_code": 0, "result_list": {}}), "balance_list_malformed"),
+    ((200, {}, {"return_code": 0, "result_list": []}), "pagination_cont_yn_invalid"),
+    ((200, {"cont-yn": "N"}, {"return_code": 1, "return_msg": "private"}), "api_error"),
+])
+def test_soxl_probe_fails_closed_on_bad_response(capsys, response, expected):
+    fake = FakeKiwoom({"ust21070": response})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 1 and text.startswith("SOXL_PROBE_FAILED ")
+    assert f"reason={expected}" in text
+    assert "private" not in text
+    assert len(fake.calls) == 3
+
+
+def test_soxl_probe_mode_only_allowed_on_main_and_rejects_args():
+    fake = FakeKiwoom()
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/feature",
+           "KIWOOM_AUDIT_MODE": "soxl_balance_probe"}
+    assert audit.main([], env, TokenAdapter(fake)) == 1 and fake.calls == []
+    env["GITHUB_REF"] = "refs/heads/main"
+    assert audit.main(["unexpected"], env, TokenAdapter(fake)) == 2 and fake.calls == []
+
+
 @pytest.mark.parametrize("tr", ["ka00001", "ust21070", "ust21110", "ust21150", "ust21050"])
 def test_failure_output_has_no_raw_response(capsys, monkeypatch, tr):
     leak = {"return_code": 9, "return_msg": f"{ACCT} {TOKEN} {KEY}", "acctNo": ACCT}
@@ -476,8 +566,11 @@ def test_workflow_static_constraints():
     wf = yaml.safe_load(WORKFLOW.read_text())
     on = wf[True]
     assert list(on) == ["workflow_dispatch"]
-    assert set(on["workflow_dispatch"]["inputs"]) == {"start_date", "end_date"}
-    assert all(i["required"] for i in on["workflow_dispatch"]["inputs"].values())
+    assert set(on["workflow_dispatch"]["inputs"]) == {"mode", "start_date", "end_date"}
+    assert on["workflow_dispatch"]["inputs"]["mode"]["default"] == "full_account"
+    assert on["workflow_dispatch"]["inputs"]["mode"]["options"] == ["full_account", "soxl_balance_probe"]
+    assert on["workflow_dispatch"]["inputs"]["start_date"]["required"] is False
+    assert on["workflow_dispatch"]["inputs"]["end_date"]["required"] is False
     assert wf["permissions"] == {"contents": "read"}
     job = wf["jobs"]["audit"]
     assert job["if"] == "github.ref == 'refs/heads/main'"          # job 수준 main 가드

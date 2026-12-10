@@ -10,13 +10,21 @@ name: Kiwoom Demo account audit (read-only)
 on:
   workflow_dispatch:
     inputs:
-      start_date:
-        description: "조회 시작일 (YYYYMMDD 또는 YYYY-MM-DD, 필수)"
+      mode:
+        description: "감사 모드"
         required: true
+        type: choice
+        options:
+          - full_account
+          - soxl_balance_probe
+        default: full_account
+      start_date:
+        description: "전체 계좌 감사 시작일 (YYYYMMDD 또는 YYYY-MM-DD)"
+        required: false
         type: string
       end_date:
-        description: "조회 종료일 (YYYYMMDD 또는 YYYY-MM-DD, 필수, 최대 31일)"
-        required: true
+        description: "전체 계좌 감사 종료일 (YYYYMMDD 또는 YYYY-MM-DD, 최대 31일)"
+        required: false
         type: string
 
 env:
@@ -65,8 +73,20 @@ jobs:
           KIWOOM_APP_KEY: ${{ secrets.KIWOOM_APP_KEY }}
           KIWOOM_APP_SECRET: ${{ secrets.KIWOOM_APP_SECRET }}
           KIWOOM_AUDIT_EXPECTED_ACCOUNT: ${{ secrets.KIWOOM_AUDIT_EXPECTED_ACCOUNT }}
+          KIWOOM_AUDIT_MODE: ${{ inputs.mode }}
           IN_START: ${{ inputs.start_date }}
           IN_END: ${{ inputs.end_date }}
         run: |
           set -euo pipefail
-          uv run --frozen --no-dev --no-sync python -I ops/kiwoom_demo_account_audit.py "$IN_START" "$IN_END"
+          if [[ "$KIWOOM_AUDIT_MODE" == "soxl_balance_probe" ]]; then
+            uv run --frozen --no-dev --no-sync python -I ops/kiwoom_demo_account_audit.py
+          elif [[ "$KIWOOM_AUDIT_MODE" == "full_account" ]]; then
+            if [[ -z "$IN_START" || -z "$IN_END" ]]; then
+              echo "AUDIT_FAILED reason=date_inputs_required"
+              exit 2
+            fi
+            uv run --frozen --no-dev --no-sync python -I ops/kiwoom_demo_account_audit.py "$IN_START" "$IN_END"
+          else
+            echo "AUDIT_FAILED reason=mode_invalid"
+            exit 2
+          fi

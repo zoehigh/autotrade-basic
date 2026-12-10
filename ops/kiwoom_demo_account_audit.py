@@ -62,6 +62,9 @@ KST = ZoneInfo("Asia/Seoul")
 
 OWNERSHIP_MATCHED = "MATCHED_EXPECTED_ACCOUNT"
 INIT_SUITABILITY = "NOT_EVALUATED_HOLD_REQUIRED"   # 초기화 적합성은 자동 통과시키지 않음
+MODE_FULL_ACCOUNT = "full_account"
+MODE_SOXL_BALANCE_PROBE = "soxl_balance_probe"
+SOXL_BALANCE_BODY = {"stex_tp": "NY", "stk_cd": "SOXL"}
 
 
 class AuditError(Exception):
@@ -70,6 +73,15 @@ class AuditError(Exception):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+class ProbeError(AuditError):
+    """SOXL 프로브의 안전한 진단값만 보존합니다 (응답 본문/필드는 보존하지 않음)."""
+
+    def __init__(self, code: str, status=None, return_code=None):
+        super().__init__(code)
+        self.status = status
+        self.return_code = return_code
 
 
 # ── 전송 간격 (시계/sleep 주입 가능) ───────────────────────────────────
@@ -424,6 +436,95 @@ def audit_account_ownership(client, expected: str) -> dict:
     return {"account_ownership": OWNERSHIP_MATCHED, "initialization_suitability": INIT_SUITABILITY}
 
 
+def _probe_value_format(value) -> str:
+    """값을 노출하지 않고 숫자 문자열의 표기 형식만 설명합니다."""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if not isinstance(value, str):
+        return "non_string"
+    text = value.strip()
+    if not text:
+        return "empty_string"
+    signless = text[1:] if text[:1] in {"+", "-"} else text
+    if signless.isascii() and signless.isdigit():
+        if len(signless) > 1 and signless.startswith("0"):
+            return "zero_padded_integer_string"
+        return "integer_string"
+    if "." in signless:
+        whole, fraction = signless.split(".", 1)
+        if whole.isascii() and whole.isdigit() and fraction.isascii() and fraction.isdigit():
+            return f"decimal_string_scale_{len(fraction)}"
+    return "other_string"
+
+
+def _probe_row_metadata(rows: list) -> dict:
+    fields = sorted({
+        key for row in rows for key in row
+        if isinstance(key, str) and len(key) <= 64 and key.isascii() and key.isidentifier()
+    })
+    expected_fields = ("stk_cd", "qty", "poss_qty", "frgn_stk_book_uv")
+    formats = {}
+    for field in expected_fields:
+        observed = sorted({_probe_value_format(row[field]) for row in rows if field in row})
+        formats[field] = observed
+    matching = sum(
+        1 for row in rows
+        if isinstance(row.get("stk_cd"), str) and row["stk_cd"].strip().upper() == "SOXL"
+    )
+    return {
+        "row_fields": fields,
+        "expected_field_formats": formats,
+        "soxl_symbol_match_rows": matching,
+    }
+
+
+def run_soxl_balance_probe(adapter, app_key: str, app_secret: str, expected_account: str,
+                           sleep=time.sleep, clock=time.monotonic) -> dict:
+    """계좌 바인딩 후 SOXL ust21070 1회만 조회. 다음 페이지는 절대 요청하지 않습니다."""
+    if not isinstance(expected_account, str) or not expected_account:
+        raise AuditError("expected_account_missing")
+    pacer = Pacer(clock, sleep)
+    diag = TokenDiag()
+    token = fetch_token(app_key, app_secret, adapter, diag=diag, pacer=pacer)
+    client = QueryClient(token, adapter, pacer, diag=diag)
+    try:
+        audit_account_ownership(client, expected_account)
+        try:
+            headers, data = call_tr(client, "ust21070", SOXL_BALANCE_BODY, "N", "")
+            return_code = _return_code(data)
+        except AuditError as error:
+            raise ProbeError(error.code, diag.status, diag.return_code) from None
+
+        if return_code != 0:
+            raise ProbeError("api_error", diag.status, return_code)
+        list_key = "result_list" if "result_list" in data else "output" if "output" in data else None
+        if list_key is None:
+            raise ProbeError("balance_list_missing", diag.status, return_code)
+        rows = data[list_key]
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ProbeError("balance_list_malformed", diag.status, return_code)
+
+        cont_yn = str(headers.get("cont-yn", "")).strip().upper()
+        if cont_yn not in {"N", "Y"}:
+            raise ProbeError("pagination_cont_yn_invalid", diag.status, return_code)
+        next_key = str(headers.get("next-key", "")).strip()
+        report = {
+            "http_status": diag.status,
+            "return_code": return_code,
+            "list_key": list_key,
+            "list_type": "list",
+            "result_rows": len(rows),
+            "continuation": {"cont_yn": cont_yn, "next_key_present": bool(next_key)},
+            "pagination_complete": cont_yn == "N",
+        }
+        report.update(_probe_row_metadata(rows))
+        return report
+    finally:
+        client.close()
+
+
 def audit_holdings(client) -> dict:
     # 종목 필터 없이 전체 조회 (stex_tp/stk_cd 문서상 선택 필드) — 페이지를 끝까지 확인
     rows, pages = fetch_all_pages(client, "ust21070", {"stex_tp": "", "stk_cd": ""})
@@ -509,17 +610,39 @@ def run_audit(adapter, app_key: str, app_secret: str, expected_account: str,
 def main(argv=None, env=None, adapter=None, sleep=time.sleep, now=None, clock=time.monotonic) -> int:
     env = os.environ if env is None else env
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 2:
-        print("AUDIT_FAILED reason=usage (start_date end_date)")
-        return 2
     if env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_REF") != OPERATIONAL_REF:
         print("AUDIT_FAILED reason=ref_not_operational")
         return 1
+    mode = env.get("KIWOOM_AUDIT_MODE") or MODE_FULL_ACCOUNT
+    if mode not in {MODE_FULL_ACCOUNT, MODE_SOXL_BALANCE_PROBE}:
+        print("AUDIT_FAILED reason=mode_invalid")
+        return 2
+    if mode == MODE_FULL_ACCOUNT and len(args) != 2:
+        print("AUDIT_FAILED reason=usage (start_date end_date)")
+        return 2
+    if mode == MODE_SOXL_BALANCE_PROBE and args:
+        print("SOXL_PROBE_FAILED reason=usage")
+        return 2
     try:
+        if mode == MODE_SOXL_BALANCE_PROBE:
+            report = run_soxl_balance_probe(
+                adapter, env.get("KIWOOM_APP_KEY", ""), env.get("KIWOOM_APP_SECRET", ""),
+                env.get("KIWOOM_AUDIT_EXPECTED_ACCOUNT", ""), sleep, clock)
+            if not report["pagination_complete"]:
+                print("SOXL_PROBE_INCOMPLETE " + json.dumps(report, sort_keys=True))
+                return 1
+            print("SOXL_PROBE_OK " + json.dumps(report, sort_keys=True))
+            return 0
         report = run_audit(adapter, env.get("KIWOOM_APP_KEY", ""), env.get("KIWOOM_APP_SECRET", ""),
                            env.get("KIWOOM_AUDIT_EXPECTED_ACCOUNT", ""), args[0], args[1], sleep, now, clock)
+    except ProbeError as e:
+        status = "none" if e.status is None else e.status
+        code = "none" if e.return_code is None else e.return_code
+        print(f"SOXL_PROBE_FAILED reason={e.code} http_status={status} return_code={code}")
+        return 1
     except AuditError as e:
-        print(f"AUDIT_FAILED reason={e.code}")
+        prefix = "SOXL_PROBE_FAILED" if mode == MODE_SOXL_BALANCE_PROBE else "AUDIT_FAILED"
+        print(f"{prefix} reason={e.code}")
         return 1
     except Exception:
         print("AUDIT_FAILED reason=unexpected_error")
