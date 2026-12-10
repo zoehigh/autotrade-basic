@@ -78,10 +78,11 @@ class AuditError(Exception):
 class ProbeError(AuditError):
     """SOXL 프로브의 안전한 진단값만 보존합니다 (응답 본문/필드는 보존하지 않음)."""
 
-    def __init__(self, code: str, status=None, return_code=None):
+    def __init__(self, code: str, status=None, return_code=None, structure=None):
         super().__init__(code)
         self.status = status
         self.return_code = return_code
+        self.structure = structure
 
 
 # ── 전송 간격 (시계/sleep 주입 가능) ───────────────────────────────────
@@ -436,48 +437,57 @@ def audit_account_ownership(client, expected: str) -> dict:
     return {"account_ownership": OWNERSHIP_MATCHED, "initialization_suitability": INIT_SUITABILITY}
 
 
-def _probe_value_format(value) -> str:
-    """값을 노출하지 않고 숫자 문자열의 표기 형식만 설명합니다."""
+def _probe_value_format(value) -> dict:
+    """값 자체 대신 JSON 타입과 숫자 표기 메타데이터만 설명합니다."""
     if isinstance(value, bool):
-        return "boolean"
+        return {"type": "boolean"}
     if isinstance(value, int):
-        return "integer"
+        return {"type": "integer", "digits": len(str(abs(value))), "leading_sign": "minus" if value < 0 else "none",
+                "zero_padded": False, "fraction_digits": 0}
     if not isinstance(value, str):
-        return "non_string"
+        return {"type": "non_string"}
     text = value.strip()
     if not text:
-        return "empty_string"
-    signless = text[1:] if text[:1] in {"+", "-"} else text
+        return {"type": "string", "empty": True}
+    sign = "plus" if text.startswith("+") else "minus" if text.startswith("-") else "none"
+    signless = text[1:] if sign != "none" else text
     if signless.isascii() and signless.isdigit():
-        if len(signless) > 1 and signless.startswith("0"):
-            return "zero_padded_integer_string"
-        return "integer_string"
-    if "." in signless:
+        return {"type": "string", "digits": len(signless), "leading_sign": sign,
+                "zero_padded": len(signless) > 1 and signless.startswith("0"), "fraction_digits": 0}
+    if signless.count(".") == 1:
         whole, fraction = signless.split(".", 1)
         if whole.isascii() and whole.isdigit() and fraction.isascii() and fraction.isdigit():
-            return f"decimal_string_scale_{len(fraction)}"
-    return "other_string"
+            return {"type": "string", "digits": len(whole), "leading_sign": sign,
+                    "zero_padded": len(whole) > 1 and whole.startswith("0"),
+                    "fraction_digits": len(fraction)}
+    return {"type": "string", "format": "other"}
 
 
-def _probe_row_metadata(rows: list) -> dict:
-    fields = sorted({
-        key for row in rows for key in row
-        if isinstance(key, str) and len(key) <= 64 and key.isascii() and key.isidentifier()
-    })
-    expected_fields = ("stk_cd", "qty", "poss_qty", "frgn_stk_book_uv")
-    formats = {}
-    for field in expected_fields:
-        observed = sorted({_probe_value_format(row[field]) for row in rows if field in row})
-        formats[field] = observed
-    matching = sum(
-        1 for row in rows
-        if isinstance(row.get("stk_cd"), str) and row["stk_cd"].strip().upper() == "SOXL"
-    )
-    return {
-        "row_fields": fields,
-        "expected_field_formats": formats,
-        "soxl_symbol_match_rows": matching,
-    }
+def _probe_response_structure(data: dict) -> dict:
+    """응답 원문 없이 키 이름, 리스트 후보별 존재/타입, 안전한 필드 형식만 반환."""
+    safe_keys = sorted(key for key in data if isinstance(key, str) and len(key) <= 64
+                       and key.isascii() and key.isidentifier())
+    lists = {}
+    for name in ("result_list", "output"):
+        value = data.get(name)
+        lists[name] = {"present": name in data, "type": type(value).__name__ if name in data else "missing"}
+    list_key = next((name for name in ("result_list", "output")
+                     if isinstance(data.get(name), list)), None)
+    rows = data[list_key] if list_key else []
+    row_fields = sorted({key for row in rows if isinstance(row, dict) for key in row
+                         if isinstance(key, str) and len(key) <= 64
+                         and key.isascii() and key.isidentifier()})
+    expected_fields = ("qty", "poss_qty", "frgn_stk_book_uv")
+    formats = {field: [dict(signature) for signature in sorted(
+        {_format_signature(_probe_value_format(row[field])) for row in rows
+         if isinstance(row, dict) and field in row}, key=str)]
+        for field in expected_fields}
+    return {"top_level_keys": safe_keys, "list_candidates": lists,
+            "row_fields": row_fields, "field_formats": formats}
+
+
+def _format_signature(metadata: dict) -> tuple:
+    return tuple(sorted(metadata.items()))
 
 
 def run_soxl_balance_probe(adapter, app_key: str, app_secret: str, expected_account: str,
@@ -493,18 +503,22 @@ def run_soxl_balance_probe(adapter, app_key: str, app_secret: str, expected_acco
         audit_account_ownership(client, expected_account)
         try:
             headers, data = call_tr(client, "ust21070", SOXL_BALANCE_BODY, "N", "")
-            return_code = _return_code(data)
         except AuditError as error:
             raise ProbeError(error.code, diag.status, diag.return_code) from None
 
+        structure = _probe_response_structure(data)
+        try:
+            return_code = _return_code(data)
+        except AuditError as error:
+            raise ProbeError(error.code, diag.status, diag.return_code, structure) from None
         if return_code != 0:
-            raise ProbeError("api_error", diag.status, return_code)
+            raise ProbeError("api_error", diag.status, return_code, structure)
         list_key = "result_list" if "result_list" in data else "output" if "output" in data else None
         if list_key is None:
-            raise ProbeError("balance_list_missing", diag.status, return_code)
+            raise ProbeError("balance_list_missing", diag.status, return_code, structure)
         rows = data[list_key]
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise ProbeError("balance_list_malformed", diag.status, return_code)
+            raise ProbeError("balance_list_malformed", diag.status, return_code, structure)
         # A successful response with rows that cannot be tied to the requested
         # symbol is not evidence about SOXL. Fail closed rather than reporting
         # a misleading zero-match probe as a valid observation.
@@ -513,11 +527,11 @@ def run_soxl_balance_probe(adapter, app_key: str, app_secret: str, expected_acco
             or row["stk_cd"].strip().upper() != "SOXL"
             for row in rows
         ):
-            raise ProbeError("balance_symbol_unconfirmed", diag.status, return_code)
+            raise ProbeError("balance_symbol_unconfirmed", diag.status, return_code, structure)
 
         cont_yn = str(headers.get("cont-yn", "")).strip().upper()
         if cont_yn not in {"N", "Y"}:
-            raise ProbeError("pagination_cont_yn_invalid", diag.status, return_code)
+            raise ProbeError("pagination_cont_yn_invalid", diag.status, return_code, structure)
         next_key = str(headers.get("next-key", "")).strip()
         report = {
             "http_status": diag.status,
@@ -528,7 +542,11 @@ def run_soxl_balance_probe(adapter, app_key: str, app_secret: str, expected_acco
             "continuation": {"cont_yn": cont_yn, "next_key_present": bool(next_key)},
             "pagination_complete": cont_yn == "N",
         }
-        report.update(_probe_row_metadata(rows))
+        report.update(structure)
+        report["result_rows"] = len(rows)
+        report["soxl_symbol_match_rows"] = sum(
+            1 for row in rows if isinstance(row.get("stk_cd"), str)
+            and row["stk_cd"].strip().upper() == "SOXL")
         return report
     finally:
         client.close()
@@ -647,7 +665,8 @@ def main(argv=None, env=None, adapter=None, sleep=time.sleep, now=None, clock=ti
     except ProbeError as e:
         status = "none" if e.status is None else e.status
         code = "none" if e.return_code is None else e.return_code
-        print(f"SOXL_PROBE_FAILED reason={e.code} http_status={status} return_code={code}")
+        detail = "" if e.structure is None else " structure=" + json.dumps(e.structure, sort_keys=True)
+        print(f"SOXL_PROBE_FAILED reason={e.code} http_status={status} return_code={code}{detail}")
         return 1
     except AuditError as e:
         prefix = "SOXL_PROBE_FAILED" if mode == MODE_SOXL_BALANCE_PROBE else "AUDIT_FAILED"

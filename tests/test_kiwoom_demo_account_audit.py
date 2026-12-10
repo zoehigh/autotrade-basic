@@ -437,11 +437,20 @@ def test_soxl_probe_is_fixed_single_read_and_emits_schema_only(capsys):
     assert rc == 0 and text.startswith("SOXL_PROBE_OK ")
     report = json.loads(text[len("SOXL_PROBE_OK "):])
     assert report["http_status"] == 200 and report["return_code"] == 0
+    assert report["top_level_keys"] == ["result_list", "return_code"]
+    assert report["list_candidates"] == {
+        "result_list": {"present": True, "type": "list"},
+        "output": {"present": False, "type": "missing"},
+    }
     assert report["list_key"] == "result_list" and report["list_type"] == "list"
     assert report["result_rows"] == 1 and report["soxl_symbol_match_rows"] == 1
     assert report["continuation"] == {"cont_yn": "N", "next_key_present": False}
-    assert report["expected_field_formats"]["qty"] == ["zero_padded_integer_string"]
-    assert report["expected_field_formats"]["frgn_stk_book_uv"] == ["decimal_string_scale_4"]
+    assert report["field_formats"]["qty"] == [{"type": "string", "digits": 12,
+                                                  "leading_sign": "none", "zero_padded": True,
+                                                  "fraction_digits": 0}]
+    assert report["field_formats"]["frgn_stk_book_uv"] == [{"type": "string", "digits": 6,
+                                                               "leading_sign": "none", "zero_padded": True,
+                                                               "fraction_digits": 4}]
     assert len(fake.calls) == 3  # token + ka00001 + exactly one balance query
     assert [h.get("api-id") for _, h, _ in fake.calls] == [None, "ka00001", "ust21070"]
     url, headers, body = fake.calls[-1]
@@ -462,6 +471,18 @@ def test_soxl_probe_empty_list_and_output_fallback(capsys):
     rc, text, _ = _soxl_probe_output(capsys, fake)
     report = json.loads(text[len("SOXL_PROBE_OK "):])
     assert rc == 0 and report["list_key"] == "output" and report["result_rows"] == 0
+
+
+def test_soxl_probe_reports_presence_and_type_for_both_list_candidates(capsys):
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"},
+        {"return_code": 0, "result_list": [], "output": {"unexpected": True}})})
+    rc, text, _ = _soxl_probe_output(capsys, fake)
+    report = json.loads(text[len("SOXL_PROBE_OK "):])
+    assert rc == 0
+    assert report["list_candidates"] == {
+        "result_list": {"present": True, "type": "list"},
+        "output": {"present": True, "type": "dict"},
+    }
 
 
 @pytest.mark.parametrize("row", [
@@ -492,10 +513,44 @@ def test_soxl_probe_501724_is_error_and_raw_response_is_hidden(capsys):
     body = {"return_code": 501724, "return_msg": f"no rows {TOKEN} {ACCT}"}
     fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, body)})
     rc, text, fake = _soxl_probe_output(capsys, fake)
-    assert rc == 1 and text.strip() == "SOXL_PROBE_FAILED reason=api_error http_status=200 return_code=501724"
+    assert rc == 1 and text.startswith("SOXL_PROBE_FAILED reason=api_error http_status=200 return_code=501724 structure=")
+    structure = json.loads(text.split(" structure=", 1)[1])
+    assert structure["top_level_keys"] == ["return_code", "return_msg"]
+    assert structure["list_candidates"]["result_list"] == {"present": False, "type": "missing"}
+    assert structure["list_candidates"]["output"] == {"present": False, "type": "missing"}
     assert len(fake.calls) == 3
     for value in (SECRET, TOKEN, ACCT, "no rows"):
         assert value not in text
+
+
+def test_soxl_probe_error_preserves_only_safe_structure_metadata(capsys):
+    body = {"return_code": 501724, "result_list": [{
+        "qty": "-00012.340", "poss_qty": "+0007", "frgn_stk_book_uv": "001.20"}],
+        "private_field": "DO-NOT-PRINT"}
+    fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "N"}, body)})
+    rc, text, _ = _soxl_probe_output(capsys, fake)
+    structure = json.loads(text.split(" structure=", 1)[1])
+    assert rc == 1
+    assert structure["top_level_keys"] == ["private_field", "result_list", "return_code"]
+    assert structure["list_candidates"]["result_list"] == {"present": True, "type": "list"}
+    assert structure["field_formats"]["qty"] == [{"type": "string", "digits": 5,
+        "leading_sign": "minus", "zero_padded": True, "fraction_digits": 3}]
+    assert structure["field_formats"]["poss_qty"] == [{"type": "string", "digits": 4,
+        "leading_sign": "plus", "zero_padded": True, "fraction_digits": 0}]
+    assert structure["field_formats"]["frgn_stk_book_uv"] == [{"type": "string", "digits": 3,
+        "leading_sign": "none", "zero_padded": True, "fraction_digits": 2}]
+    assert "DO-NOT-PRINT" not in text and "-00012.340" not in text
+
+
+@pytest.mark.parametrize("value,expected", [
+    (7, {"type": "integer", "digits": 1, "leading_sign": "none", "zero_padded": False, "fraction_digits": 0}),
+    (True, {"type": "boolean"}),
+    (None, {"type": "non_string"}),
+    ("", {"type": "string", "empty": True}),
+    ("n/a", {"type": "string", "format": "other"}),
+])
+def test_probe_value_format_reports_only_type_and_shape(value, expected):
+    assert audit._probe_value_format(value) == expected
 
 
 @pytest.mark.parametrize("response,expected", [
