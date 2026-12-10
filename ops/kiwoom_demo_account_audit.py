@@ -505,6 +505,15 @@ def run_soxl_balance_probe(adapter, app_key: str, app_secret: str, expected_acco
         rows = data[list_key]
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise ProbeError("balance_list_malformed", diag.status, return_code)
+        # A successful response with rows that cannot be tied to the requested
+        # symbol is not evidence about SOXL. Fail closed rather than reporting
+        # a misleading zero-match probe as a valid observation.
+        if any(
+            not isinstance(row.get("stk_cd"), str)
+            or row["stk_cd"].strip().upper() != "SOXL"
+            for row in rows
+        ):
+            raise ProbeError("balance_symbol_unconfirmed", diag.status, return_code)
 
         cont_yn = str(headers.get("cont-yn", "")).strip().upper()
         if cont_yn not in {"N", "Y"}:

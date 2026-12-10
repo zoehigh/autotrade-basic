@@ -464,6 +464,18 @@ def test_soxl_probe_empty_list_and_output_fallback(capsys):
     assert rc == 0 and report["list_key"] == "output" and report["result_rows"] == 0
 
 
+@pytest.mark.parametrize("row", [
+    {"qty": "0", "poss_qty": "0"},
+    {"stk_cd": "TQQQ", "qty": "0", "poss_qty": "0"},
+])
+def test_soxl_probe_rejects_nonempty_rows_without_confirmed_symbol(capsys, row):
+    fake = FakeKiwoom({"ust21070": ok([row])})
+    rc, text, fake = _soxl_probe_output(capsys, fake)
+    assert rc == 1 and "reason=balance_symbol_unconfirmed" in text
+    assert "SOXL_PROBE_OK" not in text
+    assert len(fake.calls) == 3
+
+
 def test_soxl_probe_never_follows_continuation(capsys):
     fake = FakeKiwoom({"ust21070": (200, {"cont-yn": "Y", "next-key": "SENSITIVE-PAGE-KEY"},
                                     {"return_code": 0, "result_list": []})})
