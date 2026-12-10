@@ -54,12 +54,12 @@ on:
         type: string
         default: ''
       expected_namespace:
-        description: 'Kiwoom Demo 신뢰 기대 namespace (거래 job 이 epoch+라벨에서 계산, Evidence 와 독립)'
+        description: 'Kiwoom/KIS Demo 신뢰 기대 namespace (거래 job 이 epoch+라벨에서 계산, Evidence 와 독립)'
         required: false
         type: string
         default: ''
       expected_account_fingerprint:
-        description: 'Kiwoom Demo 신뢰 기대 계좌 HMAC 지문 (비밀 아님, 거래 job 이 계산)'
+        description: 'Kiwoom/KIS Demo 신뢰 기대 계좌 HMAC 지문 (비밀 아님, 거래 job 이 계산)'
         required: false
         type: string
         default: ''
@@ -174,6 +174,9 @@ jobs:
           # Kiwoom Demo: 신뢰 기대 가드를 거래 job 이 독립 계산해 전달합니다 (Evidence 에서 도출 금지).
           EXPECTED_KIWOOM_NAMESPACE: ${{ inputs.expected_namespace }}
           EXPECTED_KIWOOM_ACCOUNT_FINGERPRINT: ${{ inputs.expected_account_fingerprint }}
+          # KIS Demo: 같은 방식 (거래 job 이 epoch+계좌번호+지문 비밀값에서 독립 계산). 다른 브로커에는 비웁니다.
+          EXPECTED_KIS_NAMESPACE: ${{ inputs.broker == 'kis' && inputs.broker_mode == 'demo' && inputs.expected_namespace || '' }}
+          EXPECTED_KIS_ACCOUNT_FINGERPRINT: ${{ inputs.broker == 'kis' && inputs.broker_mode == 'demo' && inputs.expected_account_fingerprint || '' }}
         run: |
           uv run python - <<'PY'
           import glob

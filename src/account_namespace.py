@@ -154,8 +154,9 @@ def restore_key_prefixes(broker, broker_mode) -> list[str]:
     if namespace:
         return [f"{CACHE_KEY_PREFIX}-{namespace}-"]
     prefixes = [f"state-{broker}-{broker_mode}-"]
-    if broker == "kis":
-        prefixes.append(f"state-{broker_mode}-")
+    if broker == "kis" and broker_mode == "real":
+        # 단일 브로커 시절 레거시 폴백은 KIS Real 에만 유지 (KIS Demo 는 위 네임스페이스 경로)
+        prefixes.append("state-real-")
     return prefixes
 
 

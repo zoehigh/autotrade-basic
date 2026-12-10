@@ -2615,6 +2615,46 @@ def _kiwoom_guard_problems(evidence, trusted_guard=None):
     return kiwoom_trusted_guard.record_problems(evidence.get(account_namespace.GUARD_FIELD), expected)
 
 
+def _is_kis_demo(broker, broker_mode):
+    return (
+        str(broker or "").strip().lower() == "kis"
+        and str(broker_mode or "").strip().lower() == "demo"
+    )
+
+
+def _resolve_trusted_kis_guard(explicit=None):
+    """KIS Demo 신뢰 기대 가드 — 인자 > EXPECTED_KIS_* env(verify job) > 전체 env 계산(거래 job).
+
+    Kiwoom 과 같은 패턴이며 Evidence/스냅샷에서는 절대 도출하지 않습니다. 없으면 None.
+    """
+    if explicit:
+        return explicit
+    ns = os.environ.get("EXPECTED_KIS_NAMESPACE", "").strip()
+    fp = os.environ.get("EXPECTED_KIS_ACCOUNT_FINGERPRINT", "").strip()
+    if ns or fp:
+        if not (ns and fp):
+            return None
+        return {"namespace": ns, "broker": "kis", "broker_mode": "demo", "account_id": fp}
+    try:
+        import kis_trusted_guard
+
+        return kis_trusted_guard.expected_guard(os.environ)
+    except Exception:
+        return None
+
+
+def _kis_guard_problems(evidence, trusted_guard=None):
+    import kis_trusted_guard
+
+    expected = _resolve_trusted_kis_guard(trusted_guard)
+    if not expected:
+        return [
+            "KIS Demo 신뢰 기대 가드(epoch+계좌 지문)가 제공되지 않아 "
+            "account_guard 를 검증할 수 없습니다"
+        ]
+    return kis_trusted_guard.record_problems(evidence.get(account_namespace.GUARD_FIELD), expected)
+
+
 def verify_evidence_file(
     evidence_path,
     broker,
@@ -2679,6 +2719,9 @@ def verify_evidence_file(
         # Kiwoom Demo: Evidence 자체가 아니라 **독립적으로 공급된 현재 신뢰 가드**
         # (epoch+계좌 지문)와 정확히 비교합니다. 없으면 검증 불가(fail-closed).
         problems.extend(_kiwoom_guard_problems(evidence, trusted_guard))
+    elif _is_kis_demo(broker or ev_broker, guard_broker_mode):
+        # KIS Demo: Kiwoom 과 같은 패턴 — 독립 공급된 기대 가드와 정확히 비교 (지문 존재만 보지 않음).
+        problems.extend(_kis_guard_problems(evidence, trusted_guard))
     elif account_namespace.namespace_for(broker or ev_broker, guard_broker_mode):
         problems.extend(
             account_namespace.guard_problems(

@@ -235,6 +235,8 @@ jobs:
       # 독립적으로 비교합니다. 다른 브로커는 빈 값입니다.
       kiwoom_guard_namespace: ${{ steps.kiwoom_guard.outputs.namespace }}
       kiwoom_guard_fingerprint: ${{ steps.kiwoom_guard.outputs.account_fingerprint }}
+      kis_guard_namespace: ${{ steps.kis_guard.outputs.namespace }}
+      kis_guard_fingerprint: ${{ steps.kis_guard.outputs.account_fingerprint }}
     steps:
       # ── 실행 단계 정규화 (체크아웃 **이전**) ─────────────────────────────
       # actions/checkout 은 기본값 clean: true 로 `git clean -ffdx && git reset --hard HEAD` 를
@@ -422,6 +424,18 @@ jobs:
           fi
           echo "KIS Demo state epoch 확인: v${epoch}"
 
+      # KIS Demo 신뢰 기대 가드 — epoch + 계좌번호 + 지문 비밀값에서 **독립 계산** (API 호출 없음).
+      - name: KIS Demo 신뢰 기대 가드 계산
+        id: kis_guard
+        if: ${{ inputs.broker == 'kis' && inputs.broker_mode == 'demo' }}
+        env:
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
+        run: |
+          set -euo pipefail
+          python3 ops/kis_guard.py emit | grep -E '^(namespace|account_fingerprint)=' >> "$GITHUB_OUTPUT"
+
       # Kiwoom Demo 신뢰 기대 가드 — epoch + 계좌 바인딩 라벨 + 지문 비밀값에서 **독립 계산**합니다
       # (브로커 자격증명·API 불필요). 값이 없으면 캐시 복원·봇 실행 전에 중단합니다.
       - name: Kiwoom Demo 신뢰 기대 가드 계산
@@ -456,6 +470,7 @@ jobs:
         # 뒤에 덧붙이면 옛 접두사가 그대로 매칭되어 계좌가 섞이므로 "브로커 앞"에 둡니다.
         # (Environment/secrets 분리만으로는 캐시 매칭을 막을 수 없습니다.)
         # KIS Demo는 계좌 전환 이후 legacy state 캐시를 복원하지 않습니다.
+        # 단일 브로커 시절 폴백 state-real-* 은 KIS Real 에만 유지합니다 (src/account_namespace.restore_key_prefixes 와 동일).
         id: state-cache-restore
         uses: actions/cache/restore@v4
         with:
@@ -467,6 +482,7 @@ jobs:
           key: ${{ (inputs.broker == 'kis' && inputs.broker_mode == 'demo') && format('state-v{0}-kis-demo-{1}', vars.KIS_STATE_EPOCH, github.run_id) || (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-{1}', vars.NHPLUG_STATE_EPOCH, github.run_id) || (inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && format('state-v{0}-kiwoom-demo-{1}', vars.KIWOOM_STATE_EPOCH, github.run_id) || format('state-{0}-{1}-{2}', inputs.broker, inputs.broker_mode, github.run_id) }}
           restore-keys: |
             ${{ (inputs.broker == 'kis' && inputs.broker_mode == 'demo') && format('state-v{0}-kis-demo-', vars.KIS_STATE_EPOCH) || (inputs.broker == 'nhplug' && inputs.broker_mode == 'demo') && format('state-v{0}-nhplug-demo-', vars.NHPLUG_STATE_EPOCH) || (inputs.broker == 'kiwoom' && inputs.broker_mode == 'demo') && format('state-v{0}-kiwoom-demo-', vars.KIWOOM_STATE_EPOCH) || format('state-{0}-{1}-', inputs.broker, inputs.broker_mode) }}
+            ${{ (inputs.broker == 'kis' && inputs.broker_mode == 'real') && 'state-real-' || '_no-legacy_' }}
 
       # NHPlug Demo 예상 만료 북키핑은 **별도 캐시 패밀리**로 관리합니다. 거래 state
       # 캐시와 path/키를 공유하면 actions/cache version 충돌로 서로 miss 가 나므로
@@ -1566,6 +1582,6 @@ jobs:
       # 섞지 않고** 나란히 보여주기 위해 전달합니다 (이 job 의 성패는 정산 검증만 나타냅니다).
       order_verify_status: ${{ needs.run-trade.outputs.order_verify_status }}
       order_verify_summary: ${{ needs.run-trade.outputs.order_verify_summary }}
-      expected_namespace: ${{ needs.run-trade.outputs.kiwoom_guard_namespace }}
-      expected_account_fingerprint: ${{ needs.run-trade.outputs.kiwoom_guard_fingerprint }}
+      expected_namespace: ${{ needs.run-trade.outputs.kiwoom_guard_namespace || needs.run-trade.outputs.kis_guard_namespace }}
+      expected_account_fingerprint: ${{ needs.run-trade.outputs.kiwoom_guard_fingerprint || needs.run-trade.outputs.kis_guard_fingerprint }}
       artifact_name: settlement-evidence-${{ github.run_id }}

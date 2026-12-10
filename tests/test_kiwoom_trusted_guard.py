@@ -165,9 +165,9 @@ def test_verify_job_env_path_uses_expected_inputs_not_evidence(tmp_path, monkeyp
 
 def test_other_brokers_verify_guard_path_untouched(tmp_path):
     p = tmp_path / "settlement-TQQQ-20260101T000000Z.json"
-    p.write_text(json.dumps({"run_id": "r1", "committed": True, "broker": "kis",
+    p.write_text(json.dumps({"run_id": "r1", "committed": True, "broker": "ls",
                              "broker_mode": "demo", "mode": "LIVE"}), encoding="utf-8")
-    _, problems = verify_run.verify_evidence_file(p, "kis", "LIVE", run_id="r1", broker_mode="demo")
+    _, problems = verify_run.verify_evidence_file(p, "ls", "LIVE", run_id="r1", broker_mode="demo")
     assert not any("신뢰 기대 가드" in x or "account_guard" in x for x in problems)
 
 
