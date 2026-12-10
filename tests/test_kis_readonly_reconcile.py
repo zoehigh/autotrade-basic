@@ -172,7 +172,25 @@ def test_every_page_chain_is_capped_per_flow_and_globally(monkeypatch):
     assert [r.headers.get("tr_cont") for r in stub.gets] == [None, "N", "N"]
 
 
-def test_max_chains_in_all_flows_stay_within_nineteen(monkeypatch):
+def test_repeated_cursor_fails_closed_before_duplicate_request(monkeypatch):
+    def script(path, page):
+        # A third response would be terminal, but the repeated cursor must stop before it is sent.
+        body = {**BY_PATH[path], "ctx_area_fk200": "same-fk", "ctx_area_nk200": "same-nk"}
+        return _response(200, body, "M" if page <= 2 else "D")
+
+    stub = Stub(monkeypatch, script)
+    result = _client().reconcile()
+    assert result["overall"] == "incomplete"
+    assert len(stub.gets) == 2
+    assert result["flows"][0]["status"] == "unavailable"
+    assert result["flows"][0]["reasons"] == ["continuation_cursor_repeated"]
+    assert result["flows"][0]["rows_total"] is None
+    assert [dict(parse_qsl(requests.utils.urlparse(r.url).query, keep_blank_values=True))["CTX_AREA_FK200"]
+            for r in stub.gets] == ["", "same-fk"]
+    _assert_clean(result)
+
+
+def test_worst_case_supported_chains_stay_within_nineteen(monkeypatch):
     def script(path, page):
         body = {**BY_PATH[path], "ctx_area_fk200": f"fk{page}", "ctx_area_nk200": f"nk{page}"}
         return _response(200, body, "D" if page == 3 else "F")
@@ -184,6 +202,7 @@ def test_max_chains_in_all_flows_stay_within_nineteen(monkeypatch):
     assert len(result["flows"]) == 6 and all(f["page_count"] == 3 for f in result["flows"])
     assert len(stub.calls) == rec.MAX_TOTAL_SENDS == 19 and len(stub.gets) == rec.MAX_GETS == 18
     assert (result["sends_used"], result["gets_used"]) == (19, 18)
+    assert client.budget.max_sends == rec.MAX_TOTAL_SENDS == 19 and client.budget.max_gets == rec.MAX_GETS == 18
     # a 20th send of any kind (even a valid, allowlisted GET or a second token) is refused before Session.send
     client._active_authorization = f"Bearer {TOKEN}"
     with pytest.raises(probe.ProbeError):
@@ -212,7 +231,7 @@ def test_global_budget_is_enforced_immediately_before_each_send(monkeypatch):
 
 def test_total_budget_exhaustion_mid_flow_fails_closed(monkeypatch):
     stub = Stub(monkeypatch, lambda path, page: _response(
-        200, {**BY_PATH[path], "ctx_area_fk200": "fk", "ctx_area_nk200": "nk"}, "M"))
+        200, {**BY_PATH[path], "ctx_area_fk200": f"fk{page}", "ctx_area_nk200": f"nk{page}"}, "M"))
     result = _client(budget=rec.ReconcileBudget(max_sends=3)).reconcile()
     assert len(stub.calls) == 3 and result["overall"] == "incomplete"
     assert any("예산" in reason for reason in result["flows"][0]["reasons"])

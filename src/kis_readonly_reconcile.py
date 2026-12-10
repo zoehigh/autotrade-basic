@@ -345,6 +345,7 @@ class KISDemoReconcileClient(KISDemoReadOnlyClient):
         counts = _order_row_counts([]) if spec is CCNL_SPEC else None
         rows_total = 0
         tr_cont_req = ""
+        seen_cursors = set()
         terminal = False
         reasons = flow["reasons"]
         pages = flow["pages"]
@@ -400,7 +401,12 @@ class KISDemoReconcileClient(KISDemoReadOnlyClient):
                     if record["ctx_fk200"]["class"] in _UNUSABLE_CTX or record["ctx_nk200"]["class"] in _UNUSABLE_CTX:
                         reasons.append("continuation_fields_unusable")
                         break
-                    params = {**params, "CTX_AREA_FK200": body["ctx_area_fk200"], "CTX_AREA_NK200": body["ctx_area_nk200"]}
+                    cursor = (body["ctx_area_fk200"], body["ctx_area_nk200"])
+                    if cursor in seen_cursors:
+                        reasons.append("continuation_cursor_repeated")
+                        break
+                    seen_cursors.add(cursor)
+                    params = {**params, "CTX_AREA_FK200": cursor[0], "CTX_AREA_NK200": cursor[1]}
         except ProbeError as error:
             reasons.append(redact(error, sensitive))
         except Exception as error:  # 메시지에 식별자가 있을 수 있어 종류만 기록
