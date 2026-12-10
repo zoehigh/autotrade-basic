@@ -225,6 +225,8 @@ jobs:
           elif [[ "$IN_BROKER" == "kiwoom" ]]; then
             [[ "$IN_RESTORE_KEY" =~ ^state-kiwoom-demo- ]] && fail "옛 캐시 네임스페이스(state-kiwoom-demo-*)는 사용할 수 없습니다 — state-v${KIWOOM_STATE_EPOCH}-kiwoom-demo-<숫자> 를 입력하세요"
             [[ "$IN_RESTORE_KEY" =~ ^state-v${KIWOOM_STATE_EPOCH}-kiwoom-demo-[0-9]+$ ]] || fail "restore_key 형식이 올바르지 않습니다 (state-v${KIWOOM_STATE_EPOCH}-kiwoom-demo-<숫자>)"
+          elif [[ "$IN_BROKER" == "kis" ]]; then
+            fail "KIS Demo repair is disabled until this workflow verifies the KIS account_guard; do not restore legacy or unverified KIS state here"
           else
             [[ "$IN_RESTORE_KEY" =~ ^state-${IN_BROKER}-demo-[0-9]+$ ]] || fail "restore_key 형식이 올바르지 않습니다 (state-<broker>-demo-<숫자>)"
           fi

@@ -194,8 +194,8 @@ def test_nhplug_missing_or_invalid_epoch_fails_closed(tmp_path, epoch):
 
 # ── 회귀: 다른 브로커 ────────────────────────────────────────────
 def test_non_nhplug_broker_ignores_epoch_input(tmp_path):
-    evidence = _evidence(tmp_path, broker="kis", namespace=None)
-    rc, ok, problems, out = _verify(tmp_path, evidence, broker="kis", epoch="")
+    evidence = _evidence(tmp_path, broker="ls", namespace=None)
+    rc, ok, problems, out = _verify(tmp_path, evidence, broker="ls", epoch="")
     assert rc == 0 and problems is not None, out
     assert _guard_problems(problems) == []
 
@@ -214,9 +214,11 @@ def test_non_nhplug_demo_trade_job_leaves_epoch_output_empty():
 def test_kiwoom_expected_guard_wiring_is_unchanged_and_independent_of_nhplug_epoch():
     doc = _wf("trade_base.yml")
     call = doc["jobs"]["verify-settlement"]["with"]
-    assert call["expected_namespace"] == "${{ needs.run-trade.outputs.kiwoom_guard_namespace }}"
+    assert call["expected_namespace"] == (
+        "${{ needs.run-trade.outputs.kiwoom_guard_namespace || needs.run-trade.outputs.kis_guard_namespace }}"
+    )
     assert call["expected_account_fingerprint"] == (
-        "${{ needs.run-trade.outputs.kiwoom_guard_fingerprint }}"
+        "${{ needs.run-trade.outputs.kiwoom_guard_fingerprint || needs.run-trade.outputs.kis_guard_fingerprint }}"
     )
     text = (WORKFLOWS / "verify.yml").read_text(encoding="utf-8")
     assert "EXPECTED_KIWOOM_NAMESPACE: ${{ inputs.expected_namespace }}" in text

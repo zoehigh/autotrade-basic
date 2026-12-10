@@ -42,14 +42,16 @@ KIS/Meritz 등 다른 브로커와 NHPlug/Kiwoom real 동작은 바뀌지 않습
 
 from __future__ import annotations
 
-# 브로커/모드 → 기본 네임스페이스. epoch 는 NHPlug Demo 에서만 붙습니다.
+# 브로커/모드 → 기본 네임스페이스. 각 Demo 계좌 전환은 명시적 epoch 로 분리합니다.
 _BASE_NAMESPACE_BY_BROKER_MODE = {
+    ("kis", "demo"): "kis-demo",
     ("nhplug", "demo"): "nhplug-demo",
     ("kiwoom", "demo"): "kiwoom-demo",
 }
 
 # 네임스페이스 브로커별 (epoch 환경변수 이름, config 속성, config 검증기 이름).
 _EPOCH_SPEC_BY_BROKER = {
+    "kis": ("KIS_STATE_EPOCH", "KIS_STATE_EPOCH", "parse_kis_state_epoch"),
     "nhplug": ("NHPLUG_STATE_EPOCH", "NHPLUG_STATE_EPOCH", "parse_nhplug_state_epoch"),
     "kiwoom": ("KIWOOM_STATE_EPOCH", "KIWOOM_STATE_EPOCH", "parse_kiwoom_state_epoch"),
 }
@@ -108,8 +110,7 @@ def epoch_for(broker, broker_mode):
 def namespace_for(broker, broker_mode) -> str:
     """브로커/모드에 대응하는 네임스페이스 (없으면 "").
 
-    NHPlug Demo 는 `v<epoch>-nhplug-demo` 형식입니다 (예: epoch 2 →
-    `v2-nhplug-demo`). epoch 는 NHPLUG_STATE_EPOCH 로만 정해집니다.
+    격리 대상 Demo 는 `v<epoch>-<broker>-demo` 형식입니다.
     """
     base = _base_namespace(broker, broker_mode)
     if not base:
@@ -161,9 +162,7 @@ def restore_key_prefixes(broker, broker_mode) -> list[str]:
     """`actions/cache/restore` 의 restore-keys 접두사 목록.
 
     새 네임스페이스에서는 **설정된 epoch 의 접두사 하나만** 돌려줍니다.
-    옛 `state-nhplug-demo-` 폴백이나 다른 epoch 접두사를 넣으면 계좌/epoch 가
-    섞이므로 절대 추가하지 않습니다. KIS 의 단일 브로커 시절 레거시 폴백은
-    기존과 동일하게 유지합니다.
+    옛 접두사나 다른 epoch 접두사를 넣으면 계좌/epoch 가 섞이므로 추가하지 않습니다.
     """
     broker = _normalize(broker)
     broker_mode = _normalize(broker_mode)
@@ -171,8 +170,9 @@ def restore_key_prefixes(broker, broker_mode) -> list[str]:
     if namespace:
         return [f"{CACHE_KEY_PREFIX}-{namespace}-"]
     prefixes = [f"state-{broker}-{broker_mode}-"]
-    if broker == "kis":
-        prefixes.append(f"state-{broker_mode}-")
+    if broker == "kis" and broker_mode == "real":
+        # 단일 브로커 시절 레거시 폴백은 KIS Real 에만 유지 (KIS Demo 는 위 네임스페이스 경로)
+        prefixes.append("state-real-")
     return prefixes
 
 

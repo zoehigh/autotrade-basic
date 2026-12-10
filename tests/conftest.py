@@ -20,6 +20,8 @@ import pytest
 
 # .env 로드 — 자격증명 skip 판단 전에 환경변수를 읽어야 합니다.
 load_dotenv()
+# Tests use a synthetic epoch; production KIS Demo must provide an explicit environment epoch.
+os.environ.setdefault("KIS_STATE_EPOCH", "1")
 
 # src 디렉터리를 Python 경로에 추가 (broker.base 임포트 전에 필요)
 _src_path = str(Path(__file__).parent.parent / "src")

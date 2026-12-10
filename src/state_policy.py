@@ -16,7 +16,7 @@ VALID_POLICIES = (EXEMPT, REQUIRED, MANUAL_ONLY, EXEMPT_LEGACY)
 
 # (broker, broker_mode) → 정책. 표에 없는 조합은 exempt.
 STATE_INIT_POLICY = {
-    ("kis", "demo"): EXEMPT,
+    ("kis", "demo"): REQUIRED,
     ("kis", "real"): EXEMPT,
     ("kiwoom", "demo"): MANUAL_ONLY,
     ("kiwoom", "real"): EXEMPT,

@@ -7,6 +7,7 @@
 """
 import glob
 import json
+import os
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -35,8 +36,22 @@ pytestmark = [
 @pytest.fixture(autouse=True)
 def _kis_demo_env(monkeypatch):
     """정산 근거(Evidence)는 환경변수의 브로커 모드를 기록하므로, 실행 환경(.env/CI)과 무관하게 KIS 모의로 고정합니다."""
+    import config
+    import kis_trusted_guard
+
+    account_no = "12345678"
+    secret = "synthetic-kis-fingerprint-secret"
     monkeypatch.setenv("BROKER", "kis")
     monkeypatch.setenv("BROKER_MODE", "demo")
+    monkeypatch.setenv("KIS_STATE_EPOCH", "1")
+    monkeypatch.setenv("KIS_ACCOUNT_NO", account_no)
+    monkeypatch.setenv("ACCOUNT_FINGERPRINT_SECRET", secret)
+    monkeypatch.setattr(config, "BROKER", "kis", raising=False)
+    monkeypatch.setattr(config, "BROKER_MODE", "demo", raising=False)
+    monkeypatch.setattr(config, "BROKER_CONFIG", {"account_no": account_no}, raising=False)
+    trusted = kis_trusted_guard.expected_guard(os.environ)
+    monkeypatch.setenv("EXPECTED_KIS_NAMESPACE", trusted["namespace"])
+    monkeypatch.setenv("EXPECTED_KIS_ACCOUNT_FINGERPRINT", trusted["account_id"])
 
 
 MID_WM = "2026-11-20T10:00:00+00:00"        # 과거 행(11/17 UTC)은 워터마크 이전, 새 행(11/23 UTC)만 이후
@@ -44,9 +59,12 @@ EARLY_WM = "2026-11-10T10:00:00+00:00"      # 두 행 모두 워터마크 이후
 
 
 def _state(meta, last_updated=MID_WM, **kw):
+    import account_namespace
+
     state = _base_state(
         T=5.0, net_invested=520.0, position_qty=15, last_updated=last_updated,
-        cycle_start_date="2026-11-01", orders_meta={N: meta}, **kw,
+        cycle_start_date="2026-11-01", orders_meta={N: meta},
+        account_guard=account_namespace.current_account_guard(), **kw,
     )
     return state
 

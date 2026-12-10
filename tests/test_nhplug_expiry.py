@@ -799,8 +799,9 @@ def test_account_namespace_key_family_matches_workflow(monkeypatch):
     assert account_namespace.restore_key_prefixes("nhplug", "demo") == [
         "state-v3-nhplug-demo-"
     ]
-    # 다른 브로커/real 은 기존 키 형식 그대로입니다.
-    assert account_namespace.cache_key_for("kis", "demo", "99") == "state-kis-demo-99"
+    # KIS Demo has its own account epoch; real and other brokers retain old formats.
+    monkeypatch.setattr(config, "KIS_STATE_EPOCH", "1")
+    assert account_namespace.cache_key_for("kis", "demo", "99") == "state-v1-kis-demo-99"
     assert account_namespace.cache_key_for("nhplug", "real", "99") == (
         "state-nhplug-real-99"
     )

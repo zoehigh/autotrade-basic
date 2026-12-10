@@ -223,8 +223,22 @@ def test_실전이나_다른_브로커는_이전과_같이_보류한다():
 # ───────────────────────── 파이프라인(run_one_symbol) + verify_run ─────────────────────────
 
 def _kis_demo(monkeypatch):
+    import config
+    import kis_trusted_guard
+    import os
+
+    account_no = "12345678"
+    monkeypatch.setenv("KIS_STATE_EPOCH", "1")
+    monkeypatch.setenv("KIS_ACCOUNT_NO", account_no)
+    monkeypatch.setenv("ACCOUNT_FINGERPRINT_SECRET", "synthetic-kis-fingerprint-secret")
+    monkeypatch.setattr(config, "BROKER_CONFIG", {"account_no": account_no}, raising=False)
     monkeypatch.setattr("config.BROKER", "kis")
     monkeypatch.setattr("config.BROKER_MODE", "demo")
+    monkeypatch.setenv("BROKER", "kis")
+    monkeypatch.setenv("BROKER_MODE", "demo")
+    trusted = kis_trusted_guard.expected_guard(os.environ)
+    monkeypatch.setenv("EXPECTED_KIS_NAMESPACE", trusted["namespace"])
+    monkeypatch.setenv("EXPECTED_KIS_ACCOUNT_FINGERPRINT", trusted["account_id"])
 
 
 def _kis_day2_history(odno, filled, nccs_status_text=""):
