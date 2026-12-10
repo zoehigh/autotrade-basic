@@ -224,6 +224,8 @@ jobs:
               retry_num=os.environ.get("RETRY_NUM") or None,
               code_version=os.environ.get("CODE_VERSION") or None,
               broker_mode=os.environ.get("BROKER_MODE") or None,
+              # 거래 job 이 검증해 넘긴 epoch 를 명시 전달 (NHPlug Demo 외에는 무시, config 미사용)
+              trusted_nhplug_epoch=os.environ.get("NHPLUG_STATE_EPOCH", ""),
           )
           if ok:
               print(f"[정산 검증][OK ] evidence {len(files)}건 + 최종 스냅샷 검증 통과")
