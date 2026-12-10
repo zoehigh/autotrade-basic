@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 for _path in (ROOT, ROOT / "src", ROOT / "ops"):
@@ -250,6 +251,12 @@ def test_policy_stays_required_and_scheduled_paths_cannot_install():
     assert state_policy.init_policy("kis", "demo") == state_policy.REQUIRED
     for wf in WORKFLOWS.glob("*.yml"):
         text = wf.read_text(encoding="utf-8")
+        if wf.name == "kis_demo_manual_state_install.yml":
+            doc = yaml.safe_load(text)
+            triggers = doc.get("on", doc.get(True))
+            assert set(triggers) == {"workflow_dispatch"}
+            assert "inputs.mode == 'install'" in doc["jobs"]["install"]["if"]
+            continue
         assert "kis_manual_transition" not in text and "kis_manual_state" not in text, wf.name
     for name in ("pipeline.py", "state.py", "trading_bot.py"):
         path = ROOT / ("trading_bot.py" if name == "trading_bot.py" else f"src/{name}")

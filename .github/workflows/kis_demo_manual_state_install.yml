@@ -1,0 +1,300 @@
+# KIS Demo T=0 cache installer — manual workflow_dispatch only.
+# generate_only creates a reproducible temporary state and outputs hash/guard digest; it never saves a cache.
+# install is a separately approved operation requiring exact hash, guard digest, and acknowledgement.
+# This workflow is not called by trade workflows and contains no cron/repository_dispatch trigger.
+name: KIS Demo manual state install
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "generate_only = 재현성 확인만 (저장 없음), install = 별도 승인값으로 초기 state cache 설치"
+        required: true
+        type: choice
+        options: [generate_only, install]
+        default: generate_only
+      symbols:
+        description: "운영 전체 종목과 정확히 일치해야 함 (예: TQQQ:NAS,SOXL:AMS)"
+        required: true
+        type: string
+      epoch:
+        description: "Environment KIS_STATE_EPOCH 와 같은 새 계좌 epoch (1~99)"
+        required: true
+        type: string
+      expected_sha256:
+        description: "install 모드: generate_only 결과의 초기 state SHA-256"
+        required: false
+        type: string
+      expected_guard_digest:
+        description: "install 모드: generate_only 결과의 guard digest"
+        required: false
+        type: string
+      confirm:
+        description: "install 모드: 해당 hash+epoch+계좌 guard 에 대한 승인 확인문구"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    if: ${{ inputs.mode == 'generate_only' }}
+    runs-on: ubuntu-latest
+    environment: kis-demo
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.generate.outputs.sha256 }}
+      guard_digest: ${{ steps.generate.outputs.guard_digest }}
+    steps:
+      - name: 운영 ref 확인 (환경 secret 사용 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::main ref 에서만 수동 생성 확인을 할 수 있습니다."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: epoch·전체 종목 입력 확인
+        shell: bash
+        env:
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+        run: |
+          set -euo pipefail
+          python3 ops/kis_state_install_checks.py check-epoch --input "$IN_EPOCH" --configured "${KIS_STATE_EPOCH:-}"
+          python3 ops/kis_manual_transition.py check-symbols --symbols "$IN_SYMBOLS" --operational "${OPERATIONAL_SYMBOLS:-}"
+
+      - name: 초기 state 생성 및 hash 출력 (저장 없음)
+        id: generate
+        shell: bash
+        env:
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+        run: |
+          set -euo pipefail
+          output="$(python3 ops/kis_manual_transition.py generate \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --out "$RUNNER_TEMP/initial.state.json")"
+          sha="$(printf '%s\n' "$output" | sed -n 's/^\[생성\] sha256=//p')"
+          digest="$(printf '%s\n' "$output" | sed -n 's/^\[생성\] guard_digest=//p')"
+          [[ "$sha" =~ ^[0-9a-f]{64}$ && "$digest" =~ ^[0-9a-f]{64}$ ]]
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "guard_digest=$digest" >> "$GITHUB_OUTPUT"
+          rm -f "$RUNNER_TEMP/initial.state.json"
+          echo "T=0 빈 원장 재현성 요약을 출력했습니다. 캐시 저장·계좌 API·주문은 없습니다."
+
+  reproduce:
+    if: ${{ inputs.mode == 'generate_only' }}
+    needs: generate
+    runs-on: ubuntu-latest
+    environment: kis-demo
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: 운영 ref 확인 (환경 secret 사용 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::main ref 에서만 확인할 수 있습니다."; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 새 runner 에서 초기 state 재생성·hash+guard 대조
+        shell: bash
+        env:
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+          EXPECTED_SHA256: ${{ needs.generate.outputs.sha256 }}
+          EXPECTED_GUARD_DIGEST: ${{ needs.generate.outputs.guard_digest }}
+        run: |
+          set -euo pipefail
+          output="$(python3 ops/kis_manual_transition.py generate \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --out "$RUNNER_TEMP/reproduced.state.json")"
+          sha="$(printf '%s\n' "$output" | sed -n 's/^\[생성\] sha256=//p')"
+          digest="$(printf '%s\n' "$output" | sed -n 's/^\[생성\] guard_digest=//p')"
+          [[ "$sha" == "$EXPECTED_SHA256" && "$digest" == "$EXPECTED_GUARD_DIGEST" ]] || {
+            echo "::error::새 runner 재생성 결과가 첫 실행과 다릅니다."
+            exit 1
+          }
+          rm -f "$RUNNER_TEMP/reproduced.state.json"
+          echo "새 runner 재현성 확인 통과 — 운영 시작은 별도 승인입니다."
+
+  install:
+    if: ${{ inputs.mode == 'install' }}
+    runs-on: ubuntu-latest
+    environment: kis-demo
+    permissions:
+      contents: read
+      actions: write
+    timeout-minutes: 15
+    concurrency:
+      group: kis-demo-state-install-${{ inputs.epoch }}
+      cancel-in-progress: false
+    outputs:
+      cache_key: ${{ steps.key.outputs.cache_key }}
+    steps:
+      - name: 운영 ref 확인 (캐시 접근 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::운영 main ref 에서만 초기 state 설치를 허용합니다."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: epoch·전체 종목·승인 입력 확인
+        id: key
+        shell: bash
+        env:
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+          IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+          IN_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          python3 ops/kis_state_install_checks.py check-epoch --input "$IN_EPOCH" --configured "${KIS_STATE_EPOCH:-}"
+          python3 ops/kis_manual_transition.py check-symbols --symbols "$IN_SYMBOLS" --operational "${OPERATIONAL_SYMBOLS:-}"
+          [[ "$IN_SHA256" =~ ^[0-9a-f]{64}$ && "$IN_DIGEST" =~ ^[0-9a-f]{64}$ && -n "$IN_CONFIRM" ]] || {
+            echo "::error::expected hash/digest 형식 또는 확인문구가 잘못됐습니다."
+            exit 1
+          }
+          echo "cache_key=state-v${IN_EPOCH}-kis-demo-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: 같은 epoch cache 부재 확인 (페이지 완전성, fail-closed)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IN_EPOCH: ${{ inputs.epoch }}
+        run: |
+          set -euo pipefail
+          python3 ops/kis_state_install_checks.py cache-absence --repo "$REPO" --epoch "$IN_EPOCH"
+
+      - name: 승인된 initial state 재생성·대조·임시 설치 (오프라인)
+        shell: bash
+        env:
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+          IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+          IN_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          test ! -e .state.json && test ! -L .state.json
+          python3 ops/kis_manual_transition.py generate \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-guard-digest "$IN_DIGEST" --out "$RUNNER_TEMP/initial.state.json"
+          python3 ops/kis_manual_transition.py install \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-sha256 "$IN_SHA256" --expected-guard-digest "$IN_DIGEST" \
+            --source "$RUNNER_TEMP/initial.state.json" --target .state.json --ack "$IN_CONFIRM"
+          rm -f "$RUNNER_TEMP/initial.state.json"
+
+      - name: 저장 직전 같은 epoch cache 부재 재확인
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IN_EPOCH: ${{ inputs.epoch }}
+        run: |
+          set -euo pipefail
+          python3 ops/kis_state_install_checks.py cache-absence --repo "$REPO" --epoch "$IN_EPOCH"
+
+      - name: 정확한 epoch key 로 state cache 저장
+        uses: actions/cache/save@v4
+        with:
+          path: .state.json
+          key: ${{ steps.key.outputs.cache_key }}
+
+      - name: Runner 임시 state 삭제
+        if: always()
+        shell: bash
+        run: rm -f .state.json
+
+  confirm:
+    if: ${{ inputs.mode == 'install' }}
+    needs: install
+    runs-on: ubuntu-latest
+    environment: kis-demo
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    steps:
+      - name: 운영 ref 확인 (캐시 복원 전)
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::main ref 에서만 확인할 수 있습니다."; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: exact key state 복원 (restore-keys 없음)
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .state.json
+          key: ${{ needs.install.outputs.cache_key }}
+          fail-on-cache-miss: true
+
+      - name: 정확한 cache hit 확인
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          [[ "$CACHE_HIT" == "true" ]] || { echo "::error::정확한 cache key 적중이 아닙니다."; exit 1; }
+
+      - name: 새 runner 복원 state hash·계좌 guard 확인
+        shell: bash
+        env:
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
+          IN_EPOCH: ${{ inputs.epoch }}
+          IN_SYMBOLS: ${{ inputs.symbols }}
+          OPERATIONAL_SYMBOLS: ${{ vars.SYMBOLS }}
+          IN_SHA256: ${{ inputs.expected_sha256 }}
+          IN_DIGEST: ${{ inputs.expected_guard_digest }}
+        run: |
+          set -euo pipefail
+          python3 ops/kis_manual_transition.py verify-restored \
+            --symbols "$IN_SYMBOLS" --operational-symbols "${OPERATIONAL_SYMBOLS:-}" \
+            --epoch "$IN_EPOCH" --expected-sha256 "$IN_SHA256" \
+            --expected-guard-digest "$IN_DIGEST" --file .state.json
+          echo "새 runner 복원 검증 완료 — 거래 시작은 별도 승인 사항입니다."

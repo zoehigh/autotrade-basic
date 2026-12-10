@@ -1,8 +1,8 @@
-"""KIS Demo FC-2 읽기 전용 잔고 프로브 (최소 구현, 합성 테스트 전용 — 이 모듈은 네트워크를 쓰지 않습니다).
+"""KIS Demo FC-2 잔고 프로브 core.
 
 NASD(TQQQ) / AMEX(SOXL) 거래소별로 해외주식 잔고조회(GET inquire-balance, 모의 TR `VTTS3012R`)를
-거래소당 한 번의 조회 흐름으로만 수행하고, **구조적 사실만** 기록합니다. 실제 HTTP 전송은 호출자가 주입하는
-`transport` 가 담당하며 이 저장소에는 실제 전송 구현·실행 경로가 없습니다 (사용에는 별도 승인 필요).
+거래소당 한 번의 조회 흐름으로만 수행하고, **구조적 사실만** 기록합니다. 합성 테스트는 함수를 주입하고,
+실제 전송은 별도의 fail-closed KIS Demo transport 가 담당합니다.
 
 - 모의 바인딩 검증: base_url 은 모의 호스트 정확 일치(https, userinfo/경로/쿼리 없음), TR 은 모의 TR, 계좌번호 HMAC 지문은
   운영자가 **따로** 승인한 기대 지문과 같아야 합니다. 하나라도 틀리면 전송 전에 중단합니다.
@@ -199,11 +199,17 @@ def probe_exchange(transport, exchange, *, base_url, access_token, account_no, a
             reasons.append("page_cap_reached_nonterminal")
             break
         _assert_read_only("GET", BALANCE_PATH, headers["tr_id"])
-        budget.consume()
+        # 합성 transport 는 core 에서 예산을 세고, 실제 HTTP transport 는 guarded Session.send 안에서 셉니다.
+        if not getattr(transport, "counts_budget_at_send", False):
+            budget.consume()
         try:
             status, resp_headers, raw = transport(
                 "GET", base_url.rstrip("/") + BALANCE_PATH, dict(headers), dict(params), max_bytes
             )
+        except ProbeError as error:
+            reasons.append(redact(error, sensitive))
+            pages.append({"http_status": None, "transport_outcome": "request_refused"})
+            break
         except Exception as error:  # 재시도 없음 — 예외 종류만 기록 (메시지에 식별자가 있을 수 있음)
             reasons.append("transport_error")
             pages.append({"http_status": None, "transport_outcome": f"transport_error:{type(error).__name__}"})
@@ -267,7 +273,7 @@ def probe_exchange(transport, exchange, *, base_url, access_token, account_no, a
 
 
 def run_probe(transport, *, base_url, tr_id, access_token, account_no, acnt_prdt_cd,
-              fingerprint_secret, expected_account_fingerprint, budget,
+              fingerprint_secret, expected_account_fingerprint, budget, sensitive_values=(),
               exchanges=("NASD", "AMEX"), max_pages=3, max_bytes=65536):
     """바인딩 검증 후 거래소별 프로브를 실행합니다. 어떤 검증이든 실패하면 한 번도 전송하지 않습니다."""
     validate_demo_binding(
@@ -281,7 +287,7 @@ def run_probe(transport, *, base_url, tr_id, access_token, account_no, acnt_prdt
     unknown = [e for e in exchanges if e not in EXCHANGE_CURRENCY]
     if unknown or len(set(exchanges)) != len(exchanges) or not exchanges:
         raise ProbeError("거래소는 NASD/AMEX 중 중복 없이 지정해야 합니다")
-    sensitive = (account_no, acnt_prdt_cd, access_token, fingerprint_secret)
+    sensitive = (account_no, acnt_prdt_cd, access_token, fingerprint_secret, *sensitive_values)
     results = []
     for exchange in exchanges:
         try:

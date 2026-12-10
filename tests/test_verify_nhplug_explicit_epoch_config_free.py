@@ -107,7 +107,7 @@ def test_guardless_evidence_rejected_even_with_valid_epoch(tmp_path):
 
 
 def test_other_broker_ignores_epoch_and_needs_no_config(tmp_path):
-    result, out = _run(tmp_path, broker="kis", namespace=None, epoch="")
+    result, out = _run(tmp_path, broker="ls", namespace=None, epoch="")
     assert result.returncode == 0, result.stdout + result.stderr
     assert _guard_problems(out["PROBLEMS"]) == []
     assert out["CONFIG_IMPORTED"] is False
@@ -122,4 +122,4 @@ def test_explicit_namespace_helper_and_unchanged_config_path():
         with pytest.raises(ValueError):
             account_namespace.explicit_nhplug_demo_namespace(bad)
     # 비-NHPlug 는 config 경로 그대로 (epoch 없음 → 네임스페이스 없음)
-    assert account_namespace.namespace_for("kis", "demo") == ""
+    assert account_namespace.namespace_for("ls", "demo") == ""
