@@ -473,6 +473,124 @@ def test_cli_incomplete_run_exits_nonzero(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["overall"] == "incomplete"
 
 
+# ── output sanitization ──────────────────────────────────────────
+# All codes below are fictional; none was taken from a real broker response.
+def _patched(**changes):
+    """Every path answers with its OK body plus `changes`."""
+    return lambda path, page: _response(200, {**BY_PATH[path], **changes}, "D")
+
+
+@pytest.mark.parametrize("code", ["ZZ999999", "90000009"])
+def test_long_digit_response_code_is_allowed_only_at_the_response_code_field(monkeypatch, code):
+    Stub(monkeypatch, _patched(msg_cd=code))
+    result = _client().reconcile()
+    assert result["overall"] == "complete"
+    assert [p["msg_cd"] for f in result["flows"] for p in f["pages"]] == [code] * 6
+    _assert_clean(result)
+    # the same text anywhere else is still treated as an identifier
+    for elsewhere in (
+        {"x": code},
+        {"msg_cd": code},
+        {"flows": [{"msg_cd": code}]},
+        {"flows": [{"pages": [{"rt_cd": code}]}]},
+        {"flows": [{"pages": [{"outputs": {"output": {"msg_cd": code}}}]}]},
+        {"flows": [{"reasons": [code], "pages": []}]},
+    ):
+        with pytest.raises(rec.SanitizationError) as error:
+            rec.assert_output_clean(elsewhere, ())
+        assert error.value.failure == "long_digit_run"
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["9000000009", "Z999999", "ZZ9999999", "zz999999", "ZZ_999999", "\uff19\uff10\uff10\uff10\uff10\uff10\uff10\uff19999999"],
+)
+def test_unsafe_response_code_shape_fails_closed(code):
+    with pytest.raises(rec.SanitizationError) as error:
+        rec.assert_output_clean({"flows": [{"pages": [{"msg_cd": code}]}]}, ())
+    assert error.value.failure == "unsafe_response_code"
+
+
+@pytest.mark.parametrize(
+    "result,sensitive,failure",
+    [
+        # a well-shaped code that equals a sensitive value is still rejected
+        ({"flows": [{"pages": [{"msg_cd": ACCOUNT}]}]}, (ACCOUNT,), "sensitive_value"),
+        ({"flows": [{"pages": [{"msg_cd": TOKEN}]}]}, (TOKEN,), "sensitive_value"),
+        ({"x": "hmac-sha256:abc"}, (), "account_fingerprint"),
+        ({"x": "Bearer abc"}, (), "bearer_token"),
+        ({"x": 1234567}, (), "long_digit_run"),
+        ({"flows": [{"pages": [{"msg_cd": 1234567}]}]}, (), "long_digit_run"),
+        ({"flows": [{"pages": [{"outputs": {"output": {"fields": {"f1234567": {}}}}}]}]}, (), "unsafe_field_name"),
+        ({"flows": [{"pages": [{"outputs": {"output": {"fields": {"bad name": {}}}}}]}]}, (), "unsafe_field_name"),
+    ],
+)
+def test_output_gate_failure_types(result, sensitive, failure):
+    with pytest.raises(rec.SanitizationError, match="폐기") as error:
+        rec.assert_output_clean(result, sensitive)
+    assert error.value.failure == failure
+
+
+def test_msg1_body_never_reaches_the_output(monkeypatch):
+    Stub(monkeypatch, _patched(msg1="9000000009 " + ACCOUNT))
+    result = _client().reconcile()
+    assert result["overall"] == "complete"
+    assert "9000000009" not in json.dumps(result)
+    _assert_clean(result)
+
+
+@pytest.mark.parametrize(
+    "changes,failure,raw",
+    [
+        ({"msg_cd": "9000000009"}, "unsafe_response_code", "9000000009"),
+        ({"msg_cd": ACCOUNT}, "sensitive_value", ACCOUNT),
+        ({"output": [{"f9000000009": "1"}], "output1": [{"f9000000009": "1"}]}, "unsafe_field_name", "9000000009"),
+    ],
+)
+def test_sanitization_failure_emits_only_the_fixed_diagnostic(monkeypatch, capsys, tmp_path, changes, failure, raw):
+    Stub(monkeypatch, _patched(**changes))
+    monkeypatch.setattr(rec.KISDemoReconcileClient, "__init__", _fast_init(rec.KISDemoReconcileClient.__init__))
+    target = tmp_path / "out.json"
+    assert cli.main(_argv(**{"--out": str(target)}), env=_env(), today=TODAY) == 2
+    printed = capsys.readouterr().out
+    expected = {
+        "diagnostic": "sanitization_failure", "failure": failure, "stage": "output_sanitization",
+        "send_attempts": 7, "get_attempts": 6, "flows_run": 6, "flows_completed": 6, "pages_recorded": 6,
+    }
+    assert json.loads(printed) == expected
+    assert target.read_text(encoding="utf-8") == printed
+    assert oct(target.stat().st_mode & 0o777) == "0o600"
+    for value in (*SENSITIVE, raw, "msg_cd", "정상처리"):
+        assert value not in printed
+
+
+def test_sanitization_diagnostic_counts_a_partial_run(monkeypatch):
+    def script(path, page):
+        if path == rec.NCCS_PATH:
+            return _response(500, {})
+        return _response(200, {**BY_PATH[path], "msg_cd": "9000000009"}, "D")
+
+    Stub(monkeypatch, script)
+    with pytest.raises(rec.SanitizationError) as error:
+        _client().reconcile()
+    diagnostic = error.value.diagnostic
+    assert (diagnostic["send_attempts"], diagnostic["get_attempts"]) == (4, 3)
+    assert (diagnostic["flows_run"], diagnostic["flows_completed"], diagnostic["pages_recorded"]) == (3, 2, 3)
+    assert error.value.__cause__ is None
+
+
+def test_diagnostic_write_failure_fails_closed_without_clobber(monkeypatch, capsys, tmp_path):
+    Stub(monkeypatch, _patched(msg_cd="9000000009"))
+    monkeypatch.setattr(rec.KISDemoReconcileClient, "__init__", _fast_init(rec.KISDemoReconcileClient.__init__))
+    target = tmp_path / "out.json"
+    target.write_text("keep", encoding="utf-8")
+    assert cli.main(_argv(**{"--out": str(target)}), env=_env(), today=TODAY) == 2
+    printed = capsys.readouterr().out
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert "9000000009" not in printed and "실패" in printed
+    assert json.loads(printed.splitlines()[0])["failure"] == "unsafe_response_code"
+
+
 # ── static checks ─────────────────────────────────────────────────
 def _imports(path):
     tree = ast.parse(path.read_text(encoding="utf-8"))

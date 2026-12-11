@@ -36,7 +36,23 @@
 
 ## 출력/artifact (비밀·금액·수량 없음)
 
-stdout 과 artifact `kis-demo-readonly-reconcile-<run_id>`(보존 14일)에는 다음만 있습니다: HTTP/전송 결과, `rt_cd`·`msg_cd`(영숫자 16자 이하만), `msg1` 존재/타입/길이(본문 없음), output 존재·JSON 타입·행 수·필드명별 값 분류 건수, 연속조회 헤더·본문 키 분류, 페이지 수, 종료 확정 여부, 사용한 전송 수. 토큰·앱키·시크릿·계좌번호·주문번호·금액·수량·원문 요청/응답·지문은 출력하지 않으며, 직렬화 결과에 민감 문자열이나 6자리 이상 숫자열이 남으면 결과를 폐기하고 실패합니다. 예외 메시지는 고정 문구/예외 종류만 씁니다.
+stdout 과 artifact `kis-demo-readonly-reconcile-<run_id>`(보존 14일)에는 다음만 있습니다: HTTP/전송 결과, `rt_cd`·`msg_cd`(영숫자 16자 이하만), `msg1` 존재/타입/길이(본문 없음), output 존재·JSON 타입·행 수·필드명별 값 분류 건수, 연속조회 헤더·본문 키 분류, 페이지 수, 종료 확정 여부, 사용한 전송 수. 토큰·앱키·시크릿·계좌번호·주문번호·금액·수량·원문 요청/응답·지문은 출력하지 않으며, 직렬화 결과에 민감 문자열·지문·Bearer 문자열이나 6자리 이상 숫자열이 남으면 결과를 폐기하고 실패합니다. 예외 메시지는 고정 문구/예외 종류만 씁니다.
+
+6자리 이상 숫자열 검사의 예외는 하나뿐입니다: `flows[].pages[].msg_cd` 가 ASCII 대문자·숫자 **정확히 8자**인 경우. 이 필드도 민감 문자열(계좌번호·토큰·앱키 등) 정확 일치 검사는 그대로 받습니다. `msg_cd` 가 그 형태가 아니면서 긴 숫자열을 담거나, 다른 위치(필드명 포함)에 긴 숫자열이 있으면 실패합니다.
+
+### 정화 실패 진단
+
+위 검사에 걸리면 결과는 출력도 저장도 하지 않고, 아래 JSON 한 줄만 stdout 에 쓰고 `--out` 경로(같은 artifact, 새 파일 0600)에 저장한 뒤 exit 2 입니다. 진단 파일을 만들 수 없으면 고정 문구만 추가로 출력하고 역시 exit 2 이며 기존 파일은 덮어쓰지 않습니다.
+
+| 키 | 값 |
+|----|----|
+| `diagnostic` | `sanitization_failure` (고정) |
+| `failure` | `sensitive_value` / `account_fingerprint` / `bearer_token` / `unsafe_response_code` / `unsafe_field_name` / `long_digit_run` 중 처음 걸린 하나 |
+| `stage` | `output_sanitization` (고정) |
+| `send_attempts`, `get_attempts` | 예산 카운터 (`Session.send` 직전에 센 시도 수, 토큰 포함 / GET만) |
+| `flows_run`, `flows_completed`, `pages_recorded` | 실행한 흐름 수, 완료한 흐름 수, 기록한 페이지 수 (전송 실패처럼 기록 전에 끊긴 시도는 페이지에 안 셈) |
+
+원문 예외·`msg1`·응답 본문·계좌/주문번호·응답 코드 값·자격증명·지문은 담지 않습니다. 이 진단은 정화 실패에만 해당하며, 다른 실패는 기존대로 고정 문구를 출력합니다.
 
 ## Environment `kis-demo` 설정 (사용자 수행, 에이전트는 설정하지 않음)
 
