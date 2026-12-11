@@ -1,0 +1,77 @@
+# KIS Demo 계좌 지문 오프라인 계산 — 수동 workflow_dispatch 전용, main ref 에서만.
+#
+# 러너 안에서 ops/kis_guard.py emit(HMAC 계산)만 실행합니다. 브로커 API·토큰·state·cache·주문·전략 코드가 없고,
+# 입력값을 받지 않으며(계좌번호는 Environment Secret 으로만), 변수·비밀값을 자동으로 바꾸지 않습니다.
+# 실행 요약에는 계좌 지문 한 줄만 남깁니다. 절차: docs/kis-demo-fingerprint-offline.md
+name: KIS Demo account fingerprint (offline)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Environment 를 바인딩하기 전에 ref/event 를 확인합니다 (이 job 에는 Environment·비밀값이 없음).
+  guard:
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: 운영 ref 확인
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" || "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "::error::main ref 의 workflow_dispatch 에서만 실행할 수 있습니다."
+            exit 1
+          fi
+
+  fingerprint:
+    needs: guard
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: kis-demo
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 계좌 지문 계산 (오프라인, 요약에 지문만 기록)
+        shell: bash
+        env:
+          KIS_ACCOUNT_NO: ${{ secrets.KIS_FINGERPRINT_ACCOUNT_NO_TMP }}
+          ACCOUNT_FINGERPRINT_SECRET: ${{ secrets.ACCOUNT_FINGERPRINT_SECRET }}
+          KIS_STATE_EPOCH: ${{ vars.KIS_STATE_EPOCH }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          # 명령 출력은 변수로만 받고 로그에 내보내지 않습니다 (실패 시에도 원문 미출력).
+          if ! output="$(python3 -I ops/kis_guard.py emit 2>/dev/null)"; then
+            echo "::error::지문 계산 실패 — Environment kis-demo 의 KIS_FINGERPRINT_ACCOUNT_NO_TMP, ACCOUNT_FINGERPRINT_SECRET, KIS_STATE_EPOCH 설정을 확인하세요."
+            exit 1
+          fi
+
+          pattern='^account_fingerprint=(hmac-sha256:[0-9a-f]{64})$'
+          fingerprint=""
+          matches=0
+          while IFS= read -r line; do
+            if [[ "$line" == account_fingerprint=* ]]; then
+              matches=$((matches + 1))
+              if [[ "$line" =~ $pattern ]]; then
+                fingerprint="${BASH_REMATCH[1]}"
+              fi
+            fi
+          done <<< "$output"
+
+          if [[ "$matches" -ne 1 || -z "$fingerprint" ]]; then
+            echo "::error::지문 출력 형식이 올바르지 않습니다."
+            exit 1
+          fi
+
+          printf '%s\n' "$fingerprint" >> "$GITHUB_STEP_SUMMARY"
+          echo "계좌 지문을 실행 요약에 기록했습니다."
