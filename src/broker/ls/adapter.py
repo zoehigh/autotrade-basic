@@ -36,7 +36,7 @@ from broker.base import (
     OrderNotAcceptedError,
 )
 from broker.balance_guard import (
-    require_rows, find_holding_row, build_balance, header_signal,
+    require_rows, find_holding_row, build_balance, require_last_page,
 )
 from broker.market_utils import (
     select_recent_history,
@@ -562,11 +562,8 @@ class LSBroker(Broker):
                 # 모의투자 IGW40014 등 실패는 우회 없이 예외 (LS_DEMO_BYPASS_BUGS 는 어댑터에서 더 이상 쓰지 않음).
                 raise BrokerError(f"잔고 조회 실패 (rsp_cd={rsp_cd}): {rsp_msg}")
 
-            # 연속조회 미완료(tr_cont=Y)는 확인된 무보유/보유가 아닙니다 (페이지 추적은 후속 범위).
-            if header_signal(getattr(resp, "headers", None), "tr_cont", "LS") == "Y":
-                raise BalanceResponseError(
-                    "LS 잔고 응답이 연속조회 미완료(tr_cont=Y)입니다 — 무보유로 인정하지 않습니다"
-                )
+            # tr_cont=N 명시만 종료입니다 (Y·누락·빈 값·미확정 값은 확인 불가. 페이지 추적은 후속 범위).
+            require_last_page(getattr(resp, "headers", None), "tr_cont", ("N",), "LS")
             rows = require_rows(data, ("COSOQ00201OutBlock4",), "LS")
             if not rows:
                 return None

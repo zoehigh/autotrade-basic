@@ -23,6 +23,11 @@ from broker.base import (  # noqa: E402
 _BASE_HEADERS = {"Content-Type": "application/json"}  # 실제 응답은 항상 헤더를 가짐(비어 있으면 확인 불가)
 
 
+# 브로커별 연속조회 **명시적 종료** 헤더. 정상 응답 mock 은 이 값을 기본으로 가진다.
+_LAST_PAGE = {"kis": {"tr_cont": "E"}, "kiwoom": {"cont-yn": "N"}, "ls": {"tr_cont": "N"},
+              "nhplug": {"cts_flag": "N"}}
+
+
 def _resp(payload, headers=None):
     return SimpleNamespace(
         json=lambda: payload, headers={**_BASE_HEADERS, **(headers or {})}, status_code=200,
@@ -79,7 +84,7 @@ class KisCase(_Case):
         def req(method, path, **kw):
             if self.exc:
                 raise self.exc
-            return _resp(self.payload, self.headers)
+            return _resp(self.payload, {**_LAST_PAGE["kis"], **self.headers})
         b._request_with_rate_retry = req
         return b
 
@@ -105,7 +110,7 @@ class KiwoomCase(_Case):
             if self.exc:
                 raise self.exc
             if kw.get("return_headers"):
-                return self.payload, {**_BASE_HEADERS, **self.headers}
+                return self.payload, {**_BASE_HEADERS, **_LAST_PAGE["kiwoom"], **self.headers}
             return self.payload
         b._request_with_rate_retry = req
         return b
@@ -130,7 +135,7 @@ class LSCase(_Case):
         def post(path, tr_id=None, body=None, **kw):
             if self.exc:
                 raise self.exc
-            return _resp(self.payload, self.headers)
+            return _resp(self.payload, {**_LAST_PAGE["ls"], **self.headers})
         b._post = post
         return b
 
@@ -187,7 +192,8 @@ class NHCase(_Case):
                 raise self.exc
             meta = kw.get("meta")
             if meta is not None:
-                meta["headers"] = {k.lower(): v for k, v in {**_BASE_HEADERS, **self.headers}.items()}
+                meta["headers"] = {k.lower(): v for k, v in
+                                   {**_BASE_HEADERS, **_LAST_PAGE["nhplug"], **self.headers}.items()}
                 meta["continue_code"] = self.headers.get("_continue_code", "")
             return self.payload
         b._request_with_rate_retry = req
@@ -359,9 +365,44 @@ def test_continuation_is_not_confirmed_no_holding(case):
 
 def test_kis_last_page_markers_are_complete():
     c = KisCase(None)
-    for marker in ("D", "E", ""):
+    for marker in ("D", "E"):
         c.respond(c.wrap([c.row("TQQQ", "10", "48.5")]), headers={"tr_cont": marker})
         assert c.call().quantity == 10
+
+
+_HEADER_CASES = ("kis", "kiwoom", "ls", "nhplug")
+
+
+@pytest.mark.parametrize("name", _HEADER_CASES)
+@pytest.mark.parametrize("value", [None, "", "  ", "?", "X", "NN"],
+                         ids=["missing", "empty", "blank", "question", "unknown", "doubled"])
+@pytest.mark.parametrize("rows", ["flat", "holding"])
+def test_unconfirmed_continuation_value_is_error(name, value, rows):
+    """헤더 키 누락·빈 값·미확정 값은 무보유로도 보유로도 확정하지 않는다."""
+    c = next(cls for cls in CASES if cls.name == name)(None)
+    key = next(iter(_LAST_PAGE[name]))
+    payload = c.wrap([] if rows == "flat" else [c.row("TQQQ", "10", "48.5")])
+    headers = {"Content-Type": "x"} if value is None else {"Content-Type": "x", key: value}
+    c_payload = _with_headers(c, headers)
+    c_payload.clear()
+    c_payload.update(payload)
+    with pytest.raises(BalanceResponseError):
+        c.call()
+
+
+@pytest.mark.parametrize("name,value", [("kis", "N"), ("kiwoom", "E"), ("ls", "E"), ("nhplug", "D")])
+def test_other_brokers_terminal_value_is_not_accepted(name, value):
+    c = next(cls for cls in CASES if cls.name == name)(None)
+    c.respond(c.wrap([]), headers={next(iter(_LAST_PAGE[name])): value})
+    with pytest.raises(BalanceResponseError):
+        c.call()
+
+
+@pytest.mark.parametrize("name", _HEADER_CASES)
+def test_explicit_last_page_is_no_holding(name):
+    c = next(cls for cls in CASES if cls.name == name)(None)
+    _with_headers(c, dict(_LAST_PAGE[name]))
+    assert c.call() is None
 
 
 def test_nhplug_continue_code_is_incomplete():
@@ -541,6 +582,58 @@ def test_continuation_header_is_case_and_type_insensitive(case, variant):
     _with_headers(case, {"Content-Type": "x", key: val})
     with pytest.raises(BalanceResponseError):
         case.call()
+
+
+@pytest.mark.parametrize("name", _HEADER_CASES)
+@pytest.mark.parametrize("order", ["terminal_first", "terminal_last", "same_value"])
+def test_duplicate_header_differing_only_in_case_is_error(name, order):
+    c = next(cls for cls in CASES if cls.name == name)(None)
+    key, terminal = next(iter(_LAST_PAGE[name].items()))
+    first, second = {"terminal_first": (terminal, "Y"), "terminal_last": ("Y", terminal),
+                     "same_value": (terminal, terminal)}[order]
+    headers = {key: first, key.upper(): second}
+    if name == "nhplug":
+        # 실제 wrapper 의 소문자 정규화를 거쳐도 충돌이 사라지지 않아야 한다.
+        headers = c.broker._response_headers(SimpleNamespace(headers=headers))
+    _with_headers(c, headers)
+    with pytest.raises(BalanceResponseError):
+        c.call()
+
+
+@pytest.mark.parametrize("name", _HEADER_CASES)
+@pytest.mark.parametrize("where", ["value", "key", "other_key", "str_value"])
+def test_non_ascii_header_is_not_stripped_or_replaced(name, where):
+    c = next(cls for cls in CASES if cls.name == name)(None)
+    key, terminal = next(iter(_LAST_PAGE[name].items()))
+    headers = {"value": {key: terminal.encode() + b"\xff"},
+               "key": {key.encode() + b"\xff": terminal},
+               "other_key": {key: terminal, b"x\xff": "1"},
+               "str_value": {key: terminal + "\xa0"}}[where]
+    _with_headers(c, headers)
+    with pytest.raises(BalanceResponseError):
+        c.call()
+
+
+@pytest.mark.parametrize("headers,signal", [
+    ({"cts_flag": "Y", "CTS_FLAG": "Y"}, True),
+    ({"cts_flag": "Y", "CTS_FLAG": "N"}, True),
+    ({"cts_flag": "N", "CTS_FLAG": "Y"}, True),
+    ({"cts_flag": "N", "CTS_FLAG": "N"}, False),
+    ({"cts_flag": "Y"}, True),
+    ({"cts_flag": "N"}, False),
+])
+def test_nhplug_history_keeps_continuation_signal_with_duplicate_headers(headers, signal):
+    """wrapper 의 중복 결합이 주문이력의 연속 신호를 지우면 불완전 이력이 완전으로 인정된다."""
+    c = NHCase(None)
+
+    def req(path, body, token, **kw):
+        kw["meta"]["headers"] = c.broker._response_headers(SimpleNamespace(headers=headers))
+        kw["meta"]["continue_code"] = ""
+        return {"Output_0": []}
+    c.broker._request_with_rate_retry = req
+    c.broker._build_body = lambda *a, **k: {}
+    c.broker._history_input = lambda *a, **k: {}
+    assert c.broker._probe_page1("TQQQ", "20261211", "t", {})["signal"] is signal
 
 
 def test_kiwoom_without_header_channel_is_unconfirmed():

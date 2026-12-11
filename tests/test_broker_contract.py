@@ -52,8 +52,20 @@ def _make_response(json_data, status_code=200, headers=None):
     resp.raise_for_status = MagicMock() if resp.ok else MagicMock(
         side_effect=ConnectionError(f"HTTP {status_code}")
     )
-    resp.headers = headers or {"tr_cont": ""}
+    resp.headers = headers or _default_headers(json_data)
     return resp
+
+
+def _default_headers(json_data):
+    """잔고 응답 mock 은 브로커별 연속조회 **명시적 종료** 헤더를 가진다 (KIS E, LS N, 키움 cont-yn=N)."""
+    if isinstance(json_data, dict):
+        if "output1" in json_data:
+            return {"tr_cont": "E"}
+        if "COSOQ00201OutBlock4" in json_data:
+            return {"tr_cont": "N"}
+        if "return_code" in json_data:
+            return {"cont-yn": "N"}
+    return {"tr_cont": ""}
 
 
 # ═══════════════════════════════════════════════════════════════════════

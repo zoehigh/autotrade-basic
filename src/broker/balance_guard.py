@@ -151,7 +151,7 @@ def header_signal(headers, name: str, ctx: str) -> str:
     """연속조회 신호 헤더 값(대문자, 없으면 빈 문자열).
 
     헤더 객체를 읽을 수 없거나(None·비매핑·예외) 비어 있으면 '조회 완료'를 확인할 수 없으므로 예외입니다.
-    (실제 HTTP 응답은 항상 헤더를 가집니다.) 키는 대소문자 무시, bytes 값은 ASCII 로 해석합니다.
+    (실제 HTTP 응답은 항상 헤더를 가집니다.) 키는 대소문자 무시, bytes 는 ASCII 로만 해석합니다(비ASCII·동일 헤더 중복은 예외).
     """
     if headers is None or not hasattr(headers, "items"):
         _fail(ctx, "응답 헤더를 읽을 수 없어 연속조회 여부를 확인할 수 없습니다")
@@ -162,14 +162,38 @@ def header_signal(headers, name: str, ctx: str) -> str:
     if not items:
         _fail(ctx, "응답 헤더가 비어 있어 연속조회 여부를 확인할 수 없습니다")
     want = name.lower()
+    matches = []
     for key, value in items:
         if isinstance(key, bytes):
-            key = key.decode("ascii", "ignore")
-        if str(key).lower() != want:
-            continue
-        if isinstance(value, bytes):
-            value = value.decode("ascii", "ignore")
-        if not isinstance(value, str):
-            _fail(ctx, "연속조회 헤더 값 형식 오류")
-        return value.strip().upper()
-    return ""
+            key = _strict_ascii(key, ctx)
+        if str(key).lower() == want:
+            matches.append(value)
+    if not matches:
+        return ""
+    if len(matches) > 1:
+        _fail(ctx, "연속조회 헤더가 중복되었습니다")
+    value = matches[0]
+    if isinstance(value, bytes):
+        value = _strict_ascii(value, ctx)
+    if not isinstance(value, str) or not value.isascii():
+        _fail(ctx, "연속조회 헤더 값 형식 오류")
+    return value.strip().upper()
+
+
+def _strict_ascii(raw: bytes, ctx: str) -> str:
+    """헤더 bytes 해석. 비ASCII 바이트를 버리거나 치환하지 않고 확인 불가로 처리합니다."""
+    try:
+        return raw.decode("ascii")
+    except UnicodeDecodeError:
+        _fail(ctx, "연속조회 헤더에 비ASCII 바이트가 있습니다")
+
+
+def require_last_page(headers, name: str, terminal: tuple, ctx: str) -> None:
+    """연속조회 신호가 브로커별 **명시적 종료값**일 때만 통과합니다.
+
+    헤더 키 누락·빈 값·알 수 없는 값은 '조회 완료'가 아니라 확인 불가이므로 예외입니다.
+    """
+    value = header_signal(headers, name, ctx)
+    if value not in terminal:
+        # 원문 값은 싣지 않습니다 (예상 밖 헤더 값이 로그에 남지 않게).
+        _fail(ctx, f"연속조회 종료를 확인할 수 없습니다 ({name} 미완료·누락·미확정)")

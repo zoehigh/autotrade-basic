@@ -36,7 +36,7 @@ from broker.base import (
     OrderNotAcceptedError,
 )
 from broker.balance_guard import (
-    require_rows, find_holding_row, build_balance, header_signal,
+    require_rows, find_holding_row, build_balance, require_last_page,
 )
 from broker.market_utils import (
     select_recent_history,
@@ -550,11 +550,8 @@ class KiwoomBroker(Broker):
                 TR_BALANCE, body, token, return_headers=True
             )
             data, headers = result if isinstance(result, tuple) else (result, None)
-            # 연속조회 미완료(cont-yn=Y, 공식 문서)는 확인된 무보유/보유가 아닙니다 (페이지 추적은 후속 범위).
-            if header_signal(headers, "cont-yn", "키움") == "Y":
-                raise BalanceResponseError(
-                    "키움 잔고 응답이 연속조회 미완료(cont-yn=Y)입니다 — 무보유로 인정하지 않습니다"
-                )
+            # cont-yn=N 명시만 종료입니다 (Y·누락·빈 값·미확정 값은 확인 불가. 페이지 추적은 후속 범위).
+            require_last_page(headers, "cont-yn", ("N",), "키움")
             # 키움 응답은 result_list 사용 (output 은 구버전 fallback). 둘 다 없으면 확인 불가.
             rows = require_rows(data, ("result_list", "output"), "키움")
             if not rows:

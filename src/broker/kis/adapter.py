@@ -27,7 +27,7 @@ from broker.base import (
     OrderNotAcceptedError,
 )
 from broker.balance_guard import (
-    require_rows, find_holding_row, build_balance, header_signal,
+    require_rows, find_holding_row, build_balance, require_last_page,
 )
 from broker.market_utils import (
     select_recent_history,
@@ -292,11 +292,8 @@ class KISBroker(Broker):
                 msg = response_data.get("msg1", "알 수 없는 에러")
                 raise BrokerError(f"API 호출 실패: {msg}")
 
-            # 연속조회 미완료(tr_cont M/F)는 확인된 무보유/보유가 아닙니다 (페이지 추적은 후속 범위).
-            if header_signal(response.headers, "tr_cont", "KIS") in ("M", "F"):
-                raise BalanceResponseError(
-                    "KIS 잔고 응답이 연속조회 미완료(tr_cont)입니다 — 무보유로 인정하지 않습니다"
-                )
+            # tr_cont D/E 명시만 종료입니다 (F/M·누락·빈 값·미확정 값은 확인 불가. 페이지 추적은 후속 범위).
+            require_last_page(response.headers, "tr_cont", ("D", "E"), "KIS")
             rows = require_rows(response_data, ("output1",), "KIS")
             if not rows:
                 return None
