@@ -36,9 +36,24 @@
 
 ## 출력/artifact (비밀·금액·수량 없음)
 
-stdout 과 artifact `kis-demo-readonly-reconcile-<run_id>`(보존 14일)에는 다음만 있습니다: HTTP/전송 결과, `rt_cd`·`msg_cd`(영숫자 16자 이하만), `msg1` 존재/타입/길이(본문 없음), output 존재·JSON 타입·행 수·필드명별 값 분류 건수, 연속조회 헤더·본문 키 분류, 페이지 수, 종료 확정 여부, 사용한 전송 수. 토큰·앱키·시크릿·계좌번호·주문번호·금액·수량·원문 요청/응답·지문은 출력하지 않으며, 직렬화 결과에 민감 문자열·지문·Bearer 문자열이나 6자리 이상 숫자열이 남으면 결과를 폐기하고 실패합니다. 예외 메시지는 고정 문구/예외 종류만 씁니다.
+stdout 과 artifact `kis-demo-readonly-reconcile-<run_id>`(보존 14일)에는 다음만 있습니다: HTTP/전송 결과, `rt_cd`·`msg_cd`(영숫자 16자 이하만, `msg_cd` 는 아래 기록 규칙), `msg1` 존재/타입/길이(본문 없음), output 존재·JSON 타입·행 수·필드명별 값 분류 건수, 연속조회 헤더·본문 키 분류, 페이지 수, 종료 확정 여부, 사용한 전송 수. 토큰·앱키·시크릿·계좌번호·주문번호·금액·수량·원문 요청/응답·지문은 출력하지 않으며, 직렬화 결과에 민감 문자열·지문·Bearer 문자열이나 6자리 이상 숫자열이 남으면 결과를 폐기하고 실패합니다. 예외 메시지는 고정 문구/예외 종류만 씁니다.
 
-6자리 이상 숫자열 검사의 예외는 하나뿐입니다: `flows[].pages[].msg_cd` 가 ASCII 대문자·숫자 **정확히 8자**이고 **영문 대문자가 1자 이상**인 경우. 숫자로만 된 8자는 면제하지 않고 `unsafe_response_code` 로 실패합니다. 이 필드도 민감 문자열(계좌번호·토큰·앱키 등) 정확 일치 검사는 그대로 받습니다. `msg_cd` 가 그 형태가 아니면서 긴 숫자열을 담거나, 다른 위치(필드명 포함)에 긴 숫자열이 있으면 실패합니다.
+### `msg_cd` 기록 규칙
+
+- 6자리 이상 연속 숫자가 없는 코드(영숫자_ 16자 이하)는 그대로 기록합니다.
+- 6자리 이상 연속 숫자가 있고 확인 목록에 없는 코드는 원문 대신 고정값 `(long_digit_code)` 로 기록합니다. 이 때문에 결과를 폐기하지는 않습니다.
+- 단, 민감 문자열(계좌번호·토큰·앱키 등)이 담긴 값은 바꾸지 않고 `sensitive_value` 로 결과 전체를 폐기합니다.
+- `msg_cd` 는 기록용일 뿐이며 성공/실패는 `rt_cd` 와 응답 구조로만 판정합니다.
+- 6자리 이상 숫자열 검사의 예외는 `flows[].pages[].msg_cd` 가 아래 확인 목록과 정확히 같은 경우뿐입니다(형식 기반 예외 없음). 분류를 거치지 않은 긴 숫자열 `msg_cd` 가 검사에 도달하면 `unsafe_response_code` 로 실패합니다.
+
+원문 그대로 기록하는 것으로 확인한 코드 목록 (**전체 목록이 아닙니다**):
+
+| 코드 | 출처 (KIS 공식 공개 샘플) |
+|------|---------------------------|
+| `EGW00123` | [`legacy/rest/current_price_samle.py`](https://github.com/koreainvestment/open-trading-api/blob/main/legacy/rest/current_price_samle.py) |
+| `EGW00201` | [`backtester/kis_backtest/providers/kis/data.py`](https://github.com/koreainvestment/open-trading-api/blob/main/backtester/kis_backtest/providers/kis/data.py) |
+
+두 코드는 연속 숫자가 5자리라 현재 6자리 규칙에는 원래 걸리지 않습니다. 목록은 숫자 규칙이 달라져도 이 값들을 원문으로 남기기 위한 명시입니다.
 
 ### 정화 실패 진단
 
