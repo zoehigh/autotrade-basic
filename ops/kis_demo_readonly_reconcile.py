@@ -21,7 +21,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import kis_manual_state  # noqa: E402
 from kis_balance_probe import ProbeError  # noqa: E402
-from kis_readonly_reconcile import RECONCILE_ACK, KISDemoReconcileClient  # noqa: E402
+from kis_readonly_reconcile import (  # noqa: E402
+    RECONCILE_ACK,
+    KISDemoReconcileClient,
+    SanitizationError,
+)
 
 MAX_LOOKBACK_DAYS = 366
 _ISO_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -101,6 +105,17 @@ def _write_new(path, text):
         handle.write(text)
 
 
+def _report_sanitization_failure(diagnostic, out):
+    """폐기한 결과 대신 건수 진단만 출력·저장합니다. 저장에 실패해도 실패 종료는 같습니다."""
+    text = json.dumps(diagnostic, sort_keys=True, separators=(",", ":"))
+    print(text)
+    if out:
+        try:
+            _write_new(out, text + "\n")
+        except OSError:
+            print("[KIS Demo 대조][실패] 진단 파일을 새로 만들 수 없습니다")
+
+
 def main(argv=None, env=None, today=None):
     args = _parser().parse_args(argv)
     # 승인 전에는 자격증명을 읽지 않고 Session 도 만들지 않습니다.
@@ -120,6 +135,9 @@ def main(argv=None, env=None, today=None):
             _write_new(args.out, text + "\n")
         print(text)
         return 0 if result["overall"] == "complete" else 2
+    except SanitizationError as error:
+        _report_sanitization_failure(error.diagnostic, args.out)
+        return 2
     except ProbeError as error:
         print(f"[KIS Demo 대조][실패] {error}")
         return 2

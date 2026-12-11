@@ -56,6 +56,28 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,40}$")
 _NUMERIC_RE = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
 _UNUSABLE_CTX = ("absent", "null", "non_string", "empty", "whitespace_only")
 _DATE_RE = re.compile(r"^[0-9]{8}$")
+_LONG_DIGITS_RE = re.compile(r"[0-9]{6,}")
+# 원문 그대로 기록해도 되는 msg_cd — KIS 공식 공개 샘플에 있는 값만 (전체 목록 아님, 성공/실패 판정에 쓰지 않음)
+_CONFIRMED_MSG_CODES = frozenset({"EGW00123", "EGW00201"})
+LONG_DIGIT_CODE = "(long_digit_code)"
+SANITIZATION_STAGE = "output_sanitization"
+_SANITIZATION_MESSAGES = {
+    "sensitive_value": "출력에 민감 문자열이 남아 있어 결과를 폐기합니다",
+    "account_fingerprint": "출력에 식별자성 값이 남아 있어 결과를 폐기합니다",
+    "bearer_token": "출력에 식별자성 값이 남아 있어 결과를 폐기합니다",
+    "long_digit_run": "출력에 식별자성 값이 남아 있어 결과를 폐기합니다",
+    "unsafe_response_code": "응답 코드 필드 형식이 안전하지 않아 결과를 폐기합니다",
+    "unsafe_field_name": "응답 필드명이 안전하지 않아 결과를 폐기합니다",
+}
+
+
+class SanitizationError(ProbeError):
+    """출력 정화 실패. 고정 실패 종류(failure)와 건수 진단(diagnostic)만 담고 결과·값은 담지 않습니다."""
+
+    def __init__(self, failure, diagnostic=None):
+        super().__init__(_SANITIZATION_MESSAGES[failure])
+        self.failure = failure
+        self.diagnostic = diagnostic
 
 
 class ReconcileBudget(RequestBudget):
@@ -198,14 +220,14 @@ def _add_counts(total, part):
             total[field][name] += value
 
 
-def _page_record(spec, status, headers, body) -> dict:
+def _page_record(spec, status, headers, body, sensitive=()) -> dict:
     tr_cont_present = "tr_cont" in headers
     tr_cont = headers.get("tr_cont") if tr_cont_present else None
     msg1 = body.get("msg1") if "msg1" in body else None
     record = {
         "http_status": status,
         "rt_cd": _code(body.get("rt_cd")),
-        "msg_cd": _code(body.get("msg_cd")),
+        "msg_cd": _msg_code(body.get("msg_cd"), sensitive),
         "msg1": {
             "present": "msg1" in body,
             "type": _type_name(msg1) if msg1 is not None else "absent",
@@ -228,6 +250,19 @@ def _page_record(spec, status, headers, body) -> dict:
 def _code(value) -> str:
     text = value if isinstance(value, str) else ""
     return text if re.fullmatch(r"[A-Za-z0-9_]{1,16}", text) else ("(absent)" if value is None else "(invalid)")
+
+
+def _msg_code(value, sensitive=()) -> str:
+    """msg_cd 기록값. 확인 목록 밖의 긴 숫자열 코드는 원문 대신 고정 분류값으로 바꿉니다.
+
+    민감 문자열이 담긴 값은 바꾸지 않고 남겨, 출력 전 검사가 결과 전체를 폐기하게 합니다.
+    """
+    text = _code(value)
+    if text in _CONFIRMED_MSG_CODES or not _LONG_DIGITS_RE.search(text):
+        return text
+    if any(len(str(item or "")) >= 4 and str(item) in text for item in sensitive):
+        return text
+    return LONG_DIGIT_CODE
 
 
 def _page_problems(spec, record) -> list:
@@ -378,7 +413,8 @@ class KISDemoReconcileClient(KISDemoReadOnlyClient):
                     reasons.append("body_not_json_object")
                     pages.append({"http_status": status, "transport_outcome": "malformed_body"})
                     break
-                record = _page_record(spec, status, {str(k).lower(): v for k, v in (resp_headers or {}).items()}, body)
+                record = _page_record(
+                    spec, status, {str(k).lower(): v for k, v in (resp_headers or {}).items()}, body, sensitive)
                 record["transport_outcome"] = "ok"
                 pages.append(record)
                 problems = _page_problems(spec, record)
@@ -450,8 +486,24 @@ class KISDemoReconcileClient(KISDemoReadOnlyClient):
             "flows_not_run": not_run,
             "conclusions": conclusions(),
         }
-        assert_output_clean(result, sensitive)
+        try:
+            assert_output_clean(result, sensitive)
+        except SanitizationError as error:
+            raise SanitizationError(error.failure, self._sanitization_diagnostic(error.failure, flows)) from None
         return result
+
+    def _sanitization_diagnostic(self, failure, flows) -> dict:
+        """고정 문자열과 이 실행이 직접 센 건수만 담습니다 (응답에서 온 값 없음)."""
+        return {
+            "diagnostic": "sanitization_failure",
+            "failure": failure,
+            "stage": SANITIZATION_STAGE,
+            "send_attempts": self.budget.used,  # 예산은 Session.send 직전에 소모
+            "get_attempts": self.budget.gets,
+            "flows_run": len(flows),
+            "flows_completed": sum(flow["status"] == "complete" for flow in flows),
+            "pages_recorded": sum(flow["page_count"] for flow in flows),
+        }
 
 
 def parse_qsl_strict(query):
@@ -477,12 +529,38 @@ def conclusions() -> dict:
     }
 
 
+def _without_validated_codes(encoded):
+    """`flows[].pages[]` 의 필드명·msg_cd 를 검사하고, 확인 목록의 msg_cd 만 비운 직렬화 사본을 돌려줍니다."""
+    copy = json.loads(encoded)
+    for flow in copy.get("flows", []):
+        for page in flow.get("pages", []):
+            for output in page.get("outputs", {}).values():
+                for name in output.get("fields", {}):
+                    if not _KEY_RE.fullmatch(name) or _LONG_DIGITS_RE.search(name):
+                        raise SanitizationError("unsafe_field_name")
+            code = page.get("msg_cd")
+            if isinstance(code, str):
+                if code in _CONFIRMED_MSG_CODES:
+                    page["msg_cd"] = ""
+                elif _LONG_DIGITS_RE.search(code):
+                    raise SanitizationError("unsafe_response_code")
+    return json.dumps(copy, ensure_ascii=False)
+
+
 def assert_output_clean(result, sensitive):
-    """직렬화 결과에 민감 문자열·긴 숫자열·지문이 남았으면 출력 전에 실패합니다."""
+    """직렬화 결과에 민감 문자열·긴 숫자열·지문이 남았으면 출력 전에 실패합니다.
+
+    긴 숫자열 검사의 예외는 `flows[].pages[].msg_cd` 가 `_CONFIRMED_MSG_CODES` 와 정확히 같은 경우뿐이며,
+    민감 문자열·지문·Bearer 검사는 그 필드를 포함한 전체 결과에 적용합니다.
+    """
     encoded = json.dumps(result, ensure_ascii=False)
     for value in sensitive:
         value = str(value or "")
         if len(value) >= 4 and value in encoded:
-            raise ProbeError("출력에 민감 문자열이 남아 있어 결과를 폐기합니다")
-    if "hmac-sha256:" in encoded or re.search(r"[0-9]{6,}", encoded) or re.search(r"(?i)bearer\s", encoded):
-        raise ProbeError("출력에 식별자성 값이 남아 있어 결과를 폐기합니다")
+            raise SanitizationError("sensitive_value")
+    if "hmac-sha256:" in encoded:
+        raise SanitizationError("account_fingerprint")
+    if re.search(r"(?i)bearer\s", encoded):
+        raise SanitizationError("bearer_token")
+    if _LONG_DIGITS_RE.search(_without_validated_codes(encoded)):
+        raise SanitizationError("long_digit_run")
