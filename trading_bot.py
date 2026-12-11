@@ -1892,6 +1892,14 @@ def _reverse_audit_only():
     print("[audit] read-only 모드 — 상태 파일은 변경하지 않았습니다.")
 
 
+def _is_confirmed_first_run(qty, filled) -> bool:
+    """LIVE 부트스트랩 허용 조건: 보유수량이 확인된 0주이고 체결 이력도 0건일 때만 True.
+
+    수량이 None(미확인)이면 0주로 보지 않습니다.
+    """
+    return qty is not None and qty == 0 and filled == 0
+
+
 def _reverse_reconcile_only():
     """리버스 주문의 실제 체결 상태만 상태에 반영하고 주문은 생성하지 않습니다.
 
@@ -1907,6 +1915,7 @@ def _reverse_reconcile_only():
         print("[reconcile-only] 검증 모드 — 브로커 생성 전 DRY로 고정합니다.")
 
     broker = create_broker()
+    unconfirmed = []
     try:
         for symbol_config in SYMBOLS:
             symbol = symbol_config["symbol"]
@@ -1918,8 +1927,12 @@ def _reverse_reconcile_only():
                 live_balance = broker.get_balance(symbol, exchange)
                 live_qty = live_balance.quantity if live_balance else 0
             except Exception as e:
-                print(f"[reconcile-only] 잔고 조회 실패(참고): {e}")
+                print(f"[reconcile-only] 잔고 조회 실패: {e}")
                 live_qty = None
+            if live_qty is None:
+                print(f"[reconcile-only] {symbol} 보유수량 미확인 — 저장하지 않습니다.")
+                unconfirmed.append(symbol)
+                continue
             state = update_T_from_history(symbol, state, order_history, balance_qty=live_qty)
             # reconcile은 net_invested를 valid로 승격하지 않습니다 (audit/repair가 담당)
             # 보유수량 기준이 없으면 정산을 확정하지 않고 보류합니다.
@@ -1933,6 +1946,11 @@ def _reverse_reconcile_only():
             )
     finally:
         broker.close()
+    if unconfirmed:
+        print(
+            f"[reconcile-only] 잔고 미확인으로 저장하지 않은 종목: {', '.join(unconfirmed)} (주문 0건)"
+        )
+        sys.exit(1)
     print("[reconcile-only] 주문을 생성하지 않고 상태만 반영했습니다.")
 
 
@@ -2263,8 +2281,11 @@ def _repair_reinference():
                 live_balance = broker.get_balance(symbol, exchange)
                 live_qty = live_balance.quantity if live_balance else 0
             except Exception as e:
-                print(f"[REPAIR:REINFERENCE] {symbol} 잔고 조회 실패(참고): {e}")
+                print(f"[REPAIR:REINFERENCE] {symbol} 잔고 조회 실패: {e}")
                 live_qty = None
+            if live_qty is None:
+                failures.append(f"{symbol} 보유수량 미확인(잔고 조회 실패)")
+                continue
 
             state = update_T_from_history(symbol, state, order_history, balance_qty=live_qty)
             print(f"[REPAIR:REINFERENCE] {symbol} 재추정 T={state['T']}, 상한 MAX_T={max_t}")
@@ -4167,7 +4188,7 @@ def _main_locked():
                             f"LIVE preflight 실패: {_pf_symbol} state를 확인할 수 없습니다. "
                             f"보유/이력 조회 실패({_pf_err}) → DRY+FORCE_T_REINFERENCE 필요"
                         )
-                    if _pf_qty in (0, None) and _pf_filled == 0:
+                    if _is_confirmed_first_run(_pf_qty, _pf_filled):
                         print(
                             f"[preflight] {_pf_symbol} 첫 실행 확인(보유 0, 이력 0) "
                             f"→ LIVE 부트스트랩 허용"

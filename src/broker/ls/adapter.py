@@ -31,8 +31,12 @@ from broker.base import (
     PurchaseAmount,
     OrderResult,
     BrokerError,
+    BalanceResponseError,
     OrderError,
     OrderNotAcceptedError,
+)
+from broker.balance_guard import (
+    require_rows, find_holding_row, build_balance, require_last_page,
 )
 from broker.market_utils import (
     select_recent_history,
@@ -61,7 +65,7 @@ from broker.ls.order_types import (
     LS_SUCCESS_RSP_CDS,
     TR_ID_CASH_BALANCE,
 )
-from config import BROKER_MODE, BROKER_CONFIG, HTTP_TIMEOUT, FINNHUB_API_KEY, LS_DEMO_BYPASS_BUGS
+from config import BROKER_MODE, BROKER_CONFIG, HTTP_TIMEOUT, FINNHUB_API_KEY
 
 
 _BASE_URL = BROKER_CONFIG.get("domain", "https://openapi.ls-sec.co.kr:8080")
@@ -542,32 +546,31 @@ class LSBroker(Broker):
             )
             data = resp.json()
 
+            if not isinstance(data, dict):
+                raise BalanceResponseError("LS 잔고 응답 본문이 객체가 아닙니다")
             rsp_cd = data.get("rsp_cd", "")
             rsp_msg = data.get("rsp_msg", "")
             if rsp_cd in LS_SUCCESS_RSP_CDS:
                 pass  # 정상 응답
             elif rsp_cd in ("00200", "00707", "02679"):
-                print(f"[잔고] {symbol} COSOQ00201: {rsp_msg} (None 반환)")
-                return None
+                # 정상 무보유로 확정할 근거가 없는 코드(BaseDt 오입력도 02679 유발) → 확인 불가.
+                # 실제 무보유 계좌가 이 코드를 내면 운영이 보류될 수 있으나, 보유를 0주로 오인하는 쪽이 더 위험합니다.
+                raise BalanceResponseError(
+                    f"LS 잔고 응답({rsp_cd})은 정상 무보유로 확인되지 않았습니다: {rsp_msg}"
+                )
             else:
-                if LS_DEMO_BYPASS_BUGS:
-                    print(f"[잔고] {symbol} COSOQ00201: LS 모의투자 버그 우회 (rsp_cd={rsp_cd}): {rsp_msg}")
-                    return None
-                raise BrokerError(f"잔고 조회 실패: {rsp_msg}")
+                # 모의투자 IGW40014 등 실패는 우회 없이 예외 (LS_DEMO_BYPASS_BUGS 는 어댑터에서 더 이상 쓰지 않음).
+                raise BrokerError(f"잔고 조회 실패 (rsp_cd={rsp_cd}): {rsp_msg}")
 
-            out_block4 = data.get("COSOQ00201OutBlock4", [])
-            if not out_block4:
+            # tr_cont=N 명시만 종료입니다 (Y·누락·빈 값·미확정 값은 확인 불가. 페이지 추적은 후속 범위).
+            require_last_page(getattr(resp, "headers", None), "tr_cont", ("N",), "LS")
+            rows = require_rows(data, ("COSOQ00201OutBlock4",), "LS")
+            if not rows:
                 return None
-
-            sym_upper = symbol.upper()
-            for item in out_block4:
-                shtn_isu_no = item.get("ShtnIsuNo", "").upper()
-                if sym_upper in shtn_isu_no:
-                    return Balance(
-                        quantity=int(float(item.get("AstkBalQty", "0"))),
-                        avg_price=float(item.get("FcstckUprc", "0")),
-                    )
-            return None
+            row = find_holding_row(rows, symbol, ("ShtnIsuNo",), "LS")
+            if row is None:
+                return None
+            return build_balance(row, ("AstkBalQty",), ("FcstckUprc",), "LS")
 
         except requests.exceptions.RequestException as e:
             resp_info = ""

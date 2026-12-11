@@ -44,9 +44,13 @@ from broker.base import (
     PurchaseAmount,
     OrderResult,
     BrokerError,
+    BalanceResponseError,
     AuthError,
     OrderError,
     OrderNotAcceptedError,
+)
+from broker.balance_guard import (
+    require_rows, find_holding_row, build_balance, header_signal,
 )
 from broker.market_utils import (
     get_kst_now,
@@ -587,36 +591,56 @@ class MeritzBroker(Broker):
         }
         try:
             body = self._request("GET", PATH_HOLDINGS, params=params)
+            if not isinstance(body, dict):
+                raise BalanceResponseError("메리츠 잔고 응답 본문이 객체가 아닙니다")
             self._check_rsp_cd(body, _ACCOUNT_SUCCESS_RSP_CDS, "잔고 조회")
         except BrokerError:
             raise
         except requests.exceptions.RequestException as e:
             raise BrokerError(f"잔고 조회 실패: {str(e)}")
 
-        rows = self._extract_rows(body)
+        # 연속조회 미완료(tr_cont_key 존재)는 확인된 무보유/보유가 아닙니다 (페이지 추적은 후속 범위).
+        if self._next_page_key(body):
+            raise BalanceResponseError(
+                "메리츠 잔고 응답이 연속조회 미완료(tr_cont_key)입니다 — 무보유로 인정하지 않습니다"
+            )
+        data = body.get("data")
+        no_data_ok = data is None or data == [] or data == {}
+        if str(body.get("rsp_cd", "") or "") == _NO_DATA_RSP_CD and no_data_ok:
+            # 5820(조회결과 없음) + data 가 비어 있을 때만 무보유 (근거는 코드 주석뿐 — 공식 명세 미확인).
+            rows = []
+        else:
+            # 5820 이어도 data 에 내용이 있으면 일반 성공 응답처럼 엄격히 검증합니다.
+            # 성공 코드인데 data 구조를 알 수 없으면 확인 불가 (빈 목록으로 오인 금지).
+            data = body.get("data")
+            if isinstance(data, list):
+                rows = require_rows({"data": data}, ("data",), "메리츠")
+            elif isinstance(data, dict):
+                key = next((k for k in ("list", "rows", "items", "output") if k in data), None)
+                if key is None:
+                    raise BalanceResponseError("메리츠 잔고 응답 data 에 목록 블록이 없습니다")
+                rows = require_rows(data, (key,), "메리츠")
+            else:
+                raise BalanceResponseError("메리츠 잔고 응답에 data 가 없거나 형식 오류입니다")
         if not rows:
             return None
 
-        row = None
-        for item in rows:
-            iscd = str(item.get("ovrs_stck_symb_iscd") or item.get("iscd") or "")
-            if self._symbol_matches(iscd, symbol):
-                row = item
-                break
+        # 접미사(.OQ 등)만 무시하는 prefix 매칭(_symbol_matches)을 정확 일치 규칙으로 사용합니다.
+        row = find_holding_row(
+            rows, symbol, ("ovrs_stck_symb_iscd", "iscd"), "메리츠",
+            matcher=lambda code, target: self._symbol_matches(code, target),
+            near_is_error=False,
+        )
         if row is None:
-            # 종목 불일치 → 보유 없음으로 처리 (첫 행 fallback 금지)
             return None
-
-        quantity = self._to_int(
-            self._first_value(row, ("rmnd_dqty", "seln_able_dqty", "hdng_qty"))
+        return build_balance(
+            row,
+            ("rmnd_dqty", "hdng_qty"),  # 매도가능수량(seln_able_dqty)은 총보유가 아니므로 쓰지 않음
+            ("avrg_unpr", "avg_prc", "pchs_avg_pric"),
+            "메리츠",
+            zero_is_none=True,
+            require_agree=True,
         )
-        if quantity <= 0:
-            return None
-
-        avg_price = self._to_float(
-            self._first_value(row, ("avrg_unpr", "avg_prc", "pchs_avg_pric"))
-        )
-        return Balance(quantity=quantity, avg_price=avg_price)
 
     def get_purchase_amount(self, symbol: str, exchange: str) -> PurchaseAmount:
         """

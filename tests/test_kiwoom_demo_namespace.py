@@ -492,6 +492,29 @@ def _assert_registry_only_approved_additions(base_source: str, current_source: s
         "tr_registry.py 가 승인된 두 매핑 외에 변경되었습니다"
 
 
+_ADAPTER_PATH = "src/broker/kiwoom/adapter.py"
+
+
+def _adapter_ast_without_get_balance(source: str) -> str:
+    """import 와 KiwoomBroker.get_balance 를 제외한 어댑터 AST 지문 (그 외 코드 변경 탐지)."""
+    import ast
+    tree = ast.parse(source)
+    tree.body = [n for n in tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))]
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "KiwoomBroker":
+            node.body = [n for n in node.body
+                         if not (isinstance(n, ast.FunctionDef) and n.name == "get_balance")]
+    return ast.dump(tree)
+
+
+def test_adapter_guard_detects_changes_outside_get_balance():
+    base = "import a\nclass KiwoomBroker:\n    def get_balance(self):\n        return 1\n    def place_order(self):\n        return 2\n"
+    ok = base.replace("return 1", "return 99").replace("import a", "import a\nimport b")
+    bad = base.replace("return 2", "return 3")
+    assert _adapter_ast_without_get_balance(base) == _adapter_ast_without_get_balance(ok)
+    assert _adapter_ast_without_get_balance(base) != _adapter_ast_without_get_balance(bad)
+
+
 def test_strategy_calendar_and_price_safety_files_unchanged_vs_base():
     try:
         out = subprocess.run(
@@ -507,7 +530,17 @@ def test_strategy_calendar_and_price_safety_files_unchanged_vs_base():
         pytest.skip("base commit 을 읽을 수 없습니다")
         return
     changed = set(out.split()) if out else set()
-    assert changed <= {_REGISTRY_PATH}, changed          # 전략/캘린더/시세/다른 키움 파일은 base 와 동일
+    # FC-2a/b(잔고 응답 fail-closed, 사용자 승인): kiwoom/adapter.py 는 KiwoomBroker.get_balance 와 import 만 바뀔 수 있다.
+    # (주문·가격·이력 코드는 AST 로 base 와 동일해야 한다.) 전략/캘린더/시세/그 외 키움 파일은 base 와 동일.
+    assert changed <= {_REGISTRY_PATH, _ADAPTER_PATH}, changed
+    if _ADAPTER_PATH in changed:
+        base_adapter = subprocess.run(
+            ["git", "show", f"{_BASE_SHA}:{_ADAPTER_PATH}"],
+            cwd=ROOT, capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
+        assert _adapter_ast_without_get_balance(base_adapter) == \
+            _adapter_ast_without_get_balance((ROOT / _ADAPTER_PATH).read_text()), \
+            "kiwoom/adapter.py 가 get_balance/import 외 코드까지 변경되었습니다"
     if changed:                                          # 레지스트리는 승인된 읽기 전용 두 항목 추가만 허용
         _assert_registry_only_approved_additions(base_registry, (ROOT / _REGISTRY_PATH).read_text())
 

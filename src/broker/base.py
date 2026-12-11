@@ -61,6 +61,16 @@ class BrokerError(Exception):
     pass
 
 
+class BalanceResponseError(BrokerError):
+    """잔고 응답이 정상 무보유/정상 보유로 **확인되지 않을 때** 쓰는 예외.
+
+    구조 누락·수량/평단 오류·연속조회 미완료·종목 식별 불가·의미 미확정 응답 코드가 해당합니다.
+    `get_balance()` 가 이 예외 대신 None 을 반환하면 "확인된 무보유(0주)"로 오인됩니다.
+    AccountFaultError 와는 별개(형제) 클래스이며, 어댑터는 AccountFaultError 를 감싸지 않습니다.
+    """
+    pass
+
+
 class AuthError(BrokerError):
     """인증 오류"""
     pass

@@ -52,8 +52,20 @@ def _make_response(json_data, status_code=200, headers=None):
     resp.raise_for_status = MagicMock() if resp.ok else MagicMock(
         side_effect=ConnectionError(f"HTTP {status_code}")
     )
-    resp.headers = headers or {"tr_cont": ""}
+    resp.headers = headers or _default_headers(json_data)
     return resp
+
+
+def _default_headers(json_data):
+    """잔고 응답 mock 은 브로커별 연속조회 **명시적 종료** 헤더를 가진다 (KIS E, LS N, 키움 cont-yn=N)."""
+    if isinstance(json_data, dict):
+        if "output1" in json_data:
+            return {"tr_cont": "E"}
+        if "COSOQ00201OutBlock4" in json_data:
+            return {"tr_cont": "N"}
+        if "return_code" in json_data:
+            return {"cont-yn": "N"}
+    return {"tr_cont": ""}
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -2697,7 +2709,10 @@ class TestLSBrokerContract:
         assert result.avg_price == 60.00
 
     def test_get_balance_02679_none(self):
-        """COSOQ00201 rsp_cd=02679 시 None 반환 (조회내역 없음)."""
+        """COSOQ00201 rsp_cd=02679 는 정상 무보유로 확정할 근거가 없어 '확인 불가' 예외 (FC-2a 반환 계약 변경).
+
+        기존 계약(None=무보유)에서 변경: 이 코드가 보유 계좌에서도 날 수 있어(BaseDt 오입력 등) 0주로 오인하지 않는다.
+        """
         broker = self._create_broker()
 
         def _post_side_effect(url, headers=None, json=None, **kwargs):
@@ -2707,7 +2722,9 @@ class TestLSBrokerContract:
             return _make_response({"rsp_cd": "00000", "rsp_msg": "정상"})
 
         self._mock_post.side_effect = _post_side_effect
-        assert broker.get_balance("TQQQ", "NAS") is None
+        from broker.base import BalanceResponseError
+        with pytest.raises(BalanceResponseError):
+            broker.get_balance("TQQQ", "NAS")
 
     def test_get_balance_basedt_injection(self):
         """BaseDt 가 KST 오늘 날짜(YYYYMMDD)로 주입되는지 단언."""
@@ -2722,7 +2739,9 @@ class TestLSBrokerContract:
             return _make_response({"rsp_cd": "02679", "rsp_msg": "조회내역이 없습니다."})
 
         self._mock_post.side_effect = _post_side_effect
-        broker.get_balance("TQQQ", "NAS")
+        from broker.base import BalanceResponseError
+        with pytest.raises(BalanceResponseError):  # 02679 는 확인 불가 예외 (요청 body 만 검증)
+            broker.get_balance("TQQQ", "NAS")
         body = captured.get("body", {})
         in_block = body.get("COSOQ00201InBlock1", {})
         assert in_block.get("BaseDt") == "20260615", f"예상 BaseDt=20260615, 실제={in_block.get('BaseDt')}"

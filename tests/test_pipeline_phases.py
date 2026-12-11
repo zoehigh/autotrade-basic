@@ -299,6 +299,14 @@ def _write_evidence(
         "committed": committed,
         "balance_qty": balance_qty,
     }
+    # KIS Demo REQUIRED 정책 하에서 계좌 가드가 필요합니다.
+    try:
+        import account_namespace as _an
+        _guard = _an.current_account_guard()
+        if _guard:
+            payload["account_guard"] = _guard
+    except Exception:
+        pass
     if deferred_fills is not None:
         payload["deferred_fills"] = deferred_fills
     path = tmp_path / f"settlement-{symbol}-20261024T120000Z.json"

@@ -226,6 +226,39 @@ def _assert_sell_within_holdings(orders, balance, symbol):
         )
 
 
+class _VerifiedBalanceBroker:
+    """계획 재계산이 **검증에 쓴 것과 같은** 잔고 스냅샷을 보게 합니다.
+
+    잔고 외의 조회(시세·주문가능금액 등)는 실제 브로커에 그대로 위임합니다.
+    """
+
+    def __init__(self, broker, balance):
+        self._broker = broker
+        self._balance = balance
+
+    def get_balance(self, symbol, exchange):
+        return self._balance
+
+    def __getattr__(self, name):
+        return getattr(self._broker, name)
+
+
+def _assert_balance_unchanged(broker, symbol, exchange, verified):
+    """재계산 후 한 번 더 조회해, 검증한 스냅샷 이후 잔고가 바뀌었으면 중단합니다."""
+    latest = broker.get_balance(symbol, exchange)
+
+    def _key(balance):
+        if balance is None or balance.quantity == 0:
+            return 0, 0.0
+        return int(balance.quantity), float(balance.avg_price)
+
+    if _key(latest) != _key(verified):
+        raise RuntimeError(
+            f"{symbol} 실행 직전 잔고가 바뀌었습니다 "
+            f"(검증 {_key(verified)[0]}주 → 현재 {_key(latest)[0]}주) — 주문을 실행하지 않습니다."
+        )
+
+
 def _write_outcome_record(approval, outcome, reason, now=None):
     """승인 스킵/실행 성공/실행 실패를 approval 옆 결과 파일로 남깁니다.
 
@@ -669,7 +702,9 @@ def _execute_approved_plan(
                 settlement_run_id=approval.get("settlement_run_id", ""),
             )
             rebuilt = build_order_plan(
-                settled, broker, net_invested_overlay=net_invested_overlay
+                settled,
+                _VerifiedBalanceBroker(broker, balance),
+                net_invested_overlay=net_invested_overlay,
             )
         except Exception as error:
             raise RuntimeError(
@@ -709,6 +744,16 @@ def _execute_approved_plan(
     except Exception as error:
         _write_outcome_record(
             approval, "approval-skipped", f"cancel-confirm: {error}", now=effective_now
+        )
+        raise
+
+    # ── 5b) 취소 확인 중 체결로 잔고가 바뀔 수 있으므로, 선점 직전에 마지막으로 재확인합니다.
+    #        (계획 재계산·매도 상한 검사는 검증한 스냅샷 기준이므로 바뀌었으면 중단)
+    try:
+        _assert_balance_unchanged(broker, symbol, exchange, balance)
+    except Exception as error:
+        _write_outcome_record(
+            approval, "approval-skipped", f"balance-recheck: {error}", now=effective_now
         )
         raise
 

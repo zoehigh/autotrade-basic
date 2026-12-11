@@ -35,10 +35,14 @@ from broker.base import (
     PurchaseAmount,
     OrderResult,
     BrokerError,
+    BalanceResponseError,
     AuthError,
     AccountFaultError,
     OrderError,
     OrderNotAcceptedError,
+)
+from broker.balance_guard import (
+    require_rows, find_holding_row, build_balance, require_last_page,
 )
 from broker.market_utils import (
     select_recent_history,
@@ -650,7 +654,12 @@ class NHPlugBroker(Broker):
         """응답 헤더를 소문자 키 dict 로 돌려줍니다 (읽을 수 없으면 빈 dict)."""
         headers = getattr(resp, "headers", None)
         try:
-            return {str(k).lower(): str(v) for k, v in dict(headers).items()}
+            result: dict = {}
+            for k, v in dict(headers).items():
+                key = str(k).lower()
+                # 대소문자만 다른 중복은 덮어쓰지 않고 이어 붙입니다 (잔고 종료 판정에서 거부, 주문이력은 하나라도 Y면 연속 신호).
+                result[key] = f"{result[key]},{v}" if key in result else str(v)
+            return result
         except (TypeError, ValueError):
             return {}
 
@@ -1116,26 +1125,26 @@ class NHPlugBroker(Broker):
         ))
 
         try:
+            meta: dict = {}
             data = self._request_with_rate_retry(
-                "/gbstock/inquiry/v1/balance", body, token
+                "/gbstock/inquiry/v1/balance", body, token, meta=meta
             )
-            output = self._extract_output(data, "Output_1") or []
-            if isinstance(output, dict):
-                output = [output]
-            if not output:
+            # cts_flag=N(실측) 명시만 종료입니다. 계속 응답코드·누락·빈 값·미확정 값은 확인 불가.
+            if meta.get("continue_code"):
+                raise BalanceResponseError(
+                    "NHPLUG 잔고 응답이 연속조회 미완료입니다 — 무보유로 인정하지 않습니다"
+                )
+            require_last_page(meta.get("headers"), "cts_flag", ("N",), "NHPLUG")
+            # Output_1(종목별 배열)이 없으면 확인 불가 — 무보유로 보지 않습니다.
+            rows = require_rows(data, ("Output_1", "output_1", "output"), "NHPLUG")
+            if not rows:
                 return None
-
-            # 종목 코드로 해당 항목 찾기
-            sym_upper = symbol.upper()
-            for item in output:
-                iem_cd = str(item.get("iem_cd", "")).upper()
-                if sym_upper in iem_cd:
-                    return Balance(
-                        quantity=int(self._to_float(item.get("cns_bse_bnc_qty"))),
-                        avg_price=self._to_float(item.get("fc_phs_uit_pr")),
-                    )
-
-            return None
+            row = find_holding_row(rows, symbol, ("iem_cd",), "NHPLUG")
+            if row is None:
+                return None
+            return build_balance(
+                row, ("cns_bse_bnc_qty",), ("fc_phs_uit_pr",), "NHPLUG"
+            )
 
         except requests.exceptions.RequestException as e:
             resp_info = ""
@@ -1225,7 +1234,7 @@ class NHPlugBroker(Broker):
         return {
             "rows": rows,
             "ids": [self._norm_order_id(self._order_id_of(r)) for r in rows],       # 응답 순서 유지
-            "signal": flag == "Y" or bool(meta.get("continue_code")),
+            "signal": "Y" in [f.strip() for f in flag.split(",")] or bool(meta.get("continue_code")),
             "flag": flag or "없음",
             "code": meta.get("continue_code") or "없음",
             "cts": bool((headers.get("cts") or "").strip()),
