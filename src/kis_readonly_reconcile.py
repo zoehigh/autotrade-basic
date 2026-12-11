@@ -57,8 +57,8 @@ _NUMERIC_RE = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
 _UNUSABLE_CTX = ("absent", "null", "non_string", "empty", "whitespace_only")
 _DATE_RE = re.compile(r"^[0-9]{8}$")
 _LONG_DIGITS_RE = re.compile(r"[0-9]{6,}")
-# `flows[].pages[].msg_cd` 에서만 긴 숫자열 검사를 면제하는 형태 (ASCII 대문자·숫자 정확히 8자)
-_RESPONSE_CODE_RE = re.compile(r"[A-Z0-9]{8}")
+# `flows[].pages[].msg_cd` 에서만 긴 숫자열 검사를 면제하는 형태 (ASCII 대문자·숫자 정확히 8자, 영문 1자 이상)
+_RESPONSE_CODE_RE = re.compile(r"(?=[0-9]*[A-Z])[A-Z0-9]{8}")
 SANITIZATION_STAGE = "output_sanitization"
 _SANITIZATION_MESSAGES = {
     "sensitive_value": "출력에 민감 문자열이 남아 있어 결과를 폐기합니다",

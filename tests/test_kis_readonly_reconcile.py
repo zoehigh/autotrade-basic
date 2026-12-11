@@ -480,7 +480,7 @@ def _patched(**changes):
     return lambda path, page: _response(200, {**BY_PATH[path], **changes}, "D")
 
 
-@pytest.mark.parametrize("code", ["ZZ999999", "90000009"])
+@pytest.mark.parametrize("code", ["ZZ999999", "9999999Z"])
 def test_long_digit_response_code_is_allowed_only_at_the_response_code_field(monkeypatch, code):
     Stub(monkeypatch, _patched(msg_cd=code))
     result = _client().reconcile()
@@ -503,7 +503,7 @@ def test_long_digit_response_code_is_allowed_only_at_the_response_code_field(mon
 
 @pytest.mark.parametrize(
     "code",
-    ["9000000009", "Z999999", "ZZ9999999", "zz999999", "ZZ_999999", "\uff19\uff10\uff10\uff10\uff10\uff10\uff10\uff19999999"],
+    ["90000009", "00000000", "9000000009", "Z999999", "ZZ9999999", "zz999999", "ZZ_999999", "\uff19\uff10\uff10\uff10\uff10\uff10\uff10\uff19999999"],
 )
 def test_unsafe_response_code_shape_fails_closed(code):
     with pytest.raises(rec.SanitizationError) as error:
@@ -543,6 +543,7 @@ def test_msg1_body_never_reaches_the_output(monkeypatch):
     "changes,failure,raw",
     [
         ({"msg_cd": "9000000009"}, "unsafe_response_code", "9000000009"),
+        ({"msg_cd": "90000009"}, "unsafe_response_code", "90000009"),
         ({"msg_cd": ACCOUNT}, "sensitive_value", ACCOUNT),
         ({"output": [{"f9000000009": "1"}], "output1": [{"f9000000009": "1"}]}, "unsafe_field_name", "9000000009"),
     ],
