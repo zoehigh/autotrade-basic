@@ -560,7 +560,8 @@ ORDER_HISTORY_VERBOSE = os.getenv("ORDER_HISTORY_VERBOSE", "false").strip().lowe
 #   1. COSOQ00201(잔고조회): IGW40014 서버 고정폭 변환 오류
 #   2. COSAQ00102(체결내역): 모의투자 미지원 (01900)
 # 이 플래그가 true이면:
-#   - 잔고 조회 실패 시 예외 대신 None 반환 → 보수적 T 유지
+#   - 잔고 조회 실패 시: 전략(strategy.py)·정산(SETTLE)의 호출부 예외 처리에서만 우회합니다.
+#     (LS 어댑터 get_balance 는 더 이상 실패를 None 으로 바꾸지 않고 예외를 냅니다 — FC-2a)
 #   - 체결내역 조회 실패 시 빈 리스트 반환
 # GitHub Actions: ls-demo 환경에서 자동으로 true 설정
 # .env 예: LS_DEMO_BYPASS_BUGS=true

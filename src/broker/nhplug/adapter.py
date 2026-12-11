@@ -35,10 +35,14 @@ from broker.base import (
     PurchaseAmount,
     OrderResult,
     BrokerError,
+    BalanceResponseError,
     AuthError,
     AccountFaultError,
     OrderError,
     OrderNotAcceptedError,
+)
+from broker.balance_guard import (
+    require_rows, find_holding_row, build_balance, header_signal,
 )
 from broker.market_utils import (
     select_recent_history,
@@ -1116,26 +1120,25 @@ class NHPlugBroker(Broker):
         ))
 
         try:
+            meta: dict = {}
             data = self._request_with_rate_retry(
-                "/gbstock/inquiry/v1/balance", body, token
+                "/gbstock/inquiry/v1/balance", body, token, meta=meta
             )
-            output = self._extract_output(data, "Output_1") or []
-            if isinstance(output, dict):
-                output = [output]
-            if not output:
+            # 연속조회 미완료(cts_flag=Y 또는 계속 응답코드)는 확인된 무보유/보유가 아닙니다 (페이지 추적은 후속 범위).
+            if header_signal(meta.get("headers"), "cts_flag", "NHPLUG") == "Y" or meta.get("continue_code"):
+                raise BalanceResponseError(
+                    "NHPLUG 잔고 응답이 연속조회 미완료입니다 — 무보유로 인정하지 않습니다"
+                )
+            # Output_1(종목별 배열)이 없으면 확인 불가 — 무보유로 보지 않습니다.
+            rows = require_rows(data, ("Output_1", "output_1", "output"), "NHPLUG")
+            if not rows:
                 return None
-
-            # 종목 코드로 해당 항목 찾기
-            sym_upper = symbol.upper()
-            for item in output:
-                iem_cd = str(item.get("iem_cd", "")).upper()
-                if sym_upper in iem_cd:
-                    return Balance(
-                        quantity=int(self._to_float(item.get("cns_bse_bnc_qty"))),
-                        avg_price=self._to_float(item.get("fc_phs_uit_pr")),
-                    )
-
-            return None
+            row = find_holding_row(rows, symbol, ("iem_cd",), "NHPLUG")
+            if row is None:
+                return None
+            return build_balance(
+                row, ("cns_bse_bnc_qty",), ("fc_phs_uit_pr",), "NHPLUG"
+            )
 
         except requests.exceptions.RequestException as e:
             resp_info = ""

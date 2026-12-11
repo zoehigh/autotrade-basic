@@ -22,8 +22,12 @@ from broker.base import (
     PurchaseAmount,
     OrderResult,
     BrokerError,
+    BalanceResponseError,
     OrderError,
     OrderNotAcceptedError,
+)
+from broker.balance_guard import (
+    require_rows, find_holding_row, build_balance, header_signal,
 )
 from broker.market_utils import (
     select_recent_history,
@@ -281,25 +285,27 @@ class KISBroker(Broker):
             )
             response.raise_for_status()
             response_data = response.json()
+            if not isinstance(response_data, dict):
+                raise BalanceResponseError("KIS 잔고 응답 본문이 객체가 아닙니다")
 
             if response_data.get("rt_cd") != "0":
                 msg = response_data.get("msg1", "알 수 없는 에러")
                 raise BrokerError(f"API 호출 실패: {msg}")
 
-            output1 = response_data.get("output1", [])
-            if not output1:
+            # 연속조회 미완료(tr_cont M/F)는 확인된 무보유/보유가 아닙니다 (페이지 추적은 후속 범위).
+            if header_signal(response.headers, "tr_cont", "KIS") in ("M", "F"):
+                raise BalanceResponseError(
+                    "KIS 잔고 응답이 연속조회 미완료(tr_cont)입니다 — 무보유로 인정하지 않습니다"
+                )
+            rows = require_rows(response_data, ("output1",), "KIS")
+            if not rows:
                 return None
-
-            # 종목 코드로 해당 항목 찾기
-            for item in output1:
-                ovrs_pdno = item.get("ovrs_pdno", "")
-                if symbol.upper() in ovrs_pdno.upper():
-                    return Balance(
-                        quantity=int(float(item.get("ovrs_cblc_qty", "0"))),
-                        avg_price=float(item.get("pchs_avg_pric", "0")),
-                    )
-
-            return None
+            row = find_holding_row(rows, symbol, ("ovrs_pdno",), "KIS")
+            if row is None:
+                return None
+            return build_balance(
+                row, ("ovrs_cblc_qty",), ("pchs_avg_pric",), "KIS"
+            )
 
         except requests.exceptions.RequestException as e:
             resp_info = ""

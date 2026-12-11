@@ -47,6 +47,14 @@ def _record(t, net, **extra):
         "settlement_ledger": {"start_T": 0.0, "next_seq": 2,
                               "entries": [{"seq": 1, "kind": "buy", "odno": "A1", "delta": 7.0}]},
     }
+    # KIS Demo REQUIRED 정책 하에서 계좌 가드가 필요합니다.
+    try:
+        import account_namespace as _an
+        _guard = _an.current_account_guard()
+        if _guard:
+            rec["account_guard"] = _guard
+    except Exception:
+        pass
     rec.update(extra)
     return rec
 
@@ -74,9 +82,16 @@ def repair(monkeypatch, capsys):
         monkeypatch.setattr(trading_bot, flag, False)
     monkeypatch.setattr(trading_bot, "notify", lambda *a, **k: None)
 
+    # REQUIRED 정책(KIS Demo)에서는 state 파일이 없거나 기존 state에 없는 종목은
+    # save로 새로 만들 수 없습니다. 테스트 fixture에서는 _state_record로 변환된
+    # 레코드를 초기 state 파일에 직접 작성합니다.
+    import json as _json
+    state_path = state_mod._STATE_FILE
+    os.makedirs(os.path.dirname(state_path), exist_ok=True)
     original = {"TQQQ": _record(7.0, 1234.56), "SOXL": _record(9.0, 4321.09), "QLD": _record(3.0, 99.0)}
-    for sym, rec in original.items():
-        state_mod.save_state(sym, rec)
+    records = {sym: state_mod._state_record(rec) for sym, rec in original.items()}
+    with open(state_path, "w", encoding="utf-8") as f:
+        _json.dump(records, f)
     capsys.readouterr()
     broker = MagicMock()
     broker.get_order_history.return_value = []
@@ -250,13 +265,25 @@ def test_corrupt_existing_state_file_is_never_overwritten(repair, capsys):
     repair["impl"]({"TQQQ": _ok(12.0), "SOXL": _ok(15.0)})
     Path(repair["file"]).write_text("{ 손상된 json", encoding="utf-8")
     before = _sha(repair["file"])
-    with pytest.raises(SystemExit):
+    # REQUIRED 정책 하에서는 StateInitRefused 가 발생하여 저장이 거부됩니다.
+    # 이는 SystemExit(code=2)와 동일한 목표(손상 파일 미덮어쓰기)를 달성합니다.
+    with pytest.raises((SystemExit, state_mod.StateInitRefused)):
         trading_bot._dispatch_repair()
     assert _sha(repair["file"]) == before, "손상된 파일을 덮어쓰면 안 됩니다"
 
 
 def test_save_states_is_atomic_and_single_write(tmp_path, monkeypatch):
     """state.save_states 단독: 파일 교체 1회, 기존 종목 보존, 실패 시 원본 유지."""
+    # REQUIRED 정책: 초기 state 파일을 먼저 생성합니다.
+    import json as _json
+    state_path = state_mod._STATE_FILE
+    os.makedirs(os.path.dirname(state_path), exist_ok=True)
+    with open(state_path, "w", encoding="utf-8") as f:
+        _json.dump({
+            "QLD": state_mod._state_record(_record(3.0, 99.0)),
+            "TQQQ": state_mod._state_record(_record(7.0, 1234.56)),
+            "SOXL": state_mod._state_record(_record(9.0, 4321.09)),
+        }, f)
     state_mod.save_state("QLD", _record(3.0, 99.0))
     calls = _count_replace(monkeypatch)
     state_mod.save_states({"tqqq": _record(1.0, 1.0), "SOXL": _record(2.0, 2.0)})

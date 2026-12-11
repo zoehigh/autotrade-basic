@@ -31,8 +31,12 @@ from broker.base import (
     PurchaseAmount,
     OrderResult,
     BrokerError,
+    BalanceResponseError,
     OrderError,
     OrderNotAcceptedError,
+)
+from broker.balance_guard import (
+    require_rows, find_holding_row, build_balance, header_signal,
 )
 from broker.market_utils import (
     select_recent_history,
@@ -542,22 +546,26 @@ class KiwoomBroker(Broker):
         }
 
         try:
-            data = self._request_with_rate_retry(TR_BALANCE, body, token)
-            # 키움 응답은 result_list 사용 (output이 아님). result_list가 없으면 output fallback.
-            output = data.get("result_list", data.get("output", []))
-            if not output:
+            result = self._request_with_rate_retry(
+                TR_BALANCE, body, token, return_headers=True
+            )
+            data, headers = result if isinstance(result, tuple) else (result, None)
+            # 연속조회 미완료(cont-yn=Y, 공식 문서)는 확인된 무보유/보유가 아닙니다 (페이지 추적은 후속 범위).
+            if header_signal(headers, "cont-yn", "키움") == "Y":
+                raise BalanceResponseError(
+                    "키움 잔고 응답이 연속조회 미완료(cont-yn=Y)입니다 — 무보유로 인정하지 않습니다"
+                )
+            # 키움 응답은 result_list 사용 (output 은 구버전 fallback). 둘 다 없으면 확인 불가.
+            rows = require_rows(data, ("result_list", "output"), "키움")
+            if not rows:
                 return None
-
-            # 종목 코드로 해당 항목 찾기
-            for item in output:
-                stk_cd = item.get("stk_cd", "").upper()
-                if symbol.upper() in stk_cd:
-                    return Balance(
-                        quantity=int(_parse_price(item.get("poss_qty"))),
-                        avg_price=_parse_price(item.get("frgn_stk_book_uv")),
-                    )
-
-            return None
+            row = find_holding_row(rows, symbol, ("stk_cd",), "키움")
+            if row is None:
+                return None
+            # 매입단가 음수 표기는 거부합니다(잔고 필드에 부호가 표기용이라는 근거 없음). 선행 '+' 만 허용.
+            return build_balance(
+                row, ("poss_qty",), ("frgn_stk_book_uv",), "키움"
+            )
 
         except requests.exceptions.RequestException as e:
             raise BrokerError(f"잔고 조회 실패: {str(e)}")

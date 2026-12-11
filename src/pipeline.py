@@ -1406,6 +1406,17 @@ def _deferred_execution_session_fills(state, order_history):
     return rows
 
 
+def _held_quantity(balance):
+    """get_balance() 결과를 보유수량으로 해석합니다.
+
+    계약: None 은 "해당 종목 보유 없음"(0주)이고 조회 실패는 예외입니다.
+    잔고 객체에 수량이 없으면 미확인(None)이므로 호출부가 중단해야 합니다.
+    """
+    if balance is None:
+        return 0
+    return balance.quantity
+
+
 def _assert_deferred_fills_explained(symbol, state, deferred_rows, balance):
     """미룬 실행 세션 체결이 **현재 잔고 변화를 정확히 설명**하는지 확인합니다.
 
@@ -1416,7 +1427,9 @@ def _assert_deferred_fills_explained(symbol, state, deferred_rows, balance):
     """
     if not deferred_rows:
         return
-    if balance is None or balance.quantity is None:
+    # None 은 "보유 0주"입니다 (조회 실패는 예외) — 전량매도도 아래 수량 대조로 검증합니다.
+    held_qty = _held_quantity(balance)
+    if held_qty is None:
         raise _tb().SymbolScopedError(
             f"{symbol} 실행 세션 보류 체결 검증 실패 — 브로커 잔고를 조회할 수 없어 "
             "보류 체결의 포지션 영향을 확인할 수 없습니다."
@@ -1437,11 +1450,11 @@ def _assert_deferred_fills_explained(symbol, state, deferred_rows, balance):
             deferred_net_qty -= qty
 
     expected_qty = int(stored_qty) + deferred_net_qty
-    if int(balance.quantity) != expected_qty:
+    if int(held_qty) != expected_qty:
         raise _tb().SymbolScopedError(
             f"{symbol} 실행 세션 보류 체결 검증 실패 — 워터마크 보유 {int(stored_qty)}주 "
             f"+ 보류 체결 순변동 {deferred_net_qty:+d}주 = {expected_qty}주 인데 "
-            f"브로커 잔고는 {int(balance.quantity)}주입니다. 설명되지 않는 체결/잔고 "
+            f"브로커 잔고는 {int(held_qty)}주입니다. 설명되지 않는 체결/잔고 "
             "변경이 있어 진행할 수 없습니다."
         )
 
@@ -1504,11 +1517,16 @@ def assert_reconciliation_current(
     그 주문들에 속할 때만 T/순투입/잔고 변화를 승인 실행의 정상 결과로 허용합니다.
     승인 계획에 속하지 않는 체결이 하나라도 있으면 기존처럼 실패합니다 (P1-B).
     """
+    held_qty = _held_quantity(balance)
+    if held_qty is None:
+        raise _tb().SymbolScopedError(
+            f"{symbol} 브로커 보유수량을 확인할 수 없어 진행할 수 없습니다."
+        )
     reconciled = update_T_from_history(
         symbol,
         deepcopy(state),
         order_history,
-        balance_qty=(balance.quantity if balance is not None else None),
+        balance_qty=held_qty,
     )
     holds = (
         reconciled.get("_pending_amount_odnos")
@@ -1535,6 +1553,12 @@ def assert_reconciliation_current(
             state.get("position_qty") is not None
             and reconciled.get("position_qty") is not None
             and reconciled.get("position_qty") != state.get("position_qty")
+        ),
+        # 재정산 경로가 position_qty 를 갱신하지 않는 경우(워터마크 없음 등)에도
+        # 저장된 보유수량과 브로커 보유수량을 직접 대조합니다.
+        (
+            state.get("position_qty") is not None
+            and int(state["position_qty"]) != int(held_qty)
         ),
     )
     if any(checks):
@@ -3237,7 +3261,8 @@ def _settle_positions(
             1 for o in order_history
             if int(float(o.get("ft_ccld_qty", "0") or 0)) > 0
         )
-        if history_filled == 0 and live_qty in (0, None):
+        # 확인된 0주만 첫 실행 근거입니다 — 미확인(None)은 0주가 아닙니다.
+        if history_filled == 0 and live_qty == 0:
             print(f"[초기 부트스트랩] {symbol} 첫 실행 → T=0 LIVE 허용")
         else:
             raise RuntimeError(

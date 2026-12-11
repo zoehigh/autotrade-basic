@@ -30,9 +30,13 @@ from broker.base import (
     PurchaseAmount,
     OrderResult,
     BrokerError,
+    BalanceResponseError,
     AuthError,
     OrderError,
     OrderNotAcceptedError,
+)
+from broker.balance_guard import (
+    require_rows, find_holding_row, build_balance, header_signal,
 )
 from broker.market_utils import (
     get_kst_now,
@@ -562,21 +566,19 @@ class TossBroker(Broker):
             data = self._request_with_rate_retry(
                 "GET", "/api/v1/holdings", token, params={"symbol": ticker}
             )
-            result = data.get("result", {})
-            items = result.get("items", [])
-
-            if not items:
+            # 공식 명세: result·items 는 필수이고, 보유 종목이 없으면 items 는 빈 배열입니다.
+            if not isinstance(data, dict) or not isinstance(data.get("result"), dict):
+                raise BalanceResponseError("토스 잔고 응답에 result 가 없거나 형식 오류입니다")
+            rows = require_rows(data["result"], ("items",), "토스")
+            if not rows:
                 return None
-
-            for item in items:
-                if item.get("symbol", "").upper() == ticker:
-                    qty = int(float(item.get("quantity", 0)))
-                    avg_price = float(item.get("averagePurchasePrice", 0))
-                    if qty <= 0:
-                        return None
-                    return Balance(quantity=qty, avg_price=avg_price)
-
-            return None
+            # 토스는 symbol 필터가 있고 티커가 정확히 오므로 부분 포함 행은 무시합니다.
+            row = find_holding_row(rows, ticker, ("symbol",), "토스", near_is_error=False)
+            if row is None:
+                return None
+            return build_balance(
+                row, ("quantity",), ("averagePurchasePrice",), "토스", zero_is_none=True
+            )
 
         except BrokerError:
             raise

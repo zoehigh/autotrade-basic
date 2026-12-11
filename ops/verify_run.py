@@ -3181,7 +3181,9 @@ def main():
     for sym, exch in (("TQQQ", "NAS"), ("SOXL", "AMS")):
         print(f"\n[{sym}]")
         st = load_state(sym)
+        # None 은 "보유 없음"(0주)입니다. 조회 실패는 예외로 전파되어 검증이 실패합니다.
         bal = broker.get_balance(sym, exch)
+        held_qty = 0 if bal is None else int(bal.quantity)
         rows = broker.get_order_history(sym, exch, days=5)
         live = [
             r for r in rows
@@ -3218,11 +3220,11 @@ def main():
             problem(f"{sym} 매수 가격 중복: {sorted(buys)}")
         else:
             ok(f"{sym} 매수 가격 중복 없음 ({len(buys)}건)")
-        if sells > bal.quantity:
-            problem(f"{sym} 매도 합계 {sells}주 > 보유 {bal.quantity}주")
+        if sells > held_qty:
+            problem(f"{sym} 매도 합계 {sells}주 > 보유 {held_qty}주")
         else:
-            ok(f"{sym} 매도 합계 {sells}주 ≤ 보유 {bal.quantity}주")
-        for msg in _verify_t_transitions(text, sym, rows, bal.quantity):
+            ok(f"{sym} 매도 합계 {sells}주 ≤ 보유 {held_qty}주")
+        for msg in _verify_t_transitions(text, sym, rows, held_qty):
             problem(msg)
         # "접수된 주문이 이력에 없습니다"는 **그 종목의** 성공 건수로 판정합니다.
         # 전체 합계를 쓰면 다른 종목이 성공했을 때 이 종목 누락을 놓칩니다.
@@ -3245,7 +3247,7 @@ def main():
             problem(f"{sym} 접수된 주문이 이력에 없습니다")
         print(
             f"    state: T={st.get('T')} net_invested=${st.get('net_invested')} "
-            f"({st.get('net_invested_status')}) 보유={bal.quantity}주 "
+            f"({st.get('net_invested_status')}) 보유={held_qty}주 "
             f"fence={'있음' if (st.get('pending_order_intent') or st.get('pending_order_batch')) else '없음'}"
         )
         if st.get("pending_order_intent") or st.get("pending_order_batch"):
