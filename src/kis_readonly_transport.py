@@ -47,6 +47,8 @@ class KISDemoReadOnlyClient:
     """One-shot KIS Demo transport; access token stays in memory and is never returned."""
 
     counts_budget_at_send = True
+    _max_budget = MAX_SENDS
+    _ack = TOKEN_ACK
 
     def __init__(
         self,
@@ -68,7 +70,7 @@ class KISDemoReadOnlyClient:
     ):
         if mode != "demo":
             raise ProbeError("KIS 모의 모드에서만 실행할 수 있습니다")
-        if approval != TOKEN_ACK:
+        if approval != self._ack:
             raise ProbeError("이번 실행에 대한 명시적 읽기 전용 승인 문구가 없습니다")
         if not str(app_key or "").strip() or not str(app_secret or "").strip():
             raise ProbeError("KIS 모의 앱 자격증명이 없습니다")
@@ -87,9 +89,9 @@ class KISDemoReadOnlyClient:
             raise ProbeError("응답 크기 예산은 1~65536 바이트여야 합니다")
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 0 < timeout <= DEFAULT_TIMEOUT_SECONDS:
             raise ProbeError("요청 시간 제한은 0 초과 15 초 이하여야 합니다")
-        budget = budget or RequestBudget(MAX_SENDS)
-        if not isinstance(budget, RequestBudget) or not 1 <= budget.max_sends <= MAX_SENDS:
-            raise ProbeError("총 요청 예산은 1~7 회여야 합니다")
+        budget = budget or RequestBudget(self._max_budget)
+        if not isinstance(budget, RequestBudget) or not 1 <= budget.max_sends <= self._max_budget:
+            raise ProbeError(f"총 요청 예산은 1~{self._max_budget} 회여야 합니다")
 
         self.account_no = str(account_no)
         self.acnt_prdt_cd = str(acnt_prdt_cd)
@@ -174,7 +176,7 @@ class KISDemoReadOnlyClient:
         except Exception:
             raise ProbeError("요청 생성 실패 — 민감정보 보호를 위해 세부내용은 숨깁니다") from None
         self._guard_prepared(prepared)
-        self.budget.consume()  # one counter immediately before every actual Session.send
+        self.budget.consume(method)  # one counter immediately before every actual Session.send
         now = time.monotonic()
         if self._last_send_at is not None:
             remaining = MIN_SEND_INTERVAL_SECONDS - (now - self._last_send_at)

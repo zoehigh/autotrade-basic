@@ -45,7 +45,7 @@ class RequestBudget:
         self.max_sends = max_sends
         self.used = used
 
-    def consume(self):
+    def consume(self, method=None):
         if self.used >= self.max_sends:
             raise ProbeError("요청 예산을 모두 사용했습니다 — 더 전송하지 않습니다")
         self.used += 1
