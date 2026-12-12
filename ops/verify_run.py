@@ -24,6 +24,7 @@ os.chdir(APP_DIR)
 
 from broker.meritz.adapter import MeritzBroker  # noqa: E402
 from state import load_state  # noqa: E402
+from state_path import require_state_file  # noqa: E402
 import account_namespace  # noqa: E402
 
 KST = ZoneInfo("Asia/Seoul")
@@ -2950,6 +2951,8 @@ def write_final_snapshot(
     DRY 처럼 저장하지 않는 모드에서는 파일이 이전 상태일 수 있으므로,
     스냅샷에 trade_mode 를 남겨 검증기가 최종값 대조 여부를 판단합니다.
     """
+    # STATE_FILE 을 지정했는데 다른 파일의 스냅샷을 남기면 검증이 엉뚱한 state 를 봅니다.
+    require_state_file(state_file)
     raw_states = {}
     state_path = Path(state_file)
     if state_path.exists():
