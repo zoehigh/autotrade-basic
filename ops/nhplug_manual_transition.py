@@ -10,6 +10,7 @@
 
 필요한 환경변수: ACCOUNT_FINGERPRINT_SECRET, NHPLUG_ACCT_NO. epoch 는 --epoch 로 명시합니다.
 .env 를 읽지 않으며 config/pipeline/broker 를 import 하지 않습니다. 계좌번호·비밀값은 출력하지 않습니다.
+install 은 STATE_FILE(환경변수 또는 .env 의 이 항목만)이 지정돼 있으면 --target 이 같은 파일인지 확인합니다.
 절차: docs/nhplug-demo-account-rotation.md §3
 """
 import argparse
@@ -20,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import nhplug_manual_state as ms  # noqa: E402
+from state_path import StatePathError, require_state_file  # noqa: E402
 
 
 def _parser():
@@ -88,6 +90,8 @@ def run(argv, env):
     elif args.cmd == "ack-text":
         print(ms.install_ack_text(guard, args.expected_sha256))
     elif args.cmd == "install":
+        # STATE_FILE 을 지정한 환경에서는 봇이 읽는 파일에만 설치합니다.
+        require_state_file(args.target, env)
         sha = ms.install_initial_state(
             args.source, args.target, symbols=symbols, guard=guard,
             expected_sha256=args.expected_sha256, ack=args.ack,
@@ -104,6 +108,9 @@ def main(argv=None, env=None):
     try:
         return run(list(sys.argv[1:] if argv is None else argv), os.environ if env is None else env)
     except ms.ManualStateError as error:
+        print(f"[NHPlug 수동 초기화][실패] {error}")
+        return 1
+    except StatePathError as error:
         print(f"[NHPlug 수동 초기화][실패] {error}")
         return 1
 

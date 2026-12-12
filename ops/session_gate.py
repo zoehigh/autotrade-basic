@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from state_path import resolve_state_file  # noqa: E402
 from broker.market_utils import (  # noqa: E402
     pre_market_wait_seconds,
     us_order_window,
@@ -177,6 +178,7 @@ def evaluate(now_utc=None, state_path=".state.json", symbols="", broker="", brok
 def main():
     try:
         result = evaluate(
+            state_path=resolve_state_file(".state.json"),
             symbols=os.getenv("SYMBOLS", ""),
             broker=os.getenv("BROKER", ""),
             broker_mode=os.getenv("BROKER_MODE", ""),

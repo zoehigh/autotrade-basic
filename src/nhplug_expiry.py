@@ -58,6 +58,8 @@ import os
 import re
 from datetime import date, datetime, timedelta, timezone
 
+from state_path import StatePathError
+
 SIGNUP_DATE_ENV = "NHPLUG_SIGNUP_DATE"
 BOOKKEEPING_PATH_ENV = "NHPLUG_EXPIRY_BOOKKEEPING_PATH"
 DEFAULT_BOOKKEEPING_FILENAME = ".nhplug_expiry.json"
@@ -126,6 +128,8 @@ def _default_bookkeeping_path() -> str:
         import state as state_module
 
         state_file = str(getattr(state_module, "_STATE_FILE", "") or "")
+    except StatePathError:
+        raise  # 잘못된 STATE_FILE 은 프로젝트 루트로 대체하지 않습니다
     except Exception:  # pragma: no cover - state 로드 실패 시 프로젝트 루트 fallback
         state_file = ""
     if state_file:
