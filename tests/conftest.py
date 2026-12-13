@@ -20,6 +20,8 @@ import pytest
 
 # .env 로드 — 자격증명 skip 판단 전에 환경변수를 읽어야 합니다.
 load_dotenv()
+# 바깥 환경의 STATE_FILE 이 테스트(와 하위 프로세스)를 실제 state 파일로 보내지 않게 합니다.
+os.environ.pop("STATE_FILE", None)
 # Tests use a synthetic epoch; production KIS Demo must provide an explicit environment epoch.
 os.environ.setdefault("KIS_STATE_EPOCH", "1")
 
@@ -133,6 +135,7 @@ _REPO_STATE_DIGEST_AT_START = _repo_state_digest()
 def _isolate_state_file(monkeypatch, tmp_path):
     import state as _state_module
 
+    monkeypatch.delenv("STATE_FILE", raising=False)
     monkeypatch.setattr(_state_module, "_STATE_FILE", str(tmp_path / ".state.json"))
 
 

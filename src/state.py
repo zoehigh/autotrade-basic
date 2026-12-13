@@ -19,10 +19,14 @@ from log_mask import _LOG_SALT, log_salt_hex, mask_odno  # noqa: F401
 # 환경변수/Environment 분리만으로는 캐시·state 채택을 막을 수 없어 state 레코드에도
 # 계좌 가드를 기록합니다 (자세한 배경은 account_namespace 모듈 docstring 참고).
 import account_namespace
+import state_path
 import state_policy
 
-# 상태 파일 위치: 프로젝트 루트의 .state.json
-_STATE_FILE = os.path.join(os.path.dirname(__file__), "..", ".state.json")
+# 상태 파일 위치: 프로젝트 루트의 .state.json (`STATE_FILE` 절대경로로 변경 가능)
+# 잘못된 `STATE_FILE` 은 import 에서 중단됩니다 — 브로커를 호출하기 전입니다.
+_STATE_FILE = state_path.resolve_state_file(
+    os.path.join(os.path.dirname(__file__), "..", ".state.json")
+)
 
 
 def _namespace_context():
