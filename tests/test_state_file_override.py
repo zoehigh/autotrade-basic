@@ -1,6 +1,7 @@
 """`STATE_FILE` override — 미지정 시 동작 보존, 잘못된 값 Fail-Closed, 계좌별 격리."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -81,31 +82,48 @@ def test_error_message_does_not_echo_path(no_dotenv):
     assert "secret-alias" not in str(error.value)
 
 
-def test_dotenv_value_is_used_and_environment_wins(tmp_path):
-    from_file = _account_file(tmp_path, "from_file")
-    from_env = _account_file(tmp_path, "from_env")
-    (tmp_path / ".env").write_text(f"STATE_FILE={from_file}\n", encoding="utf-8")
-    src = tmp_path / "src"
-    src.mkdir()
-    assert state_path.resolve_state_file("d", {}, str(src)) == from_file
-    assert state_path.resolve_state_file("d", {"STATE_FILE": from_env}, str(src)) == from_env
-
-
-@pytest.mark.parametrize("line", ["STATE_FILE", "STATE_FILE=", "STATE_FILE=${STATE_ROOT}/s.json"])
-def test_dotenv_bare_or_interpolated_value_fails_closed(tmp_path, monkeypatch, line):
-    monkeypatch.setenv("STATE_ROOT", str(tmp_path))
-    (tmp_path / ".env").write_text(f"STATE_ROOT={tmp_path}\n{line}\n", encoding="utf-8")
+@pytest.mark.parametrize("line", [
+    "STATE_FILE={p}", "  export STATE_FILE = {p}", "'STATE_FILE'={p}", "STATE_FILE",
+    "STATE_FILE=", "STATE_FILE # memo", "STATE_FILE=${{ACCOUNT}}{p}",
+])
+@pytest.mark.parametrize("from_environ", [False, True])
+def test_dotenv_declaration_is_refused(tmp_path, line, from_environ):
+    # 다른 이유로 거부되지 않도록 그 자체로는 유효한 경로를 씁니다.
+    target = _account_file(tmp_path, "a")
+    (tmp_path / ".env").write_text(f"OTHER=1\r\n{line.format(p=target)}\n", encoding="utf-8")
+    environ = {"STATE_FILE": target} if from_environ else {}
     with pytest.raises(StatePathError):
-        state_path.resolve_state_file("default", {}, str(tmp_path))
+        state_path.resolve_state_file("default", environ, str(tmp_path))
 
 
-def test_dotenv_without_library_fails_closed(tmp_path, monkeypatch):
-    (tmp_path / ".env").write_text("export STATE_FILE=/x/.state.json\n", encoding="utf-8")
-    monkeypatch.setitem(sys.modules, "dotenv", None)
-    with pytest.raises(StatePathError):
-        state_path.state_file_override({}, str(tmp_path))
-    (tmp_path / ".env").write_text("OTHER=1\n", encoding="utf-8")
-    assert state_path.state_file_override({}, str(tmp_path)) is None
+def test_dotenv_without_declaration_is_ignored(tmp_path):
+    (tmp_path / ".env").write_text(
+        "# STATE_FILE=/x\nSTATE_FILE_OLD=/x\nA=STATE_FILE\n", encoding="utf-8"
+    )
+    assert state_path.resolve_state_file("default", {}, str(tmp_path)) == "default"
+
+
+@pytest.mark.parametrize("modules", ["config, state", "state"])
+def test_dotenv_interpolation_cannot_bypass_via_config_import(tmp_path, modules):
+    """봇의 실제 순서(config 의 load_dotenv → state)에서도 `.env` 값이 채택되지 않습니다."""
+    shutil.copytree(ROOT / "src", tmp_path / "src", ignore=shutil.ignore_patterns("__pycache__", ".env"))
+    (tmp_path / "states").mkdir()
+    # 미정의 변수가 빈 문자열이 되면 모든 계좌가 states/.state.json 을 공유합니다.
+    (tmp_path / ".env").write_text(
+        "TQQQ_SEED=1000\nSOXL_SEED=1000\n"
+        f"STATE_FILE={tmp_path}/states/${{ACCOUNT}}/.state.json\n", encoding="utf-8"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", f"import {modules}"],
+        env={
+            "PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(tmp_path / "src"),
+            # config import 가 epoch 요구 등 다른 이유로 먼저 끝나지 않는 브로커로 고정합니다.
+            "BROKER": "ls", "BROKER_MODE": "real",
+        },
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode != 0
+    assert "StatePathError" in result.stderr
 
 
 def _import_state(extra_env):

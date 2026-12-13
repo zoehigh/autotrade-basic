@@ -4,14 +4,22 @@
 값이면 기본 경로로 대체하지 않고 예외를 올립니다 (Fail-Closed) — 대체하면 다른 계좌의
 state 를 읽고 쓰게 됩니다. 빈 문자열도 "지정" 입니다 (런처의 미정의 변수 확장 사고 방지).
 
-우선순위는 `load_dotenv()` 와 같습니다: 프로세스 환경변수 → `.env` → 기본값.
+**프로세스 환경변수로만** 지정합니다. `.env` 에 `STATE_FILE` 항목이 있으면 중단합니다:
+봇은 `config` 의 `load_dotenv()` 가 치환한 값을 환경변수로 받지만 세션 게이트·수동 설치
+도구는 받지 않아, 같은 설정이 서로 다른 파일을 가리키게 됩니다.
 
 수동 설치 도구는 의존성을 설치하지 않은 시스템 python3 로도 실행되므로 이 모듈은
 표준 라이브러리만으로 import 되어야 합니다.
 """
 import os
+import re
 
 STATE_FILE_ENV = "STATE_FILE"
+
+# python-dotenv 가 STATE_FILE 키로 읽는 줄 (export·작은따옴표 키·값 없는 선언 포함).
+_DOTENV_DECLARATION = re.compile(
+    r"^[^\S\n]*(?:export[^\S\n]+)?(?:'STATE_FILE'|STATE_FILE)[^\S\n]*(?:=|#|$)", re.M
+)
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -33,35 +41,16 @@ def _find_dotenv(start_dir):
         current = parent
 
 
-def _dotenv_value(start_dir):
+def _reject_dotenv_declaration(start_dir):
+    """`load_dotenv()` 가 읽을 `.env` 에 `STATE_FILE` 선언이 있으면 거부합니다 (값은 해석하지 않음)."""
     path = _find_dotenv(start_dir)
     if path is None:
-        return None
-    try:
-        from dotenv import dotenv_values
-    except ImportError:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                key = line.strip().removeprefix("export ").split("=", 1)[0].strip()
-                if key == STATE_FILE_ENV:
-                    raise StatePathError(
-                        f".env 에 {STATE_FILE_ENV} 가 있지만 python-dotenv 가 없어 해석할 수 없습니다 "
-                        "— 환경변수로 지정하세요"
-                    )
-        return None
-    # 치환하지 않고 읽습니다 — `dotenv_values()` 의 치환 우선순위(파일 > 환경)는
-    # `load_dotenv()`(환경 > 파일)와 달라 봇과 다른 경로가 나올 수 있습니다.
-    values = dotenv_values(path, interpolate=False)
-    if STATE_FILE_ENV not in values:
-        return None
-    value = values[STATE_FILE_ENV]
-    if value is None:
-        raise StatePathError(f".env 의 {STATE_FILE_ENV} 에 값이 없습니다")
-    if "${" in value:
-        raise StatePathError(
-            f".env 의 {STATE_FILE_ENV} 에는 변수 치환을 쓸 수 없습니다 — 절대경로를 그대로 적으세요"
-        )
-    return value
+        return
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        if _DOTENV_DECLARATION.search(f.read()):
+            raise StatePathError(
+                f".env 에는 {STATE_FILE_ENV} 를 적을 수 없습니다 — 프로세스 환경변수로만 지정하세요"
+            )
 
 
 def _validate(value):
@@ -93,9 +82,8 @@ def _validate(value):
 def state_file_override(environ=None, dotenv_dir=_SRC_DIR):
     """검증한 `STATE_FILE` 값을 돌려줍니다. 지정하지 않았으면 None."""
     environ = os.environ if environ is None else environ
+    _reject_dotenv_declaration(dotenv_dir)
     value = environ.get(STATE_FILE_ENV)
-    if value is None:
-        value = _dotenv_value(dotenv_dir)
     if value is None:
         return None
     return _validate(value)

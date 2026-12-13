@@ -10,7 +10,7 @@
 
 필요한 환경변수: ACCOUNT_FINGERPRINT_SECRET, KIWOOM_ACCOUNT_BINDING(또는 BROKER_ACCOUNT_BINDING).
 epoch 는 --epoch 로 명시합니다. .env 를 읽지 않으며 config/broker 를 import 하지 않습니다.
-install 은 STATE_FILE(환경변수 또는 .env 의 이 항목만)이 지정돼 있으면 --target 이 같은 파일인지 확인합니다.
+install 은 STATE_FILE(환경변수)이 지정돼 있으면 --target 이 같은 파일인지 확인합니다 (.env 의 STATE_FILE 선언은 거부).
 절차: docs/kiwoom-demo-manual-transition.md
 """
 import argparse
