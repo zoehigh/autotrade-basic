@@ -11,6 +11,7 @@
   - uv 의 Actions 캐시 사용 중지 (저장소 캐시 용량에 영향을 주지 않도록)
   - 봇 실행 스텝의 `uv` 를 가짜(ops/mock_actions/bin/uv)로 교체, `trading_bot.py` 는 실행 불가
   - artifact 이름에 시나리오 접미사, 암호는 비밀이 아닌 고정 Mock 값
+  - KIS Demo epoch 검증·가드 계산 단계에만 비밀이 아닌 합성 epoch/지문 키/계좌번호
 치환 대상이 원본 워크플로에서 사라지면 생성이 실패합니다.
 """
 import argparse
@@ -42,6 +43,16 @@ CACHE_PREPARE_STEP = {
     "run": f"mkdir -p .mock-cache\ncp -f .state.json {CACHE_PATH}\n",
 }
 MOCK_PASSPHRASE = "mock-passphrase-not-a-secret"
+# KIS Demo 의 epoch 검증·가드 계산 단계는 값이 비면 봇 실행 전에 중단합니다. 운영 값을 참조하지 않고
+# **비밀이 아닌 합성 값**을 이 두 단계에만 넣습니다 (가드 계산은 오프라인, API 호출 없음).
+KIS_SYNTHETIC_ENV = {
+    "KIS Demo state epoch 검증": {"KIS_STATE_EPOCH": "1"},
+    "KIS Demo 신뢰 기대 가드 계산": {
+        "KIS_STATE_EPOCH": "1",
+        "ACCOUNT_FINGERPRINT_SECRET": "mock-fingerprint-not-a-secret",
+        "KIS_ACCOUNT_NO": "00000000",
+    },
+}
 CACHE_KEY = "mock-skip-${{ inputs.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}"
 ARTIFACT = "mock-evidence-${{ github.run_id }}-${{ inputs.scenario }}"
 BOT_STEP = "자동매매 봇 실행"
@@ -117,6 +128,12 @@ def build_run_workflow(base):
     bot = _step(steps, BOT_STEP)
     bot["run"] = BOT_PRELUDE + bot["run"]
     bot["env"]["MOCK_SCENARIO"] = "${{ inputs.scenario }}"
+    for name, synthetic in KIS_SYNTHETIC_ENV.items():
+        env = _step(steps, name)["env"]
+        missing = sorted(set(synthetic) - set(env))
+        if missing:
+            raise ValueError(f"trade_base.yml '{name}' 스텝의 env 가 바뀌었습니다: {missing}")
+        env.update(synthetic)
     for name in ("정산 근거 암호화",):
         _step(steps, name)["env"]["PASSPHRASE"] = MOCK_PASSPHRASE
     _step(steps, "정산 근거 업로드 (암호화본만)")["with"]["name"] = ARTIFACT

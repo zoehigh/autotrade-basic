@@ -9,6 +9,8 @@
 - 봇 실행 스텝은 가짜 `uv` 만 사용하고 `trading_bot.py` 는 실행 불가 파일로 덮어씀 → 브로커·텔레그램 호출 없음
 - state 캐시는 키(`mock-skip-…`)와 저장 경로(`.mock-cache/…`) 모두 Mock 전용, restore-keys 없음.
   uv 의 Actions 캐시는 끔. 캐시는 브랜치 범위라 main 실행이 복원할 수 없음
+- KIS Demo epoch 검증·가드 계산 단계에만 비밀이 아닌 합성 값(epoch `1`, 가짜 지문 키, 계좌번호
+  `00000000`)을 넣음. 다른 브로커의 epoch/가드 단계는 값이 없어 Mock 시나리오로 쓸 수 없음
 - concurrency 그룹이 운영과 분리, matrix 병렬 4개 제한, 생성 파일은 main/PR 에 커밋하지 않음
 
 ## 실행 (승인 필요)
