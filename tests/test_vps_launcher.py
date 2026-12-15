@@ -308,6 +308,37 @@ if os.environ.get("RUN_PHASE") == "SETTLE":
     assert result["exit_code"] == 0
 
 
+def _evidence_hook(mode, committed, symbols=("TQQQ", "SOXL")):
+    return f"""
+if os.environ.get("RUN_PHASE") in ("", "SETTLE"):
+    work = os.getcwd()
+    sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'src')!r}, {str(ROOT / 'tests')!r}]
+    from test_verify_final_snapshot_seed_and_selection import SEED, _evidence
+    os.chdir(work)
+    from nhplug_manual_state import expected_guard
+    guard = expected_guard(dict(os.environ), "3")
+    for symbol in {symbols!r}:
+        evidence = _evidence(symbol=symbol, run_id=os.environ["RUN_ID"], broker="nhplug",
+            broker_mode="demo", code_version=os.environ["CODE_VERSION"], account_guard=guard,
+            mode={mode!r}, committed={committed!r})
+        with open("settlement-" + symbol + "-20261215T000000Z.json", "w") as handle:
+            json.dump(evidence, handle)
+"""
+
+
+def test_normal_dry_preview_exits_zero_when_evidence_is_consistent(site):
+    result = site.launch(hook=_evidence_hook("DRY", False))
+    log = (Path(result["run_dir"]) / "verify.log").read_text()
+    assert result["outcome"] == "COMPLETED" and result["verify"] == "passed", log
+    assert result["exit_code"] == 0 and result["snapshot_ok"]
+
+
+@pytest.mark.parametrize("symbols", [(), ("TQQQ",)])
+def test_dry_with_missing_evidence_is_not_a_success(site, symbols):
+    result = site.launch(hook=_evidence_hook("DRY", False, symbols))
+    assert result["verify"] == "failed" and result["exit_code"] == 1
+
+
 def test_previous_run_evidence_survives_the_next_run(site):
     hook = 'open("odno-map-" + os.environ["RUN_ID"] + ".jsonl", "w").write("{}")\n'
     first = site.launch(hook=hook)
