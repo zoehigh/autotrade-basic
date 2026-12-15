@@ -188,6 +188,50 @@ def test_cli_writes_files_outside_repository_workflows(tmp_path):
     assert not committed & set(GENERATED), "생성 파일은 커밋하지 않습니다"
 
 
+# ── 봇 실행 전 KIS Demo 단계 (합성 값) ──────────────────────────
+
+
+def test_every_kis_step_with_secrets_gets_synthetic_values():
+    """trade_base 에 KIS 단계가 새로 생기면 Mock 이 조용히 깨지지 않게 여기서 알립니다."""
+    steps = BASE["jobs"]["run-trade"]["steps"]
+    bot_index = next(i for i, s in enumerate(steps) if s.get("name") == build.BOT_STEP)
+    needs = {
+        s["name"]
+        for s in steps[:bot_index]
+        if "inputs.broker == 'kis'" in str(s.get("if", ""))
+        and re.search(r"\b(?:secrets|vars)\.", str(s.get("env", "")))
+    }
+    assert needs == set(build.KIS_SYNTHETIC_ENV)
+
+
+def test_kis_pre_bot_steps_pass_with_synthetic_values(tmp_path):
+    (tmp_path / "ops").symlink_to(_repo_root / "ops")
+    out = tmp_path / "out"
+    out.write_text("")
+    for name, synthetic in build.KIS_SYNTHETIC_ENV.items():
+        env = _step(name)["env"]
+        assert env == synthetic, "합성 값 외의 env 가 남아 있습니다"
+        result = subprocess.run(
+            ["bash", "-e", "-c", _step(name)["run"]],
+            env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(out), **env},
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+    outputs = out.read_text()
+    assert "namespace=" in outputs and "account_fingerprint=" in outputs
+
+
+def test_build_fails_when_kis_step_env_changes(tmp_path):
+    base = copy.deepcopy(BASE)
+    name = "KIS Demo state epoch 검증"
+    next(s for s in base["jobs"]["run-trade"]["steps"] if s.get("name") == name)["env"] = {}
+    path = tmp_path / "trade_base.yml"
+    base["on"] = base.pop(True)
+    path.write_text(yaml.safe_dump(base, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="env"):
+        build.build(base_path=path)
+
+
 # ── 시나리오 기대값 ↔ 로컬 동작 ──────────────────────────────────
 
 LOCAL = [name for name in scenarios.SCENARIOS if name != "step-timeout"]
