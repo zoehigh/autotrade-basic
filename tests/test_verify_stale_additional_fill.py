@@ -19,9 +19,9 @@ import pipeline  # noqa: E402
 WATERMARK = "2026-12-14T19:10:00+00:00"
 
 
-def _row(odno, qty, amount, dt=WATERMARK, side="매수"):
+def _row(odno, qty, amount, dt=WATERMARK, side="매수", ord_dt=None):
     return {
-        "odno": odno, "ord_datetime_utc": dt, "ft_ccld_qty": str(qty),
+        "odno": odno, "ord_datetime_utc": dt, "ord_dt": ord_dt or dt[:10].replace("-", ""), "ft_ccld_qty": str(qty),
         "ft_ccld_amt3": str(amount), "sll_buy_dvsn_cd_name": side, "ft_ord_qty": str(qty),
     }
 
@@ -30,7 +30,7 @@ def _meta(qty, amount, **extra):
     meta = {
         "side": "BUY", "total_qty": 5, "t_target": 0.0, "is_additional": True,
         "processed_filled_qty": qty, "processed_filled_amount": amount,
-        "fill_marker_version": 1,
+        "fill_marker_version": 1, "submitted_session": "2026-12-14",
     }
     meta.update(extra)
     return meta
@@ -68,6 +68,23 @@ def test_everything_else_stays_new(meta, reason):
     assert "200" in pipeline._history_new_fill_odnos(state, [STALE]), reason
 
 
+@pytest.mark.parametrize("override, reason", [
+    ({"submitted_session": ""}, "제출 세션 누락(레거시 메타)"),
+    ({"submitted_session": "garbage"}, "제출 세션 형식 이상"),
+    ({"submitted_session": "2026-12-15"}, "제출 세션이 행과 다름"),
+])
+def test_session_must_be_explicit_and_equal(override, reason):
+    state = _state(**{"200": _meta(3, 30.0, **override)})
+    assert "200" in pipeline._history_new_fill_odnos(state, [STALE]), reason
+
+
+def test_reused_odno_on_another_day_with_smaller_fill_is_new():
+    """번호가 재사용돼 다음 날 같은 번호로 더 작은 체결이 오면 이전 반영분으로 가리면 안 됩니다."""
+    other_day = _row("200", 1, 10.0, dt="2026-12-15T19:10:00+00:00")
+    new = pipeline._history_new_fill_odnos(_state(**{"200": _meta(3, 30.0)}), [other_day])
+    assert "200" in new
+
+
 def test_missing_amount_marker_stays_new():
     meta = _meta(3, 30.0)
     del meta["processed_filled_amount"]
@@ -99,42 +116,55 @@ def test_other_row_of_same_odno_does_not_hide_a_new_fill():
     assert "200" in new
 
 
-# ── assert_reconciliation_current 수준 ──────────────────────────
+# ── 실제 assert_reconciliation_current 호출 ─────────────────────
+
+import trading_bot  # noqa: E402
+from broker.base import Balance  # noqa: E402
 
 
-def _full_state(extra_meta=None):
-    metas = {
-        # 전 세션 추가매수: 이미 반영됨, odno 가 워터마크 odno 보다 큼
-        "200": {**_meta(3, 30.0), "submitted_session": "2026-12-14"},
-        # 오늘 승인 계획의 정상매수
-        "300": {
-            "side": "BUY", "total_qty": 4, "t_target": 0.5, "is_additional": False,
-            "processed_filled_qty": 0, "processed_filled_amount": 0.0, "fill_marker_version": 1,
-            "plan_id": "P1", "plan_order_index": 1, "submitted_session": "2026-12-15",
-        },
-    }
-    metas.update(extra_meta or {})
+def _full_state():
     return {
         "T": 2.0, "net_invested": 510.36, "last_updated": WATERMARK, "last_processed_ordno": "100",
-        "position_qty": None, "orders_meta": metas, "state_version": "v2",
+        "cycle_start_date": "2026-12-01", "effective_seed": 5000.0, "net_invested_status": "valid",
+        "state_version": "v2", "position_qty": 5,
+        "orders_meta": {
+            # 전 세션 추가매수: 반영 완료, odno 가 워터마크 odno 보다 큼
+            "200": _meta(3, 30.0),
+            # 오늘 승인 계획의 정상매수 (등록 직후, 미반영)
+            "300": {
+                "side": "BUY", "total_qty": 4, "t_target": 0.5, "is_additional": False,
+                "processed_filled_qty": 0, "processed_filled_amount": 0.0, "fill_marker_version": 1,
+                "plan_id": "P1", "plan_order_index": 1, "submitted_session": "2026-12-15",
+            },
+        },
     }
 
 
-def _history(include_manual=False):
-    rows = [STALE, _row("300", 4, 40.0, dt="2026-12-15T19:10:00+00:00")]
-    if include_manual:
-        rows.append(_row("999", 2, 20.0, dt="2026-12-15T19:10:00+00:00"))
-    return rows
+TODAY = "2026-12-15T19:10:00+00:00"
 
 
-def test_verify_passes_when_only_todays_plan_order_and_applied_fill_exist():
-    state = _full_state()
-    # 워터마크 이전 상태에서 오늘 체결이 반영될 뿐, 전 세션 체결은 이미 반영됨
-    allowed = {"300"}
-    new = pipeline._history_new_fill_odnos(state, _history())
-    assert new - allowed == set()
+def _check(rows, held=9, allowed=("300",)):
+    pipeline.assert_reconciliation_current(
+        "SOXL", _full_state(), rows, Balance(quantity=held, avg_price=10.0),
+        allowed_fill_odnos=set(allowed),
+    )
 
 
-def test_verify_still_flags_unregistered_fill_next_to_applied_one():
-    state = _full_state()
-    assert pipeline._history_new_fill_odnos(state, _history(include_manual=True)) - {"300"} == {"999"}
+def test_real_check_passes_for_applied_stale_fill_plus_todays_plan_fill():
+    _check([STALE, _row("300", 4, 40.0, dt=TODAY)])
+
+
+def test_real_check_still_rejects_unregistered_fill():
+    with pytest.raises(trading_bot.SymbolScopedError):
+        _check([STALE, _row("300", 4, 40.0, dt=TODAY), _row("999", 2, 20.0, dt=TODAY)], held=11)
+
+
+def test_real_check_rejects_stale_fill_that_grew():
+    grown = _row("200", 5, 50.0)  # 반영분(3주·$30)보다 커짐 = 추가 부분체결
+    with pytest.raises(trading_bot.SymbolScopedError):
+        _check([grown, _row("300", 4, 40.0, dt=TODAY)])
+
+
+def test_real_check_rejects_stale_fill_with_unconfirmed_amount():
+    with pytest.raises(trading_bot.SymbolScopedError):
+        _check([_row("200", 3, 0), _row("300", 4, 40.0, dt=TODAY)])

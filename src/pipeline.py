@@ -37,7 +37,7 @@ from state import (
     _has_unconfirmed_amount_fills,
     _history_row_for_meta,
     _index_history_by_odno,
-    _meta_for_row,
+    _submitted_us_session_date,
     _order_us_session_date,
     _parse_processed_qty_marker,
     canonical_state_hash,
@@ -1184,13 +1184,20 @@ def _fill_already_applied(state, odno, row):
 
     추가매수처럼 T 를 바꾸지 않는 체결은 `last_processed_ordno` 를 올리지 못해(정상매수 odno
     로 덮임) 다음 실행에도 워터마크 위에 남습니다. 아래를 모두 만족할 때만 "반영됨"입니다.
-      - 등록 주문이고(제출일이 맞는 행) 리버스 주문이 아님 (리버스는 별도 정산)
+      - 등록 주문이고 제출 세션이 행의 세션과 명시적으로 같으며 리버스 주문이 아님
+        (리버스는 별도 정산)
       - 수량 마커가 유효하고(엄격 판정) 체결수량이 그 이하
       - 금액 마커가 명시된 유한 수이고, 체결금액이 **확정**이며 반영금액을 넘지 않음
     마커 누락·이상, 금액 미확정, 추가 체결·정정은 모두 "새 체결"로 남깁니다.
     """
-    meta = _meta_for_row(state, odno, row)
+    meta = (state.get("orders_meta") or {}).get(str(odno))
     if not isinstance(meta, dict) or meta.get("reverse_action"):
+        return False
+    # 같은 번호의 다른 날짜 행(주문번호 재사용)을 반영된 체결로 오인하지 않도록, 등록 메타의
+    # 제출 세션과 행의 세션이 **둘 다 명시되고 같을 때만** 인정합니다 (브로커 무관, 불명=새 체결).
+    submitted = _submitted_us_session_date("", meta.get("submitted_session", ""))
+    row_session = _order_us_session_date(row)
+    if submitted is None or row_session is None or submitted != row_session:
         return False
     valid, processed_qty = _parse_processed_qty_marker(meta)
     if not valid:
