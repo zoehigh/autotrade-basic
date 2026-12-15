@@ -1,0 +1,15 @@
+# VPS 런처 계좌 설정 (비밀값을 넣지 않습니다). 알 수 없는 항목이 있으면 시작하지 않습니다.
+# 비밀값(NHPLUG_APP_KEY, NHPLUG_APP_SECRET, NHPLUG_ACCT_NO, ACCOUNT_FINGERPRINT_SECRET,
+# TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)은 systemd EnvironmentFile 로만 전달합니다.
+BROKER=nhplug
+BROKER_MODE=demo
+# 지금은 DRY 만 실행됩니다. LIVE 는 실행 게이트 구현 전까지 거부합니다.
+TRADE_MODE=DRY
+NHPLUG_STATE_EPOCH=
+ACCOUNT_DIR=/절대경로/accounts/계좌별칭
+LOCK_DIR=/절대경로/autotrade-locks
+# release/REVISION 과 같아야 합니다 (실행 버전 고정).
+RELEASE_REVISION=
+SYMBOLS=TQQQ:NAS,SOXL:AMS
+TQQQ_SEED=
+SOXL_SEED=
