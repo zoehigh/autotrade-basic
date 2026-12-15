@@ -37,6 +37,7 @@ from state import (
     _has_unconfirmed_amount_fills,
     _history_row_for_meta,
     _index_history_by_odno,
+    _meta_for_row,
     _order_us_session_date,
     _parse_processed_qty_marker,
     canonical_state_hash,
@@ -1178,6 +1179,40 @@ def _mark_evidence_committed(path, evidence, committed, failure_reason=""):
     return path
 
 
+def _fill_already_applied(state, odno, row):
+    """워터마크 위에 보이는 체결이 **이미 정산에 반영된** 등록 주문의 것인지 판정합니다.
+
+    추가매수처럼 T 를 바꾸지 않는 체결은 `last_processed_ordno` 를 올리지 못해(정상매수 odno
+    로 덮임) 다음 실행에도 워터마크 위에 남습니다. 아래를 모두 만족할 때만 "반영됨"입니다.
+      - 등록 주문이고(제출일이 맞는 행) 리버스 주문이 아님 (리버스는 별도 정산)
+      - 수량 마커가 유효하고(엄격 판정) 체결수량이 그 이하
+      - 금액 마커가 명시된 유한 수이고, 체결금액이 **확정**이며 반영금액을 넘지 않음
+    마커 누락·이상, 금액 미확정, 추가 체결·정정은 모두 "새 체결"로 남깁니다.
+    """
+    meta = _meta_for_row(state, odno, row)
+    if not isinstance(meta, dict) or meta.get("reverse_action"):
+        return False
+    valid, processed_qty = _parse_processed_qty_marker(meta)
+    if not valid:
+        return False
+    raw_amount = meta.get("processed_filled_amount")
+    if raw_amount is None or isinstance(raw_amount, bool):
+        return False
+    try:
+        processed_amount = float(raw_amount)
+        filled_qty = int(float(row.get("ft_ccld_qty", "0") or 0))
+        filled_amount = float(row.get("ft_ccld_amt3", "0") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(processed_amount) and math.isfinite(filled_amount)):
+        return False
+    if filled_qty <= 0 or filled_qty > processed_qty:
+        return False
+    if filled_amount <= 0:  # 금액 미확정은 반영 여부를 증명할 수 없음
+        return False
+    return filled_amount <= processed_amount + 0.005
+
+
 def _history_new_fill_odnos(state, order_history):
     """state 워터마크 이후 새로 반영될 체결의 odno 집합을 계산합니다.
 
@@ -1212,7 +1247,10 @@ def _history_new_fill_odnos(state, order_history):
                     newer = bool(odno and odno > last_ordno)
                 if not newer:
                     continue
-        odnos.add(str(row.get("odno") or ""))
+        odno_text = str(row.get("odno") or "")
+        if odno_text and _fill_already_applied(state, odno_text, row):
+            continue
+        odnos.add(odno_text)
 
     # 워터마크 이전 등록 주문의 지연 체결(부분체결 증가)도 "새 체결" 입니다.
     # 정산과 같은 조회표를 써야 합니다 (KIS 모의: 같은 번호의 체결 행 우선, 그 외는 마지막 행).
