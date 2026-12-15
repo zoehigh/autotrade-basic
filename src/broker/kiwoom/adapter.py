@@ -369,10 +369,20 @@ class KiwoomBroker(Broker):
             except Exception:
                 pass
 
+        # 정산 수량은 누락/비정상 값을 0으로 대체하면 안 됩니다.
+        raw_qty = raw.get("cntr_qty")
+        qty_text = str(raw_qty).strip() if raw_qty is not None else ""
+        if not re.fullmatch(r"[+-]?\d+(?:\.0+)?", qty_text):
+            raise BrokerError("키움 주문이력 응답 구조 오류: cntr_qty_missing_or_invalid")
+        cntr_qty = abs(int(qty_text.split(".", 1)[0]))
+
         # 체결금액 계산 (cntr_amt가 응답에 없으므로 cntr_qty × cntr_uv로 계산)
-        # 키움 가격 필드는 부호 포함 문자열이므로 _parse_price()로 절대값 변환.
-        cntr_qty = int(_parse_price(raw.get("cntr_qty")))
-        cntr_uv = _parse_price(raw.get("cntr_uv"))
+        # 실제 체결이 있으면 단가도 반드시 유효해야 정산 입력으로 인정합니다.
+        raw_price = raw.get("cntr_uv")
+        price_text = str(raw_price).strip() if raw_price is not None else ""
+        if cntr_qty > 0 and not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", price_text):
+            raise BrokerError("키움 주문이력 응답 구조 오류: cntr_uv_missing_or_invalid")
+        cntr_uv = _parse_price(raw_price) if price_text else 0.0
         ft_ccld_amt3 = str(cntr_qty * cntr_uv)
 
         # 실측 확인(2026-08-20 04:17 KST 제출 주문 → ord_dt=20260819 기록):
@@ -622,8 +632,7 @@ class KiwoomBroker(Broker):
         """Return true only for Kiwoom's documented no-records response."""
         message = str(error)
         return bool(
-            "return_code=501724" in message
-            or (re.search(r"\[501724\]", message) and "관련자료가 없습니다" in message)
+            re.search(r"\[501724\]\s*관련자료가 없습니다(?:$|[\s.!])", message)
         )
 
     @staticmethod
@@ -631,6 +640,18 @@ class KiwoomBroker(Broker):
         """Summarize an API failure without logging its free-form response text."""
         message = str(error)
         details = [type(error).__name__]
+        for safe_kind in (
+            "cntr_qty_missing_or_invalid",
+            "cntr_uv_missing_or_invalid",
+            "result_list_missing_or_malformed",
+            "result_row_not_object",
+            "body_not_object",
+        ):
+            if safe_kind in message:
+                details.append(safe_kind)
+                break
+        if "연속조회 실패" in message:
+            details.append("continuation_incomplete")
         return_code = re.search(r"return_code=(\d+)", message)
         response_code = re.search(r"\[(\d{4,6})\]", message)
         if return_code:
@@ -714,43 +735,67 @@ class KiwoomBroker(Broker):
                     "stk_cd": symbol.upper(),
                     "stex_tp": api_exch,
                 }
+                cont_yn = "N"
+                next_key = ""
+                seen_next_keys = set()
+                page_no = 1
                 try:
-                    data = self._request_with_rate_retry(tr_id, body, token)
-                    raw_items = self._require_history_rows(data, list_keys=("result_list",))
-                    if not raw_items:
-                        print(f"  [정보] {dt} 체결내역 없음 (빈 결과)")
-                    for item in raw_items:
-                        normalized = self._normalize_ust21150_item(item, ord_dt=dt)
-                        order_history.append(normalized)
+                    while True:
+                        data, response_headers = self._request_with_rate_retry(
+                            tr_id, body, token,
+                            extra_headers={"cont-yn": cont_yn, "next-key": next_key},
+                            return_headers=True,
+                        )
+                        raw_items = self._require_history_rows(data, list_keys=("result_list",))
+                        for item in raw_items:
+                            normalized = self._normalize_ust21150_item(item, ord_dt=dt)
+                            order_history.append(normalized)
+
+                        response_cont_yn = str(response_headers.get("cont-yn") or "").strip().upper()
+                        response_next_key = str(response_headers.get("next-key") or "").strip()
+                        if response_cont_yn not in {"Y", "N"}:
+                            raise BrokerError("키움 주문체결내역 연속조회 실패: cont-yn 누락 또는 형식 오류")
+                        if response_cont_yn == "N":
+                            if not raw_items and page_no == 1:
+                                print(f"  [정보] {dt} 체결내역 없음 (빈 결과)")
+                            break
+                        if not response_next_key or response_next_key in seen_next_keys:
+                            raise BrokerError("키움 주문체결내역 연속조회 실패: next-key 누락 또는 반복")
+                        seen_next_keys.add(response_next_key)
+                        cont_yn, next_key = response_cont_yn, response_next_key
+                        page_no += 1
+                        if page_no > 50:
+                            raise BrokerError("키움 주문체결내역 연속조회 실패: 페이지 상한 초과")
+                        time.sleep(self._rate_limit_wait)
                 except BrokerError as e:
-                    if self._is_confirmed_no_history_error(e):
-                        print(f"  [정보] {dt} 체결내역 없음 (API: 관련자료 없음)")
+                    if self._is_confirmed_no_history_error(e) and page_no == 1:
+                        print(f"  [정보] {dt} 체결내역 없음 (API: 501724 관련자료 없음)")
                     else:
                         error_kind = self._order_history_error_kind(e)
                         print(
-                            f"[주문이력] {symbol} 조회일 {dt} 실패 "
+                            f"[주문이력] {symbol} 조회일 {dt} 페이지 {page_no} 실패 "
                             f"(failure_type={error_kind}) — 부분 이력을 반환하지 않습니다"
                         )
                         raise BrokerError(
-                            f"{symbol} 주문이력 조회 실패 (date={dt}, failure_type={error_kind})"
+                            f"{symbol} 주문이력 조회 실패 (date={dt}, page={page_no}, failure_type={error_kind})"
                         ) from None
                 except requests.exceptions.RequestException as e:
                     error_kind = self._order_history_error_kind(e)
                     print(
-                        f"[주문이력] {symbol} 조회일 {dt} 실패 "
+                        f"[주문이력] {symbol} 조회일 {dt} 페이지 {page_no} 실패 "
                         f"(failure_type={error_kind}) — 부분 이력을 반환하지 않습니다"
                     )
                     raise BrokerError(
-                        f"{symbol} 주문이력 조회 실패 (date={dt}, failure_type={error_kind})"
+                        f"{symbol} 주문이력 조회 실패 (date={dt}, page={page_no}, failure_type={error_kind})"
                     ) from None
                 except Exception as e:
                     error_kind = self._order_history_error_kind(e)
                     print(
-                        f"[주문이력] {symbol} 조회일 {dt} 실패 "
+                        f"[주문이력] {symbol} 조회일 {dt} 페이지 {page_no} 실패 "
                         f"(failure_type={error_kind}) — 부분 이력을 반환하지 않습니다"
                     )
                     raise BrokerError(
-                        f"{symbol} 주문이력 조회 실패 (date={dt}, failure_type={error_kind})"
+                        f"{symbol} 주문이력 조회 실패 (date={dt}, page={page_no}, failure_type={error_kind})"
                     ) from None
                 time.sleep(self._rate_limit_wait)  # 모의투자 1회/초 rate-limit
 

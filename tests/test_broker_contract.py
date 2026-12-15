@@ -1167,6 +1167,112 @@ class TestKiwoomDemoBrokerContract:
 
         assert len(history) == 0
 
+    def test_get_order_history_demo_follows_continuation_pages(self):
+        from broker.kiwoom.tr_registry import TR_HISTORY_DEMO
+
+        calls = []
+        def _side_effect(tr_id, body, token, extra_headers=None):
+            if tr_id != TR_HISTORY_DEMO:
+                return _make_response({"return_code": 0})
+            calls.append((body["ord_dt"], extra_headers))
+            if body["ord_dt"] != "20260728":
+                return _make_response({"return_code": 0, "result_list": []})
+            if extra_headers["cont-yn"] == "N":
+                return _make_response(
+                    {"return_code": 0, "result_list": [self._make_demo_item(ord_no="first")]},
+                    headers={"cont-yn": "Y", "next-key": "PAGE-2"},
+                )
+            return _make_response(
+                {"return_code": 0, "result_list": [self._make_demo_item(ord_no="second")]},
+                headers={"cont-yn": "N", "next-key": ""},
+            )
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with patch("broker.kiwoom.adapter.time.sleep"):
+            history = broker.get_order_history("TQQQ", "NAS", days=1)
+        assert [row["odno"] for row in history] == ["first", "second"]
+        assert calls[-1][1] == {"cont-yn": "Y", "next-key": "PAGE-2"}
+
+    def test_get_order_history_demo_discards_rows_if_later_page_is_incomplete(self):
+        from broker.kiwoom.tr_registry import TR_HISTORY_DEMO
+
+        def _side_effect(tr_id, body, token, extra_headers=None):
+            if tr_id != TR_HISTORY_DEMO:
+                return _make_response({"return_code": 0})
+            if body["ord_dt"] != "20260728":
+                return _make_response({"return_code": 0, "result_list": []})
+            if extra_headers["cont-yn"] == "N":
+                return _make_response(
+                    {"return_code": 0, "result_list": [self._make_demo_item()]},
+                    headers={"cont-yn": "Y", "next-key": "PAGE-2"},
+                )
+            return _make_response(
+                {"return_code": 0, "result_list": [self._make_demo_item(ord_no="partial")]},
+                headers={"cont-yn": "?", "next-key": "PAGE-3"},
+            )
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with patch("broker.kiwoom.adapter.time.sleep"), pytest.raises(BrokerError, match="date=20260728, page=2"):
+            broker.get_order_history("TQQQ", "NAS", days=1)
+
+    @pytest.mark.parametrize("bad_qty", [None, "", "abc", "1.5"])
+    def test_get_order_history_demo_invalid_fill_qty_fails_closed(self, bad_qty):
+        from broker.kiwoom.tr_registry import TR_HISTORY_DEMO
+
+        def _side_effect(tr_id, body, token, extra_headers=None):
+            if tr_id != TR_HISTORY_DEMO:
+                return _make_response({"return_code": 0})
+            rows = [self._make_demo_item(cntr_qty=bad_qty)] if body["ord_dt"] == "20260728" else []
+            return _make_response({"return_code": 0, "result_list": rows})
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with patch("broker.kiwoom.adapter.time.sleep"), pytest.raises(BrokerError, match="cntr_qty_missing_or_invalid"):
+            broker.get_order_history("TQQQ", "NAS", days=1)
+
+    def test_get_order_history_demo_missing_fill_price_fails_closed(self):
+        from broker.kiwoom.tr_registry import TR_HISTORY_DEMO
+
+        def _side_effect(tr_id, body, token, extra_headers=None):
+            if tr_id != TR_HISTORY_DEMO:
+                return _make_response({"return_code": 0})
+            rows = [self._make_demo_item(cntr_uv=None)] if body["ord_dt"] == "20260728" else []
+            return _make_response({"return_code": 0, "result_list": rows})
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with patch("broker.kiwoom.adapter.time.sleep"), pytest.raises(BrokerError, match="cntr_uv_missing_or_invalid"):
+            broker.get_order_history("TQQQ", "NAS", days=1)
+
+    def test_get_order_history_demo_rejects_missing_continuation_signal(self):
+        from broker.kiwoom.tr_registry import TR_HISTORY_DEMO
+
+        def _side_effect(tr_id, body, token, extra_headers=None):
+            if tr_id != TR_HISTORY_DEMO:
+                return _make_response({"return_code": 0})
+            headers = {"unrelated": "header"} if body["ord_dt"] == "20260728" else {"cont-yn": "N"}
+            return _make_response({"return_code": 0, "result_list": []}, headers=headers)
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with patch("broker.kiwoom.adapter.time.sleep"), pytest.raises(BrokerError, match="continuation_incomplete"):
+            broker.get_order_history("TQQQ", "NAS", days=1)
+
+    @pytest.mark.parametrize(
+        "error, expected",
+        [
+            ("키움 API 오류 (return_code=20): [501724] 관련자료가 없습니다", True),
+            ("키움 API 오류 (return_code=20): [1501724] 관련자료가 없습니다", False),
+            ("키움 API 오류 (return_code=20): 임의 메시지 501724 관련자료가 없습니다", False),
+            ("키움 API 오류 (return_code=501724): 다른 오류", False),
+        ],
+    )
+    def test_no_history_code_requires_exact_documented_code(self, error, expected):
+        from broker.kiwoom.adapter import KiwoomBroker
+        assert KiwoomBroker._is_confirmed_no_history_error(BrokerError(error)) is expected
+
     def test_get_order_history_demo_501724_error(self):
         """ust21150 501724 에러: BrokerError가 날짜 루프에서 처리되어 빈 리스트 반환."""
         from broker.kiwoom.tr_registry import TR_HISTORY_DEMO
@@ -1211,7 +1317,7 @@ class TestKiwoomDemoBrokerContract:
 
         output = capsys.readouterr().out
         assert dates == ["20260727", "20260728"]
-        assert "TQQQ 조회일 20260728 실패" in output
+        assert "TQQQ 조회일 20260728 페이지 1 실패" in output
         assert "response_code=2000" in output
         assert "SECRET_SENTINEL" not in output
         assert "Timeover response" not in output
