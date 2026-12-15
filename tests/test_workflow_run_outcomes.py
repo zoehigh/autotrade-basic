@@ -30,6 +30,8 @@ BASE = yaml.safe_load((WORKFLOWS / "trade_base.yml").read_text(encoding="utf-8")
 VERIFY_WF = yaml.safe_load((WORKFLOWS / "verify.yml").read_text(encoding="utf-8"))
 RUN_TRADE = BASE["jobs"]["run-trade"]
 BOT_STEP = "자동매매 봇 실행"
+# 봇 스텝 본문은 이 파일에 있고, 스텝의 run 은 이 파일을 exec 합니다.
+LIFECYCLE_SCRIPT = (_repo_root / "ops" / "run_lifecycle.sh").read_text(encoding="utf-8")
 SUMMARY_STEP = "실행 결과 요약"
 
 
@@ -133,8 +135,11 @@ def run_bot_step(
         "RUNNER_ENVIRONMENT": runner,
         **(env or {}),
     }
+    ops_link = tmp_path / "ops"
+    if not ops_link.exists():
+        ops_link.symlink_to(_repo_root / "ops")
     result = subprocess.run(
-        ["bash", "-c", _step(BOT_STEP)["run"]],
+        ["bash", "-e", "-c", _step(BOT_STEP)["run"]],
         env=full_env,
         cwd=tmp_path,
         capture_output=True,
@@ -537,15 +542,25 @@ def test_standalone_settle_on_self_hosted(tmp_path):
 
 def test_workflow_reads_only_keys_the_gate_emits(tmp_path):
     emitted = set(session_gate.evaluate(state_path=tmp_path / "none.json"))
-    script = _step(BOT_STEP)["run"]
+    script = LIFECYCLE_SCRIPT
     used = set(re.findall(r"gate_value ([a-z_]+)", script))
     assert used and used <= emitted
 
 
-def test_bot_step_script_stays_under_expression_limit():
-    script = _step(BOT_STEP)["run"]
-    assert "${{" not in script
-    assert len(script) < 21000
+def test_bot_step_execs_lifecycle_script_without_expressions():
+    # 스크립트 파일은 GitHub 표현식이 평가되지 않으므로 표현식이 있으면 안 됩니다.
+    assert _step(BOT_STEP)["run"] == "exec bash ops/run_lifecycle.sh"
+    assert "shell" not in _step(BOT_STEP) and "working-directory" not in _step(BOT_STEP)
+    assert "${{" not in LIFECYCLE_SCRIPT
+    assert "\nset -eo pipefail\n" in LIFECYCLE_SCRIPT
+
+
+def test_missing_lifecycle_script_fails_the_step(tmp_path):
+    result = subprocess.run(
+        ["bash", "-e", "-c", _step(BOT_STEP)["run"]],
+        env={"PATH": "/usr/bin:/bin"}, cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert result.returncode != 0
 
 
 # ── 정산 Evidence 누락은 실패 ────────────────────────────────────
