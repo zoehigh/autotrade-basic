@@ -273,6 +273,35 @@ def bot_env(config, secrets, release, run_dir, account_dir, run_id, revision):
     return env
 
 
+def _group_alive(process):
+    process.poll()  # 끝난 셸(좀비)은 거둬야 그룹이 비었는지 알 수 있습니다.
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def end_group(process):
+    """봇 스텝의 프로세스 그룹에 남은 것이 있으면 TERM → 유예 → KILL 로 끝냅니다.
+
+    남아 있었으면 True. 셸만 죽고 봇이 살아 있으면 주문·state 저장이 계속될 수 있고,
+    그 상태에서 만든 스냅샷·검산은 실행 결과가 아닙니다. KILL 로도 남는 프로세스는 계좌
+    잠금 fd 를 쥐고 있어 다음 실행이 차단됩니다.
+    """
+    if not _group_alive(process):
+        return False
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, number)
+        except ProcessLookupError:
+            break
+        deadline = time.monotonic() + KILL_GRACE_SECONDS
+        while _group_alive(process) and time.monotonic() < deadline:
+            time.sleep(0.1)
+    return True
+
+
 def run_lifecycle(env, run_dir, lock_fd, timeout_seconds):
     """`ops/run_lifecycle.sh` 실행. 종료코드와 중단 사유를 돌려줍니다."""
     interrupted = []
@@ -307,11 +336,9 @@ def run_lifecycle(env, run_dir, lock_fd, timeout_seconds):
                     process.wait(timeout=KILL_GRACE_SECONDS)
                 except subprocess.TimeoutExpired:
                     pass
-                # 봇 스텝 셸이 끝났어도 남은 자식이 주문을 계속 낼 수 없게 합니다.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            # 정상 종료·비정상 종료·중단 어느 경우든 남은 자식이 없어야 다음 단계로 갑니다.
+            if end_group(process) and not interrupted:
+                interrupted.append("orphan")
             process.wait()
         finally:
             for number, handler in previous.items():

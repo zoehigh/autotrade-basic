@@ -375,6 +375,32 @@ def test_interruption_kills_the_bot_and_reports_it(site, live, monkeypatch, how)
     assert not _alive(int(pid_file.read_text()))
 
 
+def test_bot_left_behind_by_a_dead_step_shell_is_killed(site, live, monkeypatch):
+    """봇 스텝 셸만 죽으면(OOM 등) 남은 봇을 끝낸 뒤에 스냅샷·검산을 합니다."""
+    pid_file = site.tmp / "bot.pid"
+    hook = (
+        'if os.environ.get("RUN_PHASE") == "EXECUTE":\n'
+        f"    import signal, time\n    open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    os.kill(os.getppid(), signal.SIGKILL)\n    time.sleep(60)\n"
+    )
+    monkeypatch.setattr(launcher, "KILL_GRACE_SECONDS", 1)
+    alive_at_snapshot = []
+    original = launcher.run_python
+
+    def spy(code, *args):
+        alive_at_snapshot.append(_alive(int(pid_file.read_text())))
+        return original(code, *args)
+
+    monkeypatch.setattr(launcher, "run_python", spy)
+    started = time.monotonic()
+    result = site.launch(TRADE_MODE="LIVE", hook=hook)
+    assert time.monotonic() - started < 40
+    assert alive_at_snapshot and not any(alive_at_snapshot)
+    assert result["exit_code"] == 1 and result["reason"].startswith("orphan")
+    assert result["lifecycle_rc"] == -signal.SIGKILL
+
+
 def test_summary_is_sent_without_broker_secrets(site, monkeypatch):
     sent = []
     real_run = launcher.subprocess.run
