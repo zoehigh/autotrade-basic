@@ -16,6 +16,7 @@ KiwoomBroker — 키움증권 Broker 구현체.
 DRY 모드는 DryBroker 래퍼로 처리 — KiwoomBroker 자체는 항상 LIVE로 동작.
 """
 import random
+import re
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -616,6 +617,41 @@ class KiwoomBroker(Broker):
         except requests.exceptions.RequestException as e:
             raise BrokerError(f"매수가능금액 조회 실패: {str(e)}")
 
+    @staticmethod
+    def _is_confirmed_no_history_error(error: Exception) -> bool:
+        """Return true only for Kiwoom's documented no-records response."""
+        message = str(error)
+        return bool(
+            "return_code=501724" in message
+            or (re.search(r"\[501724\]", message) and "관련자료가 없습니다" in message)
+        )
+
+    @staticmethod
+    def _order_history_error_kind(error: Exception) -> str:
+        """Summarize an API failure without logging its free-form response text."""
+        message = str(error)
+        details = [type(error).__name__]
+        return_code = re.search(r"return_code=(\d+)", message)
+        response_code = re.search(r"\[(\d{4,6})\]", message)
+        if return_code:
+            details.append(f"return_code={return_code.group(1)}")
+        if response_code:
+            details.append(f"response_code={response_code.group(1)}")
+        return ",".join(details)
+
+    @staticmethod
+    def _require_history_rows(data, *, list_keys: tuple[str, ...]) -> list[dict]:
+        """Reject malformed successful payloads instead of interpreting them as empty."""
+        if not isinstance(data, dict):
+            raise BrokerError("키움 주문이력 응답 구조 오류: body_not_object")
+        key = next((candidate for candidate in list_keys if candidate in data), None)
+        if key is None or not isinstance(data[key], list):
+            raise BrokerError("키움 주문이력 응답 구조 오류: result_list_missing_or_malformed")
+        rows = data[key]
+        if any(not isinstance(row, dict) for row in rows):
+            raise BrokerError("키움 주문이력 응답 구조 오류: result_row_not_object")
+        return rows
+
     def get_order_history(
         self,
         symbol: str,
@@ -680,18 +716,42 @@ class KiwoomBroker(Broker):
                 }
                 try:
                     data = self._request_with_rate_retry(tr_id, body, token)
-                    raw_items = data.get("result_list", [])
+                    raw_items = self._require_history_rows(data, list_keys=("result_list",))
                     if not raw_items:
                         print(f"  [정보] {dt} 체결내역 없음 (빈 결과)")
                     for item in raw_items:
                         normalized = self._normalize_ust21150_item(item, ord_dt=dt)
                         order_history.append(normalized)
                 except BrokerError as e:
-                    msg = str(e)
-                    if "501724" in msg or "관련자료가 없습니다" in msg:
+                    if self._is_confirmed_no_history_error(e):
                         print(f"  [정보] {dt} 체결내역 없음 (API: 관련자료 없음)")
                     else:
-                        print(f"[주문이력] {dt} 조회 실패: {msg[:80]}")
+                        error_kind = self._order_history_error_kind(e)
+                        print(
+                            f"[주문이력] {symbol} 조회일 {dt} 실패 "
+                            f"(failure_type={error_kind}) — 부분 이력을 반환하지 않습니다"
+                        )
+                        raise BrokerError(
+                            f"{symbol} 주문이력 조회 실패 (date={dt}, failure_type={error_kind})"
+                        ) from None
+                except requests.exceptions.RequestException as e:
+                    error_kind = self._order_history_error_kind(e)
+                    print(
+                        f"[주문이력] {symbol} 조회일 {dt} 실패 "
+                        f"(failure_type={error_kind}) — 부분 이력을 반환하지 않습니다"
+                    )
+                    raise BrokerError(
+                        f"{symbol} 주문이력 조회 실패 (date={dt}, failure_type={error_kind})"
+                    ) from None
+                except Exception as e:
+                    error_kind = self._order_history_error_kind(e)
+                    print(
+                        f"[주문이력] {symbol} 조회일 {dt} 실패 "
+                        f"(failure_type={error_kind}) — 부분 이력을 반환하지 않습니다"
+                    )
+                    raise BrokerError(
+                        f"{symbol} 주문이력 조회 실패 (date={dt}, failure_type={error_kind})"
+                    ) from None
                 time.sleep(self._rate_limit_wait)  # 모의투자 1회/초 rate-limit
 
             print(f"[주문이력] {symbol} 체결내역 총 {len(order_history)}건 조회 완료")
@@ -725,7 +785,9 @@ class KiwoomBroker(Broker):
                         },
                         return_headers=True,
                     )
-                    raw_items = data.get("result_list", data.get("output", [])) or []
+                    raw_items = self._require_history_rows(
+                        data, list_keys=("result_list", "output")
+                    )
                     print(f"[주문이력] {symbol} 체결내역 페이지 {page_no} 조회 성공: {len(raw_items)}건")
 
                     for item in raw_items:
@@ -734,7 +796,9 @@ class KiwoomBroker(Broker):
 
                     response_cont_yn = str(response_headers.get("cont-yn") or "").strip().upper()
                     response_next_key = str(response_headers.get("next-key") or "").strip()
-                    if response_cont_yn != "Y":
+                    if response_cont_yn not in {"Y", "N"}:
+                        raise BrokerError("키움 주문체결내역 연속조회 실패: cont-yn 누락 또는 형식 오류")
+                    if response_cont_yn == "N":
                         break
                     if not response_next_key:
                         raise BrokerError("키움 주문체결내역 연속조회 실패: next-key가 비어 있습니다")
@@ -748,19 +812,18 @@ class KiwoomBroker(Broker):
                     time.sleep(self._rate_limit_wait)
 
             except BrokerError as e:
-                # 키움은 빈 결과를 return_code=20 + 501724(관련자료가 없습니다)로 반환.
-                # 빈 결과는 정상(체결 이력 없음)이므로 빈 리스트로 처리하고 T=0 유지.
-                msg = str(e)
-                if "501724" in msg or "관련자료가 없습니다" in msg:
-                    if order_history:
-                        print(f"[주문이력] {symbol} 추가 체결내역 없음")
-                    else:
-                        print(f"[주문이력] {symbol} 체결내역 없음 (빈 결과)")
-                        order_history = []
+                # 501724는 첫 페이지의 명시적 무자료 응답만 빈 이력으로 인정합니다.
+                # 이후 페이지 오류는 앞 페이지를 받았더라도 불완전하므로 전파합니다.
+                if self._is_confirmed_no_history_error(e) and page_no == 1:
+                    print(f"[주문이력] {symbol} 체결내역 없음 (빈 결과: 501724)")
+                    order_history = []
                 else:
                     raise
             except requests.exceptions.RequestException as e:
-                raise BrokerError(f"주문체결내역 조회 실패: {str(e)}")
+                error_kind = self._order_history_error_kind(e)
+                raise BrokerError(
+                    f"{symbol} 주문이력 조회 실패 (기간조회, failure_type={error_kind})"
+                ) from None
 
             print(f"[주문이력] {symbol} 체결내역 총 {len(order_history)}건 조회 완료")
 

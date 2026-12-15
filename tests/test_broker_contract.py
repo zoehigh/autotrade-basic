@@ -900,6 +900,73 @@ class TestKiwoomBrokerContract(BrokerContractTest):
         assert calls[0]["extra_headers"] == {"cont-yn": "N", "next-key": ""}
         assert calls[1]["extra_headers"] == {"cont-yn": "Y", "next-key": "NEXT-1"}
 
+    def test_get_order_history_rejects_partial_result_after_page_failure(self):
+        """두 번째 페이지 오류면 첫 페이지 결과도 불완전 이력으로 반환하지 않습니다."""
+        from broker.kiwoom.tr_registry import TR_HISTORY
+
+        page = _make_response(
+            {"return_code": 0, "output": [{"ord_dt": "20260615", "ord_tmd": "093000",
+             "prdt_name": "TQQQ", "sll_buy_dvsn_cd_name": "매수", "ft_ord_qty": "1",
+             "ft_ccld_qty": "1", "ft_ccld_unpr3": "54", "ft_ccld_amt3": "54",
+             "nccs_qty": "0", "prcs_stat_name": "체결완료", "tr_mket_name": "NASDAQ",
+             "tr_crcy_cd": "USD", "odno": "36267", "ovrs_excg_cd": "ND"}]},
+            headers={"cont-yn": "Y", "next-key": "NEXT-1", "api-id": TR_HISTORY},
+        )
+        calls = iter([page, BrokerError("키움 API 오류 (return_code=20): [2000](1:Timeover response)")])
+
+        def _side_effect(*args, **kwargs):
+            result = next(calls)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with pytest.raises(BrokerError, match="return_code=20"):
+            broker.get_order_history("TQQQ", "NAS")
+
+    @pytest.mark.parametrize(
+        "headers, message",
+        [
+            ({"cont-yn": "?", "next-key": ""}, "cont-yn 누락 또는 형식 오류"),
+            ({"cont-yn": "Y", "next-key": ""}, "next-key가 비어 있습니다"),
+        ],
+        ids=["unknown-continuation", "continuation-without-key"],
+    )
+    def test_get_order_history_rejects_invalid_continuation_signal(self, headers, message):
+        """완료 신호가 아니거나 다음 키가 없으면 마지막 페이지로 간주하지 않습니다."""
+        self._set_mock_response(
+            {"return_code": 0, "output": []},
+            headers=headers,
+        )
+        broker = self._create_broker()
+        with pytest.raises(BrokerError, match=message):
+            broker.get_order_history("TQQQ", "NAS")
+
+    def test_get_order_history_no_data_after_first_page_is_incomplete(self):
+        """정상 무자료 응답도 이미 연속조회가 시작된 뒤면 부분 결과로 반환하지 않습니다."""
+        from broker.kiwoom.tr_registry import TR_HISTORY
+
+        first_page = _make_response(
+            {"return_code": 0, "output": []},
+            headers={"cont-yn": "Y", "next-key": "NEXT-1", "api-id": TR_HISTORY},
+        )
+        responses = iter([
+            first_page,
+            BrokerError("키움 API 오류 (return_code=20): [501724] 관련자료가 없습니다"),
+        ])
+
+        def _side_effect(*args, **kwargs):
+            result = next(responses)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with pytest.raises(BrokerError, match="501724"):
+            broker.get_order_history("TQQQ", "NAS")
+
     def test_get_order_history_missing_qty_field_omits_ft_ord_qty(self):
         """원주문 수량이 응답에 없으면 "0"을 합성하지 않고 키를 생략합니다."""
         self._set_mock_response({
@@ -1110,7 +1177,7 @@ class TestKiwoomDemoBrokerContract:
             if tr_id == TR_HISTORY_DEMO:
                 call_count += 1
                 if call_count == 1:
-                    raise BrokerError("키움 API 오류 (return_code=20): 501724: 관련자료가 없습니다")
+                    raise BrokerError("키움 API 오류 (return_code=20): [501724] 관련자료가 없습니다")
                 return _make_response({"return_code": 0, "result_list": []})
             return _make_response({"return_code": 0})
 
@@ -1119,6 +1186,54 @@ class TestKiwoomDemoBrokerContract:
         history = broker.get_order_history("TQQQ", "NAS", days=1)
 
         assert len(history) == 0
+
+    def test_get_order_history_demo_later_date_failure_never_returns_partial_rows(self, capsys):
+        """앞 날짜가 성공했어도 뒤 날짜 실패는 부분 이력을 버리고 전파합니다."""
+        from broker.kiwoom.tr_registry import TR_HISTORY_DEMO
+
+        dates = []
+
+        def _side_effect(tr_id, body, token, extra_headers=None):
+            if tr_id != TR_HISTORY_DEMO:
+                return _make_response({"return_code": 0})
+            dates.append(body["ord_dt"])
+            if len(dates) == 1:
+                return _make_response({"return_code": 0, "result_list": [self._make_demo_item()]})
+            raise BrokerError(
+                "키움 API 오류 (return_code=20): [2000](1:Timeover response) SECRET_SENTINEL"
+            )
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with patch("broker.kiwoom.adapter.time.sleep"):
+            with pytest.raises(BrokerError, match=r"date=20260728.*return_code=20"):
+                broker.get_order_history("TQQQ", "NAS", days=1)
+
+        output = capsys.readouterr().out
+        assert dates == ["20260727", "20260728"]
+        assert "TQQQ 조회일 20260728 실패" in output
+        assert "response_code=2000" in output
+        assert "SECRET_SENTINEL" not in output
+        assert "Timeover response" not in output
+
+    @pytest.mark.parametrize(
+        "malformed",
+        [None, {}, {"result_list": "not-a-list"}, {"result_list": [None]}],
+        ids=["body-not-object", "list-missing", "list-not-list", "row-not-object"],
+    )
+    def test_get_order_history_demo_malformed_success_response_fails_closed(self, malformed):
+        from broker.kiwoom.tr_registry import TR_HISTORY_DEMO
+
+        def _side_effect(tr_id, body, token, extra_headers=None):
+            if tr_id == TR_HISTORY_DEMO:
+                return malformed
+            return _make_response({"return_code": 0})
+
+        self._mock_session.request_with_tr.side_effect = _side_effect
+        broker = self._create_broker()
+        with patch("broker.kiwoom.adapter.time.sleep"):
+            with pytest.raises(BrokerError, match="응답 구조 오류|주문이력 조회 실패"):
+                broker.get_order_history("TQQQ", "NAS", days=1)
 
     def test_get_order_history_demo_field_normalization(self):
         """ust21150 응답 필드가 표준 필드로 정확히 변환되어야 함."""
