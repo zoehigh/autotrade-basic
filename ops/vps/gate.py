@@ -34,6 +34,8 @@ GUARD_KEYS = ("namespace", "broker", "broker_mode", "account_id")
 FENCE_KEYS = ("pending_order_intent", "pending_order_batch", "balance_mismatch")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 MIN_RELEASE_REASON = 10
+# ops/run_lifecycle.sh 가 종료코드 0 으로 끝낼 때 남기는 결과 (그 밖의 값은 손상으로 봅니다).
+SUCCESS_OUTCOMES = ("SKIPPED", "COMPLETED", "SETTLE_ONLY", "ORDERS_EXECUTED")
 
 
 class GateRefused(RuntimeError):
@@ -265,8 +267,12 @@ def decide(control, before_sha256, result):
         return "hold", f"실행이 {result['stopped']} 로 중단됨 (완료 여부 불명)"
     if result["exit_code"] == 0:
         # 종료코드 0 이어도 lifecycle 출력이 없거나 손상됐거나 결과를 알 수 없으면 확정하지 않습니다.
-        if result.get("outputs_ok") is not True or result.get("outcome") in (None, "", "UNKNOWN"):
-            return "hold", "성공(종료코드 0)이지만 lifecycle 출력이 누락·손상되어 확정할 수 없음"
+        skipped = result.get("settlement") == "SKIPPED"
+        if (result.get("outputs_ok") is not True
+                or result.get("outcome") not in SUCCESS_OUTCOMES
+                or result.get("state_may_change") not in ("true", "false")
+                or skipped != (result.get("outcome") == "SKIPPED")):
+            return "hold", "성공(종료코드 0)이지만 lifecycle 출력이 누락·손상·불일치하여 확정할 수 없음"
         fence = _unresolved_fence(control.state)
         if fence:
             return "hold", f"성공했지만 {fence}"
@@ -344,7 +350,7 @@ def init(account_dir, secrets, epoch, symbols, release_revision, lock_dir=None):
                 launcher.bind_account_dir(Path(account_dir), key)
             except launcher.Refused as error:
                 raise GateRefused(str(error)) from error
-            return init(account_dir, secrets, epoch, symbols, release_revision)
+            return control.append_head("init", sha256_file(control.state), release=release_revision)
         finally:
             for descriptor in lock_fds:
                 os.close(descriptor)

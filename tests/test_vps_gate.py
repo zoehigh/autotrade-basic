@@ -743,11 +743,14 @@ def test_lock_account_closes_fd_on_unexpected_flock_error(site, monkeypatch):
 # ── 최종 확인: 출력 손상 시 확정 차단, fence state 의 시작·init 차단 ─────────
 
 
-RUN_OK = {"exit_code": 0, "outcome": "COMPLETED", "stopped": "", "outputs_ok": True}
+RUN_OK = {"exit_code": 0, "outcome": "COMPLETED", "stopped": "", "outputs_ok": True,
+          "state_may_change": "true", "settlement": ""}
 
 
 @pytest.mark.parametrize("change", [
     {"outputs_ok": False}, {"outputs_ok": None}, {"outcome": "UNKNOWN"}, {"outcome": ""},
+    {"outcome": "SKIPPE"}, {"outcome": "NOT_STARTED"}, {"outcome": "FAILED"},
+    {"state_may_change": ""}, {"outcome": "SKIPPED"}, {"settlement": "SKIPPED"},
 ])
 def test_exit_code_zero_with_bad_lifecycle_outputs_is_not_committed(site, change):
     control = control_of(site)
@@ -796,3 +799,33 @@ def test_init_refuses_state_with_unresolved_fence_without_binding(site, key):
             gate.init(account, SECRETS, "3", "TQQQ:NAS,SOXL:AMS", REVISION, **kwargs)
     assert not (account / "control" / "head-log").exists()
     assert not (account / "control" / "account-key").exists()
+
+
+def test_exit_code_zero_skip_and_normal_outcomes_still_commit(site):
+    control = control_of(site)
+    before = gate.sha256_file(control.state)
+    skip = {**RUN_OK, "outcome": "SKIPPED", "settlement": "SKIPPED", "state_may_change": "false"}
+    assert gate.decide(control, before, skip)[0] == "commit"
+    for outcome in ("COMPLETED", "SETTLE_ONLY", "ORDERS_EXECUTED"):
+        assert gate.decide(control, before, {**RUN_OK, "outcome": outcome})[0] == "commit"
+
+
+def test_truncated_skip_outputs_never_commit(site, monkeypatch):
+    monkeypatch.setattr(launcher, "read_outputs", lambda path: (
+        {"settlement_status": "SKIPPED", "run_outcome": "SKIPPE"}, True))
+    result = ok_run(site)
+    assert result["gate"] == "hold" and len(head(site)) == 1
+
+
+def test_init_refusal_after_binding_check_leaves_no_account_key(site, monkeypatch):
+    account = site.make_account("race", init_head=False)
+    calls = []
+    original = gate._unresolved_fence
+
+    def appears_late(state_path):
+        calls.append(1)
+        return "TQQQ 에 미해결 pending_order_intent" if len(calls) > 1 else original(state_path)
+
+    monkeypatch.setattr(gate, "_unresolved_fence", appears_late)
+    entry = gate.init(account, SECRETS, "3", "TQQQ:NAS,SOXL:AMS", REVISION, lock_dir=site.locks)
+    assert entry["kind"] == "init" and len(calls) == 1  # fence 는 바인딩 전에 한 번만 확인합니다
