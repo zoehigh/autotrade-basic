@@ -738,3 +738,61 @@ def test_lock_account_closes_fd_on_unexpected_flock_error(site, monkeypatch):
         launcher.lock_account(site.locks, "nhplug-test")
     monkeypatch.undo()
     assert set(os.listdir("/proc/self/fd")) - before <= set()
+
+
+# ── 최종 확인: 출력 손상 시 확정 차단, fence state 의 시작·init 차단 ─────────
+
+
+RUN_OK = {"exit_code": 0, "outcome": "COMPLETED", "stopped": "", "outputs_ok": True}
+
+
+@pytest.mark.parametrize("change", [
+    {"outputs_ok": False}, {"outputs_ok": None}, {"outcome": "UNKNOWN"}, {"outcome": ""},
+])
+def test_exit_code_zero_with_bad_lifecycle_outputs_is_not_committed(site, change):
+    control = control_of(site)
+    before = gate.sha256_file(control.state)
+    assert gate.decide(control, before, RUN_OK)[0] == "commit"
+    assert gate.decide(control, before, {**RUN_OK, **change})[0] == "hold"
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated"])
+def test_launcher_holds_when_outputs_file_is_missing_or_truncated_despite_rc0(site, damage, monkeypatch):
+    original = launcher.read_outputs
+
+    def damaged(path):
+        values, _ = original(path)
+        if damage == "missing":
+            return {}, False
+        return values, False
+
+    monkeypatch.setattr(launcher, "read_outputs", damaged)
+    result = ok_run(site)
+    assert result["gate"] == "hold" and len(head(site)) == 1
+    assert control_of(site).hold_reason() is not None and not control_of(site).in_progress.exists()
+
+
+@pytest.mark.parametrize("key", ["pending_order_intent", "pending_order_batch", "balance_mismatch"])
+def test_preflight_refuses_state_with_unresolved_fence(site, key):
+    path = site.account / "state" / ".state.json"
+    data = json.loads(path.read_text())
+    data["SOXL"][key] = {"x": 1}
+    path.write_text(json.dumps(data))
+    control_of(site).append_head("release", gate.sha256_file(path), reason="테스트에서 head 를 맞춤")
+    with pytest.raises(launcher.Refused, match="fence"):
+        site.launch()
+    assert site.phases() == [] and not control_of(site).in_progress.exists()
+
+
+@pytest.mark.parametrize("key", ["pending_order_intent", "pending_order_batch", "balance_mismatch"])
+def test_init_refuses_state_with_unresolved_fence_without_binding(site, key):
+    account = site.make_account("fenced", init_head=False)
+    path = account / "state" / ".state.json"
+    data = json.loads(path.read_text())
+    data["TQQQ"][key] = True
+    path.write_text(json.dumps(data))
+    for kwargs in ({}, {"lock_dir": site.locks}):
+        with pytest.raises(gate.GateRefused, match="fence"):
+            gate.init(account, SECRETS, "3", "TQQQ:NAS,SOXL:AMS", REVISION, **kwargs)
+    assert not (account / "control" / "head-log").exists()
+    assert not (account / "control" / "account-key").exists()

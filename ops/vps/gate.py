@@ -214,6 +214,9 @@ def preflight(account_dir, secrets, epoch, symbols):
             control.set_hold(f"마지막 확정 실행의 result.json 이상: {problem}", run_id=last.get("run_id", ""))
             raise GateRefused(f"마지막 확정 실행의 result.json 이상({problem}) — hold 로 전환했습니다")
     check_account_guard(control, secrets, epoch, symbols)
+    fence = _unresolved_fence(control.state)
+    if fence:
+        raise GateRefused(f"미해결 fence 가 있는 state 는 시작할 수 없습니다: {fence}")
     return control, current
 
 
@@ -261,6 +264,9 @@ def decide(control, before_sha256, result):
     if result.get("stopped"):
         return "hold", f"실행이 {result['stopped']} 로 중단됨 (완료 여부 불명)"
     if result["exit_code"] == 0:
+        # 종료코드 0 이어도 lifecycle 출력이 없거나 손상됐거나 결과를 알 수 없으면 확정하지 않습니다.
+        if result.get("outputs_ok") is not True or result.get("outcome") in (None, "", "UNKNOWN"):
+            return "hold", "성공(종료코드 0)이지만 lifecycle 출력이 누락·손상되어 확정할 수 없음"
         fence = _unresolved_fence(control.state)
         if fence:
             return "hold", f"성공했지만 {fence}"
@@ -331,6 +337,9 @@ def init(account_dir, secrets, epoch, symbols, release_revision, lock_dir=None):
             if not control.state_ok():
                 raise GateRefused("state 파일이 없습니다")
             check_account_guard(control, secrets, epoch, symbols)  # 가드가 맞는 계좌만 ACCOUNT_DIR 에 묶습니다.
+            fence = _unresolved_fence(control.state)
+            if fence:
+                raise GateRefused(f"미해결 fence 가 있는 state 는 확정(init)할 수 없습니다: {fence}")
             try:
                 launcher.bind_account_dir(Path(account_dir), key)
             except launcher.Refused as error:
@@ -344,6 +353,9 @@ def init(account_dir, secrets, epoch, symbols, release_revision, lock_dir=None):
     if not control.state_ok():
         raise GateRefused("state 파일이 없습니다")
     check_account_guard(control, secrets, epoch, symbols)
+    fence = _unresolved_fence(control.state)
+    if fence:
+        raise GateRefused(f"미해결 fence 가 있는 state 는 확정(init)할 수 없습니다: {fence}")
     return control.append_head("init", sha256_file(control.state), release=release_revision)
 
 
