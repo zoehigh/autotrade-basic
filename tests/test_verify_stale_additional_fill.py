@@ -96,9 +96,52 @@ def test_unconfirmed_fill_amount_stays_new():
     assert "200" in pipeline._history_new_fill_odnos(_state(**{"200": _meta(3, 30.0)}), [row])
 
 
-def test_amount_lower_than_marker_is_still_applied():
-    """누적금액이 반영분보다 작게 돌아와도(역행) 새 체결이 아닙니다 — 정산이 차감하지 않습니다."""
-    row = _row("200", 3, 29.0)
+@pytest.mark.parametrize("qty, amount, reason", [
+    (3, 29.0, "누적금액 감소"),
+    (2, 30.0, "누적수량 감소"),
+    (3, 30.02, "금액 허용오차 초과 증가"),
+    (4, 30.0, "수량 증가"),
+    ("3.5", 30.0, "비정수 체결수량"),
+    ("abc", 30.0, "해석 불가 체결수량"),
+    ("nan", 30.0, "NaN 체결수량"),
+    ("inf", 30.0, "무한 체결수량"),
+    (3, "inf", "무한 체결금액"),
+])
+def test_only_exact_match_is_never_applied_otherwise(qty, amount, reason):
+    """반영분과 일치하지 않는 행은 어떤 경우에도 '반영됨'으로 가려지지 않습니다."""
+    row = dict(STALE, ft_ccld_qty=str(qty), ft_ccld_amt3=str(amount))
+    assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row), reason
+
+
+@pytest.mark.parametrize("qty, amount, reason", [
+    (3, 29.0, "누적금액 감소"),
+    (2, 30.0, "누적수량 감소"),
+    (3, 30.02, "금액 허용오차 초과 증가"),
+    (4, 30.0, "수량 증가"),
+    ("3.5", 30.0, "비정수 체결수량(절삭 금지)"),
+    (3, "inf", "무한 체결금액"),
+])
+def test_mismatched_fill_stays_new(qty, amount, reason):
+    row = dict(STALE, ft_ccld_qty=str(qty), ft_ccld_amt3=str(amount))
+    assert "200" in pipeline._history_new_fill_odnos(_state(**{"200": _meta(3, 30.0)}), [row]), reason
+
+
+@pytest.mark.parametrize("qty", ["abc", "nan", "-3"])
+def test_unparseable_quantity_is_skipped_as_before(qty):
+    """해석 불가·비양수 수량은 기존대로 체결 0 으로 보아 집계하지 않습니다(반영 제외와 무관)."""
+    row = dict(STALE, ft_ccld_qty=qty)
+    assert pipeline._history_new_fill_odnos(_state(**{"200": _meta(3, 30.0)}), [row]) == set()
+
+
+def test_infinite_quantity_fails_closed_as_before():
+    """무한 수량은 기존대로 예외로 VERIFY 를 중단합니다(통과로 가려지지 않음)."""
+    row = dict(STALE, ft_ccld_qty="inf")
+    with pytest.raises(OverflowError):
+        pipeline._history_new_fill_odnos(_state(**{"200": _meta(3, 30.0)}), [row])
+
+
+def test_amount_within_tolerance_is_applied():
+    row = dict(STALE, ft_ccld_amt3="30.005")
     assert pipeline._history_new_fill_odnos(_state(**{"200": _meta(3, 30.0)}), [row]) == set()
 
 

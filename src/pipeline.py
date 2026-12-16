@@ -1179,6 +1179,10 @@ def _mark_evidence_committed(path, evidence, committed, failure_reason=""):
     return path
 
 
+# 체결금액 비교 허용오차(USD) — 순투입금 비교(0.01)와 같은 정밀도
+FILL_AMOUNT_TOLERANCE = 0.01
+
+
 def _fill_already_applied(state, odno, row):
     """워터마크 위에 보이는 체결이 **이미 정산에 반영된** 등록 주문의 것인지 판정합니다.
 
@@ -1186,8 +1190,8 @@ def _fill_already_applied(state, odno, row):
     로 덮임) 다음 실행에도 워터마크 위에 남습니다. 아래를 모두 만족할 때만 "반영됨"입니다.
       - 등록 주문이고 제출 세션이 행의 세션과 명시적으로 같으며 리버스 주문이 아님
         (리버스는 별도 정산)
-      - 수량 마커가 유효하고(엄격 판정) 체결수량이 그 이하
-      - 금액 마커가 명시된 유한 수이고, 체결금액이 **확정**이며 반영금액을 넘지 않음
+      - 수량 마커가 유효하고(엄격 판정) 체결수량이 반영수량과 **같음**
+      - 금액 마커가 명시된 유한 수이고, 체결금액이 **확정**이며 반영금액과 허용오차 안에서 같음
     마커 누락·이상, 금액 미확정, 추가 체결·정정은 모두 "새 체결"로 남깁니다.
     """
     meta = (state.get("orders_meta") or {}).get(str(odno))
@@ -1207,17 +1211,21 @@ def _fill_already_applied(state, odno, row):
         return False
     try:
         processed_amount = float(raw_amount)
-        filled_qty = int(float(row.get("ft_ccld_qty", "0") or 0))
+        raw_qty = float(row.get("ft_ccld_qty", "0") or 0)
         filled_amount = float(row.get("ft_ccld_amt3", "0") or 0)
     except (TypeError, ValueError):
         return False
-    if not (math.isfinite(processed_amount) and math.isfinite(filled_amount)):
-        return False
-    if filled_qty <= 0 or filled_qty > processed_qty:
+    if not (math.isfinite(processed_amount) and math.isfinite(filled_amount)
+            and math.isfinite(raw_qty) and raw_qty == int(raw_qty)):
+        return False  # 비정수·비유한 체결수량은 절삭하지 않고 새 체결로 둡니다
+    filled_qty = int(raw_qty)
+    # 반영분과 **일치**할 때만 인정합니다. 누적 수량·금액이 줄어든 응답(정정·오류 응답)은
+    # 반영 여부를 증명하지 못하므로 새 체결로 남겨 실패시킵니다.
+    if filled_qty <= 0 or filled_qty != processed_qty:
         return False
     if filled_amount <= 0:  # 금액 미확정은 반영 여부를 증명할 수 없음
         return False
-    return filled_amount <= processed_amount + 0.005
+    return abs(filled_amount - processed_amount) <= FILL_AMOUNT_TOLERANCE
 
 
 def _history_new_fill_odnos(state, order_history):
