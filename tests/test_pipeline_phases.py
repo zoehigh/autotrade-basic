@@ -36,7 +36,7 @@ import trading_bot
 import pipeline
 import pipeline_execute
 from broker import create_broker, validate_run_phase
-from broker.base import Balance, OrderResult, PurchaseAmount, ReadOnlyBroker
+from broker.base import Balance, BrokerError, OrderResult, PurchaseAmount, ReadOnlyBroker
 from broker.market_utils import us_session_in_progress
 from state import canonical_state_hash
 
@@ -5805,10 +5805,18 @@ class TestBrokerTimeoutDuringSettle:
     저장하면 다음 RUN 에서 재처리할 수 없습니다 (잘못된 T 가 고정됨).
     """
 
-    def test_history_read_timeout_never_saves_partial_settlement(
-        self, io, monkeypatch
+    @pytest.mark.parametrize(
+        "history_error",
+        [
+            TimeoutError("읽기 시간 초과"),
+            BrokerError("키움 주문이력 조회 실패 (date=20261024, failure_type=BrokerError,return_code=20)"),
+        ],
+        ids=["timeout", "kiwoom-api-error"],
+    )
+    def test_history_read_failure_never_saves_partial_settlement(
+        self, io, monkeypatch, history_error
     ):
-        """주문 이력 조회 타임아웃 — `history_unavailable` 보류 + 저장 0회.
+        """주문 이력 조회 실패 — `history_unavailable` 보류 + 저장 0회.
 
         잔고 조회 실패(`balance_unavailable`)와 대칭: 예외를 그대로 전파하지
         않고 halt 로 보류합니다. 저장 없이 보류 + urgent 알림 + 디스패처가
@@ -5817,7 +5825,7 @@ class TestBrokerTimeoutDuringSettle:
         state, buyer = TestSettle()._processed_state()
         io["load"]("TQQQ", deepcopy(state))
         broker = _make_broker(balance_qty=10, history=[buyer])
-        broker.get_order_history.side_effect = TimeoutError("읽기 시간 초과")
+        broker.get_order_history.side_effect = history_error
 
         settled = pipeline.settle_positions(
             ReadOnlyBroker(broker),
@@ -5833,7 +5841,7 @@ class TestBrokerTimeoutDuringSettle:
         # 디스패처 계층: 보류를 삼키지 않고 종목 실패(1)로 집계합니다.
         monkeypatch.setattr(trading_bot, "SYMBOLS", [_symbol_config()])
         timed_out = _make_broker(balance_qty=10, history=[buyer])
-        timed_out.get_order_history.side_effect = TimeoutError("읽기 시간 초과")
+        timed_out.get_order_history.side_effect = history_error
         assert trading_bot._dispatch_pipeline_phase("SETTLE", timed_out) == 1, (
             "이력 조회 타임아웃은 종목 실패로 집계돼야 합니다"
         )

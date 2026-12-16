@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -37,6 +38,7 @@ from state import (
     _has_unconfirmed_amount_fills,
     _history_row_for_meta,
     _index_history_by_odno,
+    _submitted_us_session_date,
     _order_us_session_date,
     _parse_processed_qty_marker,
     canonical_state_hash,
@@ -1178,6 +1180,101 @@ def _mark_evidence_committed(path, evidence, committed, failure_reason=""):
     return path
 
 
+# 체결금액 비교 허용오차(USD) — 순투입금 비교(0.01)와 같은 정밀도
+FILL_AMOUNT_TOLERANCE = 0.01
+
+
+def _is_real_session_date(ymd):
+    """YYYYMMDD(또는 None)가 실재하는 날짜인지 판정합니다."""
+    text = str(ymd or "")
+    if len(text) != 8 or not text.isdigit():
+        return False
+    try:
+        datetime.strptime(text, "%Y%m%d")
+    except ValueError:
+        return False
+    return True
+
+
+def _fill_already_applied(state, odno, row):
+    """워터마크 위에 보이는 체결이 **이미 정산에 반영된** 등록 주문의 것인지 판정합니다.
+
+    추가매수처럼 T 를 바꾸지 않는 체결은 `last_processed_ordno` 를 올리지 못해(정상매수 odno
+    로 덮임) 다음 실행에도 워터마크 위에 남습니다. 아래를 모두 만족할 때만 "반영됨"입니다.
+      - 등록 주문이고 제출 세션이 행의 세션과 명시적으로 같으며 리버스 주문이 아님
+        (리버스는 별도 정산)
+      - 수량 마커가 유효하고(엄격 판정) 체결수량이 반영수량과 **같음**
+      - 금액 마커가 명시된 유한 수이고, 체결금액이 **확정**이며 반영금액과 허용오차 안에서 같음
+    마커 누락·이상, 금액 미확정, 추가 체결·정정은 모두 "새 체결"로 남깁니다.
+    """
+    meta = (state.get("orders_meta") or {}).get(str(odno))
+    if not isinstance(meta, dict) or meta.get("reverse_action"):
+        return False
+    # 같은 번호의 다른 날짜 행(주문번호 재사용)을 반영된 체결로 오인하지 않도록, 등록 메타의
+    # 제출 세션과 행의 세션이 **둘 다 명시되고 같을 때만** 인정합니다 (브로커 무관, 불명=새 체결).
+    submitted = _submitted_us_session_date("", meta.get("submitted_session", ""))
+    if not _is_real_session_date(submitted):
+        return False
+    # 행 쪽 세션도 **행 자체의 날짜 필드**로 확인될 때만 인정합니다. ord_dt 가 비었거나 실재하지
+    # 않는 날짜면, 헬퍼가 워터마크용 ord_datetime_utc 로 대신 계산한 값을 신뢰하지 않습니다.
+    # KST 날짜 컨벤션 브로커(MERITZ/TOSS)는 시각(ord_tmd)도 있어야 ET 세션을 알 수 있습니다.
+    if not _is_real_session_date(str(row.get("ord_dt", "") or "")):
+        return False
+    if "ord_tmd" not in row:
+        return False  # 세션 헬퍼는 ord_tmd 키가 있을 때만 ord_dt 를 세션으로 씁니다(모든 어댑터가 제공)
+    if row.get("_ord_dt_is_kst_date"):
+        # 세션 헬퍼와 같은 해석(KST 날짜+시각)이 **실제로 성공**해야 합니다. 실패하면 헬퍼가 워터마크용
+        # ord_datetime_utc 로 대신 계산하므로 신뢰하지 않습니다 (예: ord_tmd="999999").
+        tmd = str(row.get("ord_tmd", "") or "").strip()
+        try:
+            if not tmd.isdigit():
+                return False
+            datetime.strptime(str(row.get("ord_dt", "")) + tmd.zfill(6), "%Y%m%d%H%M%S")
+        except ValueError:
+            return False
+    # 공백을 정리한 ord_tmd 로 세션을 계산합니다 (헬퍼는 원문을 파싱하다 실패하면 UTC 로 대체함)
+    row_session = _order_us_session_date(dict(row, ord_tmd=str(row.get("ord_tmd", "") or "").strip()))
+    if row_session is None or submitted != row_session:
+        return False
+    valid, processed_qty = _parse_processed_qty_marker(meta)
+    if not valid:
+        return False
+    raw_amount = meta.get("processed_filled_amount")
+    if raw_amount is None or isinstance(raw_amount, bool):
+        return False
+    # 수량·금액은 float 반올림(예: "3.0000000000000001" → 3.0)을 거치지 않고 문자열 그대로
+    # Decimal 로 비교합니다. 비정수·비유한·비정상 크기/정밀도 값은 반영됨으로 인정하지 않습니다.
+    try:
+        processed_amount = Decimal(str(raw_amount))
+        filled_qty = Decimal(str(row.get("ft_ccld_qty", "0") or "0").strip())
+        filled_amount = Decimal(str(row.get("ft_ccld_amt3", "0") or "0").strip())
+    except (InvalidOperation, ValueError):
+        return False
+    if not (processed_amount.is_finite() and filled_amount.is_finite() and filled_qty.is_finite()):
+        return False
+    limit = Decimal("1e12")
+    if (processed_amount.copy_abs() >= limit or filled_amount.copy_abs() >= limit
+            or filled_qty.copy_abs() >= limit):
+        return False  # 과대 값(지수 폭주 포함)은 연산하지 않습니다
+    # 어댑터는 float 곱셈 결과를 문자열로 줍니다 (예: NHPLUG 10.1×3 → "30.299999999999997", 소수 15자리).
+    # 그 정도는 정상이므로 막지 않되, 연산이 **정확**하도록(반올림으로 $0.01 초과를 가리지 않도록)
+    # 소수 30자리까지만 허용하고 그 이상은 새 체결로 둡니다. 두 값 모두 반올림·quantize 없이 비교합니다.
+    if (filled_amount.as_tuple().exponent < -30 or processed_amount.as_tuple().exponent < -30
+            or filled_qty.as_tuple().exponent < -30):
+        return False
+    if filled_qty != filled_qty.to_integral_value():
+        return False  # 비정수 체결수량은 절삭·반올림하지 않고 새 체결로 둡니다
+    # 반영분과 **일치**할 때만 인정합니다. 누적 수량·금액이 줄어든 응답(정정·오류 응답)은
+    # 반영 여부를 증명하지 못하므로 새 체결로 남겨 실패시킵니다.
+    if filled_qty <= 0 or filled_qty != processed_qty:
+        return False
+    if filled_amount <= 0:  # 금액 미확정은 반영 여부를 증명할 수 없음
+        return False
+    with localcontext() as ctx:
+        ctx.prec = 60  # 1e12 미만 + 소수 30자리 = 43자리 이하 → 뺄셈이 정확합니다
+        return abs(filled_amount - processed_amount) <= Decimal(str(FILL_AMOUNT_TOLERANCE))
+
+
 def _history_new_fill_odnos(state, order_history):
     """state 워터마크 이후 새로 반영될 체결의 odno 집합을 계산합니다.
 
@@ -1212,7 +1309,10 @@ def _history_new_fill_odnos(state, order_history):
                     newer = bool(odno and odno > last_ordno)
                 if not newer:
                     continue
-        odnos.add(str(row.get("odno") or ""))
+        odno_text = str(row.get("odno") or "")
+        if odno_text and _fill_already_applied(state, odno_text, row):
+            continue
+        odnos.add(odno_text)
 
     # 워터마크 이전 등록 주문의 지연 체결(부분체결 증가)도 "새 체결" 입니다.
     # 정산과 같은 조회표를 써야 합니다 (KIS 모의: 같은 번호의 체결 행 우선, 그 외는 마지막 행).
