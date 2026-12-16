@@ -258,7 +258,7 @@ def test_kst_row_with_unparseable_time_is_not_applied():
     assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row)
 
 
-@pytest.mark.parametrize("amount", ["1e1000000", "-1e1000000", "30.010000000000000000000000000001", "30.0000001"])
+@pytest.mark.parametrize("amount", ["1e1000000", "-1e1000000", "30.010000000000000000000000000001", "30.0100000000000000000000000000001"])
 def test_extreme_or_over_precise_amount_is_not_applied_and_never_raises(amount):
     row = dict(STALE, ft_ccld_amt3=amount)
     assert pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row) is False
@@ -272,3 +272,19 @@ def test_extreme_marker_amount_never_raises(marker):
 def test_float_accumulated_marker_still_matches():
     """반영 마커는 float 누적값일 수 있습니다 (29.999999999999996 ≈ 30.00)."""
     assert pipeline._fill_already_applied(_state(**{"200": _meta(3, 29.999999999999996)}), "200", STALE)
+
+
+def test_real_nhplug_float_string_amount_matches_its_marker():
+    """NHPLUG 어댑터 금액 "30.299999999999997"(10.1×3)이 같은 값의 마커와 일치해야 원래 오탐이 재발하지 않습니다."""
+    row = dict(STALE, ft_ccld_amt3="30.299999999999997")
+    assert pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.299999999999997)}), "200", row)
+
+
+def test_marker_rounding_cannot_hide_a_difference_over_tolerance():
+    row = dict(STALE, ft_ccld_amt3="30.01")
+    assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 29.9999996)}), "200", row)
+
+
+def test_kst_time_with_spaces_is_normalized_before_session_lookup():
+    row = dict(STALE, _ord_dt_is_kst_date=True, ord_dt="20261216", ord_tmd=" 041000 ")
+    assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row)

@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -1232,7 +1232,8 @@ def _fill_already_applied(state, odno, row):
             datetime.strptime(str(row.get("ord_dt", "")) + tmd.zfill(6), "%Y%m%d%H%M%S")
         except ValueError:
             return False
-    row_session = _order_us_session_date(row)
+    # 공백을 정리한 ord_tmd 로 세션을 계산합니다 (헬퍼는 원문을 파싱하다 실패하면 UTC 로 대체함)
+    row_session = _order_us_session_date(dict(row, ord_tmd=str(row.get("ord_tmd", "") or "").strip()))
     if row_session is None or submitted != row_session:
         return False
     valid, processed_qty = _parse_processed_qty_marker(meta)
@@ -1255,8 +1256,12 @@ def _fill_already_applied(state, odno, row):
     if (processed_amount.copy_abs() >= limit or filled_amount.copy_abs() >= limit
             or filled_qty.copy_abs() >= limit):
         return False  # 과대 값(지수 폭주 포함)은 연산하지 않습니다
-    if filled_amount.as_tuple().exponent < -6:
-        return False  # 센트 단위 비교에서 의미 없는 초과 정밀도는 반올림으로 가리지 않습니다
+    # 어댑터는 float 곱셈 결과를 문자열로 줍니다 (예: NHPLUG 10.1×3 → "30.299999999999997", 소수 15자리).
+    # 그 정도는 정상이므로 막지 않되, 연산이 **정확**하도록(반올림으로 $0.01 초과를 가리지 않도록)
+    # 소수 30자리까지만 허용하고 그 이상은 새 체결로 둡니다. 두 값 모두 반올림·quantize 없이 비교합니다.
+    if (filled_amount.as_tuple().exponent < -30 or processed_amount.as_tuple().exponent < -30
+            or filled_qty.as_tuple().exponent < -30):
+        return False
     if filled_qty != filled_qty.to_integral_value():
         return False  # 비정수 체결수량은 절삭·반올림하지 않고 새 체결로 둡니다
     # 반영분과 **일치**할 때만 인정합니다. 누적 수량·금액이 줄어든 응답(정정·오류 응답)은
@@ -1265,8 +1270,9 @@ def _fill_already_applied(state, odno, row):
         return False
     if filled_amount <= 0:  # 금액 미확정은 반영 여부를 증명할 수 없음
         return False
-    micro = Decimal("0.000001")  # 반영 마커는 float 누적값(예: 29.999999999999996)이므로 마이크로 단위로 정리
-    return abs(filled_amount - processed_amount.quantize(micro)) <= Decimal(str(FILL_AMOUNT_TOLERANCE))
+    with localcontext() as ctx:
+        ctx.prec = 60  # 1e12 미만 + 소수 30자리 = 43자리 이하 → 뺄셈이 정확합니다
+        return abs(filled_amount - processed_amount) <= Decimal(str(FILL_AMOUNT_TOLERANCE))
 
 
 def _history_new_fill_odnos(state, order_history):
