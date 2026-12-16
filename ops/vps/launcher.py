@@ -16,8 +16,8 @@ VPS 에서 대신합니다. 단계 조율은 Actions 와 **같은** `ops/run_lif
 실행마다 새 작업 디렉터리를 씁니다 (Actions 의 새 러너와 같은 조건). 봇 스텝은 시작할 때
 `odno-map-*.jsonl` 을 지우므로, 디렉터리를 재사용하면 이전 실행의 근거가 사라집니다.
 
-아직 LIVE 는 실행할 수 없습니다 (`LIVE_ENABLED`). 중단·과거 state 복원을 막는 게이트가
-들어오기 전입니다.
+실행 게이트(`gate.py`)가 state 확정 이력(head-log)과 hold 를 확인합니다. LIVE 는 여전히
+실행할 수 없습니다 (`LIVE_ENABLED`) — 게이트의 장애 훈련과 백업이 갖춰지기 전입니다.
 """
 import argparse
 import fcntl
@@ -33,6 +33,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 RELEASE_DIR = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import gate  # noqa: E402
 
 # 게이트(hold·head 확인)가 구현되기 전에는 실제 주문 경로를 열지 않습니다.
 # 설정 파일이나 환경변수로 켤 수 없습니다.
@@ -435,12 +438,19 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
         (account_dir / "runs").mkdir(exist_ok=True)
         bind_account_dir(account_dir, key)
         check_state(account_dir, symbols)
+        try:
+            control, state_before = gate.preflight(
+                account_dir, secrets, config["NHPLUG_STATE_EPOCH"], symbols)
+        except gate.GateRefused as error:
+            raise Refused(f"게이트: {error}") from error
 
         now = now or datetime.now(timezone.utc)
         run_id = f"vps-{now:%Y%m%dT%H%M%SZ}-{os.getpid()}"
         run_dir = account_dir / "runs" / run_id
         run_dir.mkdir()  # 이미 있으면 실패 — 이전 실행의 근거를 덮어쓰지 않습니다.
         (run_dir / "tmp").mkdir()
+        # 실행이 확정되기 전에는 남습니다. 도중에 죽으면 다음 실행이 hold 로 전환합니다.
+        gate.mark_in_progress(control, run_id, state_before, revision)
         for name in WORK_LINKS:
             (run_dir / name).symlink_to(release / name)
 
@@ -487,6 +497,12 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
             "verify": verify,
             "exit_code": 0 if succeeded else 1,
         }
+        result["stopped"] = stopped
+        decision, hold_reason = gate.finish(control, state_before, result, revision)
+        result["gate"] = decision
+        if decision == "hold":
+            result["exit_code"] = 1
+            result["reason"] = (result["reason"] + " " if result["reason"] else "") + f"[hold: {hold_reason}]"
         (run_dir / "result.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
         )

@@ -17,6 +17,7 @@ for _path in (ROOT, ROOT / "src", ROOT / "ops" / "vps", ROOT / "tests"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+import gate  # noqa: E402
 import launcher  # noqa: E402
 
 REVISION = "a" * 40
@@ -72,11 +73,22 @@ class Site:
         self.calls = tmp_path / "calls.log"
         self.envlog = tmp_path / "env.log"
 
-    def make_account(self, name, state=None):
+    def make_account(self, name, state=None, acct_no="00000000", init_head=True):
         account = self.tmp / f"acct-{name}"
         (account / "state").mkdir(parents=True)
-        state = {"TQQQ": {"T": 0.0}, "SOXL": {"T": 0.0}} if state is None else state
+        if state is None:
+            import nhplug_manual_state
+
+            guard = nhplug_manual_state.expected_guard(
+                {**SECRETS, "NHPLUG_ACCT_NO": acct_no}, "3")
+            state = {s: {"T": 0.0, "account_guard": guard} for s in ("TQQQ", "SOXL")}
         (account / "state" / ".state.json").write_text(json.dumps(state))
+        if init_head and state:
+            secrets = {**SECRETS, "NHPLUG_ACCT_NO": acct_no}
+            try:
+                gate.init(account, secrets, "3", "TQQQ:NAS,SOXL:AMS", REVISION)
+            except gate.GateRefused:
+                pass
         return account
 
     def config(self, account=None, extra="", hook="", stub=None, **overrides):
@@ -226,7 +238,7 @@ def test_account_directory_is_bound_to_one_account(site):
 
 def test_two_accounts_use_separate_locks_state_and_work(site):
     first = site.launch()
-    other = site.make_account("b")
+    other = site.make_account("b", acct_no="11111111")
     site.environ["NHPLUG_ACCT_NO"] = "11111111"
     second = site.launch(account=other)
     assert len(list(site.locks.iterdir())) == 2
@@ -340,7 +352,7 @@ def test_dry_with_missing_evidence_is_not_a_success(site, symbols):
 
 
 def test_previous_run_evidence_survives_the_next_run(site):
-    hook = 'open("odno-map-" + os.environ["RUN_ID"] + ".jsonl", "w").write("{}")\n'
+    hook = _evidence_hook("DRY", False) + 'open("odno-map-" + os.environ["RUN_ID"] + ".jsonl", "w").write("{}")\n'
     first = site.launch(hook=hook)
     ledger = Path(first["run_dir"]) / f"odno-map-{first['run_id']}.jsonl"
     assert ledger.exists()

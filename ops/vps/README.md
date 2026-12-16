@@ -23,3 +23,12 @@
 - LIVE 실행(`LIVE_ENABLED = False`), 중단·과거 state 복원 차단(hold·head 확인)
 - 백업·보존 기간, systemd unit
 - 실행 디렉터리의 주문번호 원장(`odno-map-*.jsonl`)은 평문입니다. 암호화·보존은 백업 작업에서 다룹니다.
+
+## 실행 게이트 (gate.py)
+`ACCOUNT_DIR/control/` 의 `head-log`(추가 전용, 줄마다 이전 줄의 sha256), `in-progress`, `hold`.
+- **시작 전**: hold 없음 → in-progress 없음 → head-log 사슬 정상 → state sha256 이 마지막 head 와 같음 → state 의 모든 종목 기록이 기대 계좌 가드(epoch·계좌 지문)와 같음. 미확정 실행·사슬 이상·state 불일치는 hold 로 남기고 시작하지 않습니다 (계좌 가드 불일치는 거부만).
+- **확정**: 정상 종료 + 최종 스냅샷 + 검산 통과 + 미해결 fence 없음일 때만 head 를 갱신합니다. 정산 시도 전에 멈춘 `NOT_STARTED`(state 불변)도 확정합니다. 중단·timeout·signal·재부팅·검산 실패·완료 여부 불명은 head 를 갱신하지 않고 **hold**.
+- **도구**: `gate.py init`(첫 head, 사람이 state 확인 뒤), `status`, `release --reason … --state-sha256 …`(브로커 대사 뒤 사람이 해제, 현재 state sha256 을 직접 입력).
+- hold 는 자동으로 풀리지 않고, state 를 원래대로 돌려도 풀리지 않습니다. 해제 항목(release)도 head-log 에 남습니다.
+- **한계**: state 와 head-log 가 함께 과거로 되돌려지면 이 호스트에서는 알 수 없습니다 (백업 manifest 대조는 백업 작업). 마지막 줄만 바꾸는 변조도 외부 증인이 필요합니다. 해제 전 SETTLE 을 실행하지 마세요 (미등록 체결이 T 에 반영될 수 있음).
+- LIVE 는 여전히 거부합니다.
