@@ -233,6 +233,9 @@ def lock_account(lock_dir, key):
     except BlockingIOError:
         os.close(descriptor)
         raise Refused("같은 계좌의 실행이 이미 진행 중입니다")
+    except BaseException:
+        os.close(descriptor)
+        raise
     return descriptor
 
 

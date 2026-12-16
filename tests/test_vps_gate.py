@@ -723,3 +723,18 @@ def test_init_binds_only_under_lock_after_guard_check(site):
     finally:
         os.close(descriptor)
     assert not (account / "control" / "account-key").exists()
+
+
+def test_lock_account_closes_fd_on_unexpected_flock_error(site, monkeypatch):
+    import errno
+    import fcntl
+
+    def boom(*args):
+        raise OSError(errno.EIO, "io")
+
+    before = set(os.listdir("/proc/self/fd"))
+    monkeypatch.setattr(fcntl, "flock", boom)
+    with pytest.raises(OSError):
+        launcher.lock_account(site.locks, "nhplug-test")
+    monkeypatch.undo()
+    assert set(os.listdir("/proc/self/fd")) - before <= set()
