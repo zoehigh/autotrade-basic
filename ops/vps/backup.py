@@ -322,8 +322,10 @@ def _create_locked(account, backup_dir, recovery_key, verifier_key, now):
         problem = _entry_files_problem(backup_dir, index[-1])
         if problem:
             raise BackupError(f"기존 백업 {index[-1]['seq']} 이상: {problem}")
-        # 일관성은 평문 색인이 아니라 manifest 로 확인합니다 (일관되지 않았으면 다시 백업).
-        previous = json.loads(decrypt((Path(backup_dir) / index[-1]["manifest_file"]).read_bytes(), verifier_key))
+        # 일관성·무결성은 평문 색인이 아니라 manifest 로 확인합니다 (일관되지 않았으면 다시 백업).
+        previous, problem = _checked_manifest(backup_dir, index[-1], verifier_key, generation, last_line)
+        if problem:
+            raise BackupError(f"기존 {problem}")
         if previous.get("consistent") is True:
             return {"status": "ALREADY_BACKED_UP", "seq": index[-1]["seq"], "head_generation": generation}
     state_sha = _sha(files["state/.state.json"])
@@ -358,6 +360,21 @@ def _create_locked(account, backup_dir, recovery_key, verifier_key, now):
     return {"status": "BACKED_UP", "seq": seq, "head_generation": generation, "consistent": consistent}
 
 
+def _checked_manifest(backup_dir, entry, verifier_key, generation, last_line):
+    """색인 항목이 가리키는 manifest 를 복호화해 순번·head·bundle hash 를 확인합니다. (manifest, 문제 문구)."""
+    try:
+        manifest = json.loads(decrypt((Path(backup_dir) / entry["manifest_file"]).read_bytes(), verifier_key))
+        bundle_sha = _sha((Path(backup_dir) / entry["bundle_file"]).read_bytes())
+    except (BackupError, ValueError, OSError, KeyError):
+        return None, f"백업 {entry.get('seq')} 의 manifest 를 확인할 수 없습니다"
+    if (manifest.get("seq") != entry.get("seq") or manifest.get("head_generation") != generation
+            or manifest.get("head_last_line_sha256") != last_line):
+        return None, f"백업 {entry.get('seq')} 의 manifest 가 색인·현재 head 와 다릅니다"
+    if bundle_sha != manifest.get("bundle_sha256"):
+        return None, f"백업 {entry.get('seq')} 의 bundle 이 manifest 와 다릅니다"
+    return manifest, ""
+
+
 def check_fresh(account_dir, backup_dir, verifier_key=None):
     """운영 호스트의 시작 전 확인: 마지막 확정 generation 이 **일관된 상태로** 백업돼 있어야 합니다. 아니면 GateRefused.
 
@@ -376,15 +393,9 @@ def check_fresh(account_dir, backup_dir, verifier_key=None):
         if problem:
             raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 이상: {problem}")
         if verifier_key:
-            try:
-                manifest = json.loads(decrypt((Path(backup_dir) / last["manifest_file"]).read_bytes(), verifier_key))
-            except (BackupError, ValueError) as error:
-                raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 의 manifest 를 확인할 수 없습니다") from error
-            if (manifest.get("head_generation") != generation or manifest.get("head_last_line_sha256") != last_line
-                    or manifest.get("seq") != last.get("seq")):
-                raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 의 manifest 가 색인·현재 head 와 다릅니다")
-            if _sha((Path(backup_dir) / last["bundle_file"]).read_bytes()) != manifest.get("bundle_sha256"):
-                raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 의 bundle 이 manifest 와 다릅니다")
+            manifest, problem = _checked_manifest(backup_dir, last, verifier_key, generation, last_line)
+            if problem:
+                raise gate.GateRefused(f"마지막 {problem}")
             if not manifest.get("consistent"):
                 raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 는 일관되지 않은 상태입니다 — 다시 백업해야 합니다")
         elif last.get("consistent") is not True:

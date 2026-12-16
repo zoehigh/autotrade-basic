@@ -720,3 +720,30 @@ def test_overlong_keys_are_rejected_for_verify_and_restore_too(site, box, tmp_pa
         backup.restore(box / "bundle-000001.tar.gpg", "k" * 20000, tmp_path / "r")
     findings, _ = backup.verify(box, "k" * 20000, witness(tmp_path))
     assert any(f.startswith("TAMPERED") for f in findings) and not witness(tmp_path).exists()
+
+
+def test_create_does_not_trust_a_swapped_bundle_or_a_reused_manifest(site, box):
+    make(site, box)
+    entries = backup.read_index(box)
+    fake = backup.encrypt(b"not the real bundle", RK)
+    (box / "bundle-000001.tar.gpg").write_bytes(fake)
+    entries[-1]["bundle_sha256"] = backup._sha(fake)
+    (box / "index.jsonl").write_text(json.dumps(entries[-1], sort_keys=True) + "\n")
+    with pytest.raises(backup.BackupError, match="bundle 이 manifest"):
+        backup.create(site.account, box, RK, VK)
+
+
+def test_create_rejects_an_index_row_that_points_to_an_older_manifest(site, box):
+    path = site.account / "state" / ".state.json"
+    good = path.read_text()
+    make(site, box)  # seq 1, 일관
+    time.sleep(1.1)
+    ok_run(site)
+    path.write_text(path.read_text() + " ")
+    make(site, box)  # seq 2, 일관되지 않음
+    path.write_text(json.dumps(json.loads(good)))
+    entries = backup.read_index(box)
+    entries[1]["manifest_file"], entries[1]["manifest_sha256"] = entries[0]["manifest_file"], entries[0]["manifest_sha256"]
+    (box / "index.jsonl").write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in entries))
+    with pytest.raises(backup.BackupError, match="다릅니다"):
+        backup.create(site.account, box, RK, VK)
