@@ -490,7 +490,7 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
             control, state_before = gate.preflight(
                 account_dir, secrets, config["NHPLUG_STATE_EPOCH"], symbols)
             if backup_keys:  # 마지막 확정 generation 이 백업돼 있지 않으면 시작하지 않습니다.
-                backup.check_fresh(account_dir, config["BACKUP_DIR"])
+                backup.check_fresh(account_dir, config["BACKUP_DIR"], backup_keys[1])
         except gate.GateRefused as error:
             raise Refused(f"게이트: {error}") from error
 

@@ -613,3 +613,60 @@ def test_concurrent_verifiers_are_serialized_by_the_witness_lock(site, box, tmp_
     os.close(lock)
     thread.join(10)
     assert done and done[0][0] == []
+
+
+# ── 2차 리뷰 반영 ────────────────────────────────────────────────
+
+
+def test_index_forged_to_new_generation_is_caught_by_manifest_content(site, box):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)  # generation 2, 백업은 아직 1
+    control = gate.Control(site.account)
+    generation, last_line = backup._head_summary(control)[:2]
+    entries = backup.read_index(box)
+    entries[-1].update(head_generation=generation, head_last_line_sha256=last_line)
+    (box / "index.jsonl").write_text(json.dumps(entries[-1], sort_keys=True) + "\n")
+    assert backup.check_fresh(site.account, box)  # 색인만 보면 통과하지만
+    with pytest.raises(gate.GateRefused, match="manifest 가"):
+        backup.check_fresh(site.account, box, VK)
+
+
+def test_inconsistent_backup_does_not_satisfy_the_start_gate_and_is_redone(site, box):
+    path = site.account / "state" / ".state.json"
+    good = path.read_text()
+    path.write_text(good + " ")
+    assert make(site, box)["consistent"] is False
+    with pytest.raises(gate.GateRefused, match="일관되지"):
+        backup.check_fresh(site.account, box, VK)
+    with pytest.raises(gate.GateRefused, match="일관되지"):
+        backup.check_fresh(site.account, box)
+    path.write_text(good)  # 정상 state 로 되돌린 뒤 같은 generation 을 다시 백업
+    again = backup.create(site.account, box, RK, VK)
+    assert again["status"] == "BACKED_UP" and again["seq"] == 2 and again["consistent"] is True
+    assert backup.check_fresh(site.account, box, VK)["seq"] == 2
+
+
+def test_orphan_bundle_is_preserved_not_deleted(site, box):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)
+    (box / "bundle-000002.tar.gpg").write_bytes(b"possibly the only recoverable copy")
+    assert backup.create(site.account, box, RK, VK)["seq"] == 2
+    kept = list(box.glob("orphan-bundle-000002.tar.gpg.*"))
+    assert len(kept) == 1 and kept[0].read_bytes() == b"possibly the only recoverable copy"
+
+
+def test_account_change_inside_a_first_time_verification_is_reported(site, box, tmp_path):
+    make(site, box)
+    time.sleep(1.1)
+    (site.account / "control" / "account-key").write_text("nhplug-" + "f" * 32 + "\n")
+    gate.Control(site.account).set_hold("계좌 표식 변경 테스트")
+    backup.create(site.account, box, RK, VK)
+    findings, state = backup.verify(box, VK, witness(tmp_path))
+    assert any(f.startswith("ACCOUNT_CHANGED") for f in findings) and state["seq"] == 1
+
+
+def test_overlong_key_is_rejected_before_gpg(site, box):
+    with pytest.raises(backup.BackupError):
+        backup.create(site.account, box, "k" * 20000, VK)

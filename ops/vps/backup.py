@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -61,8 +62,8 @@ def _now(now=None):
 
 def check_keys(recovery, verifier):
     for name, key in (("BACKUP_RECOVERY_KEY", recovery), ("BACKUP_VERIFIER_KEY", verifier)):
-        if not key or len(key) < MIN_KEY_LENGTH or "\n" in key or "\r" in key:
-            raise BackupError(f"{name} 가 없거나 {MIN_KEY_LENGTH}자 미만이거나 줄바꿈이 있습니다")
+        if not key or not MIN_KEY_LENGTH <= len(key) <= 1024 or "\n" in key or "\r" in key:
+            raise BackupError(f"{name} 가 없거나 {MIN_KEY_LENGTH}~1024자가 아니거나 줄바꿈이 있습니다")
     if recovery == verifier:
         raise BackupError("복구용 키와 검산용 키는 달라야 합니다")
 
@@ -233,8 +234,9 @@ def _recover_orphans(backup_dir, index, verifier_key):
             _append_index(backup_dir, entry)
             index.append(entry)
             last = seq
-        elif seq in bundles:  # manifest 가 없으면 아직 아무도 본 적 없는 미완성 게시
-            bundles[seq].unlink()
+        elif seq in bundles:  # manifest 가 없으면 아직 아무도 본 적 없는 미완성 게시 — 지우지 않고 치워 둡니다
+            os.rename(bundles[seq], bundles[seq].with_name(f"orphan-{bundles[seq].name}.{int(time.time())}"))
+            gate._fsync_dir(Path(backup_dir))
         else:
             raise BackupError(f"manifest {seq} 만 있고 bundle 이 없습니다 — 사람이 확인해야 합니다")
     return index
@@ -244,7 +246,7 @@ def _index_entry(manifest, manifest_sha):
     seq = manifest["seq"]
     return {"seq": seq, "head_generation": manifest["head_generation"],
             "head_last_line_sha256": manifest["head_last_line_sha256"],
-            "fingerprint": manifest["fingerprint"],
+            "fingerprint": manifest.get("fingerprint", ""), "consistent": bool(manifest.get("consistent")),
             "manifest_file": f"manifest-{seq:06d}.json.gpg", "manifest_sha256": manifest_sha,
             "bundle_file": f"bundle-{seq:06d}.tar.gpg", "bundle_sha256": manifest["bundle_sha256"],
             "created_at": manifest["created_at"]}
@@ -311,7 +313,7 @@ def _create_locked(account, backup_dir, recovery_key, verifier_key, now):
     marker = control.in_progress.exists() or control.in_progress.is_symlink()
     fingerprint = _sha(json.dumps([latest_run, holding, marker], ensure_ascii=False).encode("utf-8"))
     if index and index[-1].get("head_generation") == generation and index[-1].get("head_last_line_sha256") == last_line \
-            and index[-1].get("fingerprint") == fingerprint:
+            and index[-1].get("fingerprint") == fingerprint and index[-1].get("consistent") is True:
         problem = _entry_files_problem(backup_dir, index[-1])
         if problem:
             raise BackupError(f"기존 백업 {index[-1]['seq']} 이상: {problem}")
@@ -348,8 +350,10 @@ def _create_locked(account, backup_dir, recovery_key, verifier_key, now):
     return {"status": "BACKED_UP", "seq": seq, "head_generation": generation, "consistent": consistent}
 
 
-def check_fresh(account_dir, backup_dir):
-    """운영 호스트의 시작 전 확인: 마지막 확정 generation 이 백업돼 있어야 합니다. 아니면 GateRefused."""
+def check_fresh(account_dir, backup_dir, verifier_key=None):
+    """운영 호스트의 시작 전 확인: 마지막 확정 generation 이 **일관된 상태로** 백업돼 있어야 합니다. 아니면 GateRefused.
+
+    `verifier_key` 가 있으면 색인이 아니라 manifest 의 내용(generation·head·일관성)으로 확인합니다."""
     control = gate.Control(account_dir)
     try:
         index = read_index(backup_dir)
@@ -363,6 +367,18 @@ def check_fresh(account_dir, backup_dir):
         problem = _entry_files_problem(backup_dir, last)
         if problem:
             raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 이상: {problem}")
+        if verifier_key:
+            try:
+                manifest = json.loads(decrypt((Path(backup_dir) / last["manifest_file"]).read_bytes(), verifier_key))
+            except (BackupError, ValueError) as error:
+                raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 의 manifest 를 확인할 수 없습니다") from error
+            if (manifest.get("head_generation") != generation or manifest.get("head_last_line_sha256") != last_line
+                    or manifest.get("seq") != last.get("seq")):
+                raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 의 manifest 가 색인·현재 head 와 다릅니다")
+            if not manifest.get("consistent"):
+                raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 는 일관되지 않은 상태입니다 — 다시 백업해야 합니다")
+        elif last.get("consistent") is not True:
+            raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 는 일관되지 않은 상태입니다 — 다시 백업해야 합니다")
         return last
     if isinstance(last.get("head_generation"), int) and last["head_generation"] > generation:
         raise gate.GateRefused("백업이 현재 head 보다 앞서 있습니다 — state·head-log 롤백 의심")
@@ -445,7 +461,7 @@ def _verify_locked(backup_dir, verifier_key, witness_path, max_age_hours, now):
                 findings.append(f"FORK: 이미 확인한 manifest {seq} 의 내용이 달라졌습니다")
                 break
             continue
-        if witness["account_key_sha256"] and manifest.get("account_key_sha256") != witness["account_key_sha256"]:
+        if state["account_key_sha256"] and manifest.get("account_key_sha256") != state["account_key_sha256"]:
             findings.append(f"ACCOUNT_CHANGED: manifest {seq} 의 계좌가 이전과 다릅니다")
             break
         generation = manifest.get("head_generation")
