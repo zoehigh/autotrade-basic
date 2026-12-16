@@ -253,6 +253,9 @@ def decide(control, before_sha256, result):
         fence = _unresolved_fence(control.state)
         if fence:
             return "hold", f"봇 시작 전 거부 — {fence}"
+        # 정산을 시도하지 않았으니 검산할 근거가 없는 것은 정상이지만, 최종 스냅샷은 만들어져야 합니다.
+        if not result.get("snapshot_ok"):
+            return "hold", "봇 시작 전 거부 — 최종 스냅샷을 만들지 못함"
         return "clear", ""
     return "hold", f"실행 실패({result.get('outcome', '?')}) — state 변경 또는 주문 여부를 확인해야 함"
 
@@ -305,17 +308,17 @@ def release_hold(account_dir, reason, state_sha256):
     control.read_head()  # 사슬이 깨졌으면 해제하지 않습니다.
     # 잔존 in-progress(중단·재부팅)는 해제 항목에 내용을 남기고 치웁니다. 호출자는 **계좌 잠금**을
     # 잡은 상태여야 하며(CLI 가 그렇게 합니다), 그러면 실행 중인 launcher 가 없다는 뜻입니다.
-    marker = None
-    if control.in_progress.exists():
+    has_marker = control.in_progress.exists() or control.in_progress.is_symlink()
+    fields = {"reason": reason.strip()}
+    if has_marker:
         try:
             marker = json.loads(control.in_progress.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            marker = {"unreadable": True}
-    fields = {"reason": reason.strip()}
-    if marker is not None:
-        fields["cleared_in_progress"] = marker
+            marker = None
+        # 객체가 아니거나 읽을 수 없는 표식도 내용을 보존한 채 치웁니다.
+        fields["cleared_in_progress"] = marker if isinstance(marker, dict) else {"unreadable": True}
     entry = control.append_head("release", current, **fields)
-    if marker is not None:
+    if has_marker:
         control.in_progress.unlink()
     control.hold.unlink()
     _fsync_dir(control.dir)

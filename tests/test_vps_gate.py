@@ -174,7 +174,8 @@ def test_failure_before_anything_started_does_not_hold(site, live):
 def test_decide_not_started_but_state_changed_holds(site):
     control = control_of(site)
     before = gate.sha256_file(control.state)
-    result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": ""}
+    result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": "",
+              "snapshot_ok": True}
     assert gate.decide(control, before, result)[0] == "clear"
     control.state.write_text(control.state.read_text() + " ")
     assert gate.decide(control, before, result)[0] == "hold"
@@ -189,9 +190,28 @@ def test_decide_not_started_with_unresolved_fence_holds(site):
     control.state.write_text(json.dumps(data))
     before = gate.sha256_file(control.state)
     result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": "",
-              "snapshot_ok": False, "verify": "failed"}
+              "snapshot_ok": True, "verify": "failed"}
     decision, reason = gate.decide(control, before, result)
     assert decision == "hold" and "pending_order_batch" in reason
+
+
+def test_decide_not_started_without_snapshot_holds(site):
+    control = control_of(site)
+    result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": "",
+              "snapshot_ok": False, "verify": "failed"}
+    assert gate.decide(control, gate.sha256_file(control.state), result)[0] == "hold"
+    assert gate.decide(control, gate.sha256_file(control.state), {**result, "snapshot_ok": True})[0] == "clear"
+
+
+@pytest.mark.parametrize("content", ["null", "[]", "{broken", ""])
+def test_odd_in_progress_marker_is_preserved_and_cleared_on_release(site, content):
+    control = control_of(site)
+    control.in_progress.write_text(content)
+    control.set_hold("테스트 hold")
+    entry = gate.release_hold(
+        site.account, "브로커 대사 완료: 주문 없음", gate.sha256_file(control.state))
+    assert entry["cleared_in_progress"] == {"unreadable": True}
+    assert not control.in_progress.exists() and ok_run(site)["gate"] == "commit"
 
 
 def test_interrupted_leftover_can_be_released_by_a_person(site, monkeypatch):
