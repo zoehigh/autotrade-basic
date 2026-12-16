@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -1183,6 +1184,18 @@ def _mark_evidence_committed(path, evidence, committed, failure_reason=""):
 FILL_AMOUNT_TOLERANCE = 0.01
 
 
+def _is_real_session_date(ymd):
+    """YYYYMMDD(또는 None)가 실재하는 날짜인지 판정합니다."""
+    text = str(ymd or "")
+    if len(text) != 8 or not text.isdigit():
+        return False
+    try:
+        datetime.strptime(text, "%Y%m%d")
+    except ValueError:
+        return False
+    return True
+
+
 def _fill_already_applied(state, odno, row):
     """워터마크 위에 보이는 체결이 **이미 정산에 반영된** 등록 주문의 것인지 판정합니다.
 
@@ -1200,8 +1213,19 @@ def _fill_already_applied(state, odno, row):
     # 같은 번호의 다른 날짜 행(주문번호 재사용)을 반영된 체결로 오인하지 않도록, 등록 메타의
     # 제출 세션과 행의 세션이 **둘 다 명시되고 같을 때만** 인정합니다 (브로커 무관, 불명=새 체결).
     submitted = _submitted_us_session_date("", meta.get("submitted_session", ""))
+    if not _is_real_session_date(submitted):
+        return False
+    # 행 쪽 세션도 **행 자체의 날짜 필드**로 확인될 때만 인정합니다. ord_dt 가 비었거나 실재하지
+    # 않는 날짜면, 헬퍼가 워터마크용 ord_datetime_utc 로 대신 계산한 값을 신뢰하지 않습니다.
+    # KST 날짜 컨벤션 브로커(MERITZ/TOSS)는 시각(ord_tmd)도 있어야 ET 세션을 알 수 있습니다.
+    if not _is_real_session_date(str(row.get("ord_dt", "") or "")):
+        return False
+    if "ord_tmd" not in row:
+        return False  # 세션 헬퍼는 ord_tmd 키가 있을 때만 ord_dt 를 세션으로 씁니다(모든 어댑터가 제공)
+    if row.get("_ord_dt_is_kst_date") and not str(row.get("ord_tmd", "") or "").strip().isdigit():
+        return False
     row_session = _order_us_session_date(row)
-    if submitted is None or row_session is None or submitted != row_session:
+    if row_session is None or submitted != row_session:
         return False
     valid, processed_qty = _parse_processed_qty_marker(meta)
     if not valid:
@@ -1209,23 +1233,25 @@ def _fill_already_applied(state, odno, row):
     raw_amount = meta.get("processed_filled_amount")
     if raw_amount is None or isinstance(raw_amount, bool):
         return False
+    # 수량·금액은 float 반올림(예: "3.0000000000000001" → 3.0)을 거치지 않고 문자열 그대로
+    # Decimal 로 비교합니다. 비정수·비유한 수량은 반영됨으로 인정하지 않습니다.
     try:
-        processed_amount = float(raw_amount)
-        raw_qty = float(row.get("ft_ccld_qty", "0") or 0)
-        filled_amount = float(row.get("ft_ccld_amt3", "0") or 0)
-    except (TypeError, ValueError):
+        processed_amount = Decimal(str(raw_amount))
+        filled_qty = Decimal(str(row.get("ft_ccld_qty", "0") or "0").strip())
+        filled_amount = Decimal(str(row.get("ft_ccld_amt3", "0") or "0").strip())
+    except (InvalidOperation, ValueError):
         return False
-    if not (math.isfinite(processed_amount) and math.isfinite(filled_amount)
-            and math.isfinite(raw_qty) and raw_qty == int(raw_qty)):
-        return False  # 비정수·비유한 체결수량은 절삭하지 않고 새 체결로 둡니다
-    filled_qty = int(raw_qty)
+    if not (processed_amount.is_finite() and filled_amount.is_finite() and filled_qty.is_finite()):
+        return False
+    if filled_qty != filled_qty.to_integral_value():
+        return False  # 비정수 체결수량은 절삭·반올림하지 않고 새 체결로 둡니다
     # 반영분과 **일치**할 때만 인정합니다. 누적 수량·금액이 줄어든 응답(정정·오류 응답)은
     # 반영 여부를 증명하지 못하므로 새 체결로 남겨 실패시킵니다.
     if filled_qty <= 0 or filled_qty != processed_qty:
         return False
     if filled_amount <= 0:  # 금액 미확정은 반영 여부를 증명할 수 없음
         return False
-    return abs(filled_amount - processed_amount) <= FILL_AMOUNT_TOLERANCE
+    return abs(filled_amount - processed_amount) <= Decimal(str(FILL_AMOUNT_TOLERANCE))
 
 
 def _history_new_fill_odnos(state, order_history):

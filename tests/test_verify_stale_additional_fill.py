@@ -22,7 +22,7 @@ WATERMARK = "2026-12-14T19:10:00+00:00"
 def _row(odno, qty, amount, dt=WATERMARK, side="매수", ord_dt=None):
     return {
         "odno": odno, "ord_datetime_utc": dt, "ord_dt": ord_dt or dt[:10].replace("-", ""), "ft_ccld_qty": str(qty),
-        "ft_ccld_amt3": str(amount), "sll_buy_dvsn_cd_name": side, "ft_ord_qty": str(qty),
+        "ft_ccld_amt3": str(amount), "sll_buy_dvsn_cd_name": side, "ft_ord_qty": str(qty), "ord_tmd": "190000",
     }
 
 
@@ -211,3 +211,41 @@ def test_real_check_rejects_stale_fill_that_grew():
 def test_real_check_rejects_stale_fill_with_unconfirmed_amount():
     with pytest.raises(trading_bot.SymbolScopedError):
         _check([_row("200", 3, 0), _row("300", 4, 40.0, dt=TODAY)])
+
+
+# ── Codex 리뷰(P2·P2·P3) 반영: float 반올림, 행 쪽 세션 불명, 정확히 허용오차 경계 ─────────────
+
+def test_float_rounding_of_quantity_does_not_hide_a_new_fill():
+    """"3.0000000000000001" 은 float 로는 3.0 이지만 비정수이므로 반영됨으로 가리지 않습니다."""
+    row = dict(STALE, ft_ccld_qty="3.0000000000000001")
+    assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row)
+    assert pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", dict(STALE, ft_ccld_qty="3.0"))
+
+
+@pytest.mark.parametrize("row_fields, reason", [
+    ({"ord_tmd": None}, "ord_tmd 키 없음"),
+    ({"ord_dt": ""}, "행의 ord_dt 없음(워터마크용 ord_datetime_utc 로 대신 계산하면 안 됨)"),
+    ({"ord_dt": "20261340"}, "행의 ord_dt 가 실재하지 않는 날짜"),
+    ({"ord_dt": "20261215"}, "행의 세션이 제출 세션과 다름"),
+    ({"_ord_dt_is_kst_date": True, "ord_tmd": ""}, "KST 날짜 컨벤션인데 시각 없음"),
+])
+def test_row_session_must_be_explicit_and_equal(row_fields, reason):
+    row = dict(STALE, **row_fields)
+    if row.get("ord_tmd", 1) is None:
+        del row["ord_tmd"]
+    assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row), reason
+    assert "200" in pipeline._history_new_fill_odnos(_state(**{"200": _meta(3, 30.0)}), [row]), reason
+
+
+@pytest.mark.parametrize("submitted", ["2026-13-40", "20261340", "2026-12-1x"])
+def test_marker_submitted_session_must_be_a_real_date(submitted):
+    row = dict(STALE, ord_dt="20261340")
+    meta = _meta(3, 30.0, submitted_session=submitted)
+    assert not pipeline._fill_already_applied(_state(**{"200": meta}), "200", row)
+
+
+def test_amount_exactly_at_tolerance_boundary_is_applied():
+    """30.00 과 30.01 의 차이는 정확히 $0.01 — float 오차로 밖으로 판정되면 안 됩니다."""
+    row = dict(STALE, ft_ccld_amt3="30.01")
+    assert pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row)
+    assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", dict(STALE, ft_ccld_amt3="30.011"))
