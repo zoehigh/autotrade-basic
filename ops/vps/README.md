@@ -21,8 +21,8 @@
 
 ## 아직 없는 것
 - LIVE 실행(`LIVE_ENABLED = False`), 중단·과거 state 복원 차단(hold·head 확인)
-- 백업·보존 기간, systemd unit
-- 실행 디렉터리의 주문번호 원장(`odno-map-*.jsonl`)은 평문입니다. 암호화·보존은 백업 작업에서 다룹니다.
+- 보존 기간·주기 일정, systemd unit, 백업 복사본 전송 수단
+- 실행 디렉터리의 주문번호 원장(`odno-map-*.jsonl`)은 평문입니다. 백업 묶음 안에서는 복구용 키로 암호화됩니다.
 
 ## 실행 게이트 (gate.py)
 `ACCOUNT_DIR/control/` 의 `head-log`(추가 전용, 줄마다 이전 줄의 sha256), `in-progress`, `hold`.
@@ -33,3 +33,12 @@
 - hold 는 자동으로 풀리지 않고, state 를 원래대로 돌려도 풀리지 않습니다. 해제 항목(release)도 head-log 에 남습니다.
 - **한계**: state 와 head-log 가 함께 과거로 되돌려지면 이 호스트에서는 알 수 없습니다 (백업 manifest 대조는 백업 작업). 마지막 줄만 바꾸는 변조도 외부 증인이 필요합니다. 해제 전 SETTLE 을 실행하지 마세요 (미등록 체결이 T 에 반영될 수 있음).
 - LIVE 는 여전히 거부합니다.
+
+
+## 백업·복원·독립 대조 (backup.py)
+키 두 개를 **분리**합니다 (환경변수, 서로 다른 20자 이상): `BACKUP_RECOVERY_KEY`(복구용, 묶음 복호화)·`BACKUP_VERIFIER_KEY`(독립 검산용, manifest 만 복호화 — state 는 못 봅니다).
+- **`create --config`**: ACCOUNT_DIR 잠금 아래에서 state·head-log·계좌 표식과 가장 최근 실행의 `result.json`·`outputs`·정산 근거(`settlement-*`·`final-settlement-*`)·주문번호 원장을 `bundle-NNNNNN.tar.gpg` 로, generation·hash·seq 사슬을 `manifest-NNNNNN.json.gpg` 로 만들고 왕복 확인 뒤 `index.jsonl` 에 추가합니다 (추가 전용, 같은 generation 은 다시 만들지 않음). account.conf 에 `BACKUP_DIR` 이 있으면 런처가 확정(또는 hold) 직후 같은 잠금 아래에서 자동으로 합니다.
+- **안전한 차단**: `BACKUP_DIR` 이 설정되면 키가 없거나 같으면 시작하지 않고, **마지막 확정 generation 이 백업돼 있지 않으면 시작하지 않습니다**(백업 누락·실패·지연, `release` 직후 포함). 백업이 head 보다 앞서 있으면 롤백 의심으로 거부합니다. 백업 실패는 그 실행을 실패(종료코드 1)로 알리고 다음 시작을 막습니다. 첫 백업은 `gate.py init` 뒤 사람이 `create` 로 만듭니다.
+- **`verify --backup-dir <복사본> --witness <파일>`** (개발 VPS, 별도 호스트): 검산용 키로 manifest 를 풀어 witness(마지막으로 본 seq·generation·hash)와 대조합니다. 발견: `TAMPERED`·`FORK`(사슬·이미 본 manifest 변경)·`GAP`·`BACKUP_SET_ROLLBACK`(백업 수 감소)·`ROLLBACK`(head generation 감소)·`DIVERGED`(같은 generation 의 다른 hash)·`BUNDLE_MISSING/MISMATCH`·`ACCOUNT_CHANGED`·`INCONSISTENT`·`STALE`(기본 36시간)·`MISSING`. 변조·롤백 계열이 있으면 witness 를 갱신하지 않습니다. 종료코드 0 은 발견 없음.
+- **`restore --bundle … --target <빈 디렉터리> [--min-generation N]`**: 복구용 키로 풀어 파일 hash·state↔head-log 일치를 확인하고 **hold 를 건 채** 둡니다. 운영 ACCOUNT_DIR 을 덮어쓰지 않으며, 대사 뒤 `gate.py release` 가 필요합니다. witness 의 generation(`--min-generation`)보다 낮은 묶음은 거부합니다.
+- **한계**: 운영 호스트가 장악돼 검산용 키까지 쓰이면 거짓 manifest 를 만들 수 있습니다. 개발 VPS 가 복사본을 받는 수단과 주기, 보존 기간, 월 1회 복원 리허설 일정은 이 도구 밖(PR-F 이후)입니다. 운영 VPS 에는 설치하지 않았습니다.

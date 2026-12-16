@@ -13,3 +13,6 @@ RELEASE_REVISION=
 SYMBOLS=TQQQ:NAS,SOXL:AMS
 TQQQ_SEED=
 SOXL_SEED=
+# 선택: 백업 디렉터리(절대경로). 설정하면 BACKUP_RECOVERY_KEY·BACKUP_VERIFIER_KEY(서로 다른 20자 이상)가
+# 환경에 필요하고, 마지막 확정 generation 이 백업돼 있지 않으면 시작하지 않습니다.
+BACKUP_DIR=
