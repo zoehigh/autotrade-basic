@@ -16,8 +16,8 @@ VPS 에서 대신합니다. 단계 조율은 Actions 와 **같은** `ops/run_lif
 실행마다 새 작업 디렉터리를 씁니다 (Actions 의 새 러너와 같은 조건). 봇 스텝은 시작할 때
 `odno-map-*.jsonl` 을 지우므로, 디렉터리를 재사용하면 이전 실행의 근거가 사라집니다.
 
-아직 LIVE 는 실행할 수 없습니다 (`LIVE_ENABLED`). 중단·과거 state 복원을 막는 게이트가
-들어오기 전입니다.
+실행 게이트(`gate.py`)가 state 확정 이력(head-log)과 hold 를 확인합니다. LIVE 는 여전히
+실행할 수 없습니다 (`LIVE_ENABLED`) — 게이트의 장애 훈련과 백업이 갖춰지기 전입니다.
 """
 import argparse
 import fcntl
@@ -33,6 +33,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 RELEASE_DIR = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import gate  # noqa: E402
 
 # 게이트(hold·head 확인)가 구현되기 전에는 실제 주문 경로를 열지 않습니다.
 # 설정 파일이나 환경변수로 켤 수 없습니다.
@@ -230,6 +233,9 @@ def lock_account(lock_dir, key):
     except BlockingIOError:
         os.close(descriptor)
         raise Refused("같은 계좌의 실행이 이미 진행 중입니다")
+    except BaseException:
+        os.close(descriptor)
+        raise
     return descriptor
 
 
@@ -310,7 +316,7 @@ def run_lifecycle(env, run_dir, lock_fd, timeout_seconds):
             ["bash", "ops/run_lifecycle.sh"], cwd=run_dir, env=env, stdout=log,
             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
             # 런처가 죽어도 자식이 살아 있는 동안 계좌 잠금이 유지됩니다.
-            pass_fds=(lock_fd,),
+            pass_fds=tuple(lock_fd) if isinstance(lock_fd, tuple) else (lock_fd,),
         )
 
         def stop(reason):
@@ -346,12 +352,36 @@ def run_lifecycle(env, run_dir, lock_fd, timeout_seconds):
     return process.returncode, interrupted[0] if interrupted else ""
 
 
+# ops/run_lifecycle.sh 가 봇 시작 전 거부에서 남기는 고정 사유 (한 글자라도 다르면 손상으로 봅니다).
+# 가변 접미사가 붙는 "보류 상태 잔존: …" 은 잘림을 구별할 수 없어 clear 하지 않고 hold 합니다.
+NOT_STARTED_REASONS = ("세션 게이트 판정 실패", "세션 게이트 출력 오류", "프리장 대기 시간 예산 초과")
+
+
+def specific_not_started_reason(reason):
+    return reason in NOT_STARTED_REASONS
+
+
 def read_outputs(path):
-    if not path.exists():
-        return {}
-    return dict(
-        line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line
-    )
+    """lifecycle 출력을 읽습니다. 돌려주는 (값, 온전함): 파일이 없거나 마지막 줄이 잘렸거나
+    `key=value` 가 아닌 줄이 있으면 온전하지 않습니다 (호출자는 fail-closed)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, False
+    except (OSError, UnicodeDecodeError):
+        return {}, False
+    lines = text.split("\n")
+    complete = text.endswith("\n")
+    values, clean = {}, complete and bool(text)
+    for line in lines[:-1] if complete else lines:
+        if not line:
+            continue
+        if "=" not in line:
+            clean = False
+            continue
+        key, value = line.split("=", 1)
+        values[key] = value
+    return values, clean
 
 
 def run_python(code, env, run_dir, log_name):
@@ -432,23 +462,39 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
     lock_fd = lock_account(config["LOCK_DIR"], key)
     try:
         (account_dir / "control").mkdir(exist_ok=True)
+        try:
+            dir_lock_fd = gate.lock_account_dir(account_dir)
+        except gate.GateRefused as error:
+            raise Refused(f"게이트: {error}") from error
+        lock_fds = (lock_fd, dir_lock_fd)
         (account_dir / "runs").mkdir(exist_ok=True)
+        gate._fsync_dir(account_dir)
         bind_account_dir(account_dir, key)
         check_state(account_dir, symbols)
+        try:
+            control, state_before = gate.preflight(
+                account_dir, secrets, config["NHPLUG_STATE_EPOCH"], symbols)
+        except gate.GateRefused as error:
+            raise Refused(f"게이트: {error}") from error
 
         now = now or datetime.now(timezone.utc)
         run_id = f"vps-{now:%Y%m%dT%H%M%SZ}-{os.getpid()}"
         run_dir = account_dir / "runs" / run_id
         run_dir.mkdir()  # 이미 있으면 실패 — 이전 실행의 근거를 덮어쓰지 않습니다.
         (run_dir / "tmp").mkdir()
+        # result.json 까지의 경로(runs/<run_id>)가 전원 장애에도 남도록 상위 디렉터리를 먼저 확정합니다.
+        gate._fsync_dir(run_dir)
+        gate._fsync_dir(run_dir.parent)
+        # 실행이 확정되기 전에는 남습니다. 도중에 죽으면 다음 실행이 hold 로 전환합니다.
+        gate.mark_in_progress(control, run_id, state_before, revision)
         for name in WORK_LINKS:
             (run_dir / name).symlink_to(release / name)
 
         env = bot_env(config, secrets, release, run_dir, account_dir, run_id, revision)
         timeout = int(config.get("TIMEOUT_MINUTES", DEFAULT_TIMEOUT_MINUTES)) * 60
-        rc, stopped = run_lifecycle(env, run_dir, lock_fd, timeout)
+        rc, stopped = run_lifecycle(env, run_dir, lock_fds, timeout)
 
-        outputs = read_outputs(run_dir / "outputs")
+        outputs, outputs_ok = read_outputs(run_dir / "outputs")
         settlement = outputs.get("settlement_status", "")
         outcome = outputs.get("run_outcome", "") or "UNKNOWN"
         reason = outputs.get("run_reason", "")
@@ -486,13 +532,22 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
             "snapshot_ok": snapshot_ok,
             "verify": verify,
             "exit_code": 0 if succeeded else 1,
+            "outputs_ok": outputs_ok,
+            "state_may_change": outputs.get("state_may_change", ""),
+            "reason_specific": specific_not_started_reason(outputs.get("run_reason", "")),
         }
-        (run_dir / "result.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        result["stopped"] = stopped
+        # result.json 을 먼저 디스크에 확정한 뒤에야 head 확정·in-progress 제거를 합니다.
+        decision, hold_reason = gate.finish(
+            control, state_before, result, revision,
+            persist=lambda data: gate._write_atomic(
+                run_dir / "result.json", json.dumps(data, ensure_ascii=False, indent=2)),
         )
         notify(release, base_env(config, run_dir), secrets, config, summary_message(result))
         return result
     finally:
+        if "dir_lock_fd" in locals():
+            os.close(dir_lock_fd)
         os.close(lock_fd)
 
 
