@@ -624,3 +624,78 @@ def test_status_reports_dangling_symlink_in_progress(site):
     control = control_of(site)
     control.in_progress.symlink_to(site.tmp / "nowhere")
     assert gate.status(site.account)["in_progress"] is True
+
+
+# ── 2차 리뷰 반영 ────────────────────────────────────────────────
+
+
+def test_failed_init_does_not_bind_account_dir_to_wrong_account(site):
+    account = site.make_account("fresh2", init_head=False)
+    other = {**SECRETS, "NHPLUG_ACCT_NO": "99999999"}
+    with pytest.raises(gate.GateRefused, match="계좌 가드"):
+        gate.init(account, other, "3", "TQQQ:NAS,SOXL:AMS", REVISION, lock_dir=site.locks)
+    assert not (account / "control" / "account-key").exists()
+    entry = gate.init(account, SECRETS, "3", "TQQQ:NAS,SOXL:AMS", REVISION, lock_dir=site.locks)
+    assert entry["kind"] == "init"
+
+
+def test_release_refuses_while_account_dir_lock_is_held(site, tmp_path):
+    """LOCK_DIR 가 달라도 같은 ACCOUNT_DIR 의 실행 중에는 해제할 수 없습니다."""
+    path = _held_with(site, lambda d: None)
+    other_locks = tmp_path / "other-locks"
+    other_locks.mkdir()
+    descriptor = gate.lock_account_dir(site.account)
+    try:
+        with pytest.raises(gate.GateRefused, match="진행 중"):
+            release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(path), lock_dir=other_locks)
+    finally:
+        os.close(descriptor)
+    assert control_of(site).hold_reason() is not None
+
+
+def test_launch_refuses_while_account_dir_lock_is_held(site):
+    descriptor = gate.lock_account_dir(site.account)
+    try:
+        with pytest.raises(launcher.Refused, match="진행 중"):
+            site.launch()
+    finally:
+        os.close(descriptor)
+    assert site.phases() == []
+
+
+def test_release_rechecks_hold_inside_the_lock(site, monkeypatch):
+    path = _held_with(site, lambda d: None)
+    sha = gate.sha256_file(path)
+    original = gate._account_lock
+
+    def hold_removed_while_waiting(*args, **kwargs):
+        fds = original(*args, **kwargs)
+        control_of(site).hold.unlink()
+        return fds
+
+    monkeypatch.setattr(gate, "_account_lock", hold_removed_while_waiting)
+    with pytest.raises(gate.GateRefused, match="hold 가 없습니다"):
+        release(site, "브로커 대사 완료: 주문 없음", sha)
+    assert len(head(site)) == 1
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("세션 게이트 판정 실패", True), ("세션 게이트 출력 오류", True), ("프리장 대기 시간 예산 초과", True),
+    ("보류 상태 잔존: SOXL", True), ("보류 상태 잔존: ", False),
+    ("봇 실행 전 중단 (게이트/설정 확인)", False), ("봇 실행 전 중단 (게이트/설정 확안)", False),
+    ("세션 게이트 판정 실", False), ("", False),
+])
+def test_only_exact_lifecycle_rejection_reasons_count_as_specific(reason, expected):
+    assert launcher.specific_not_started_reason(reason) is expected
+
+
+def test_release_does_not_require_old_run_result_again(site):
+    """사람이 해제한 뒤(마지막 항목이 release)에는 이전 실행의 result.json 을 다시 요구하지 않습니다."""
+    result = ok_run(site)
+    (Path(result["run_dir"]) / "result.json").unlink()
+    time.sleep(1.1)
+    with pytest.raises(launcher.Refused):
+        ok_run(site)
+    release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(control_of(site).state))
+    time.sleep(1.1)
+    assert ok_run(site)["gate"] == "commit"

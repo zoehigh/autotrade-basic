@@ -323,21 +323,41 @@ def init(account_dir, secrets, epoch, symbols, release_revision, lock_dir=None):
     if lock_dir is not None:
         import launcher
 
+        if control.head_log.exists():
+            raise GateRefused("head-log 가 이미 있습니다")
+        if not control.state_ok():
+            raise GateRefused("state 파일이 없습니다")
+        check_account_guard(control, secrets, epoch, symbols)  # 가드가 맞는 계좌만 ACCOUNT_DIR 에 묶습니다.
         try:
             launcher.bind_account_dir(Path(account_dir), launcher.account_key(secrets, epoch))
         except launcher.Refused as error:
             raise GateRefused(str(error)) from error
-        lock_fd = _account_lock(lock_dir, secrets, epoch, account_dir)
+        lock_fds = _account_lock(lock_dir, secrets, epoch, account_dir)
         try:
             return init(account_dir, secrets, epoch, symbols, release_revision)
         finally:
-            os.close(lock_fd)
+            for descriptor in lock_fds:
+                os.close(descriptor)
     if control.head_log.exists():
         raise GateRefused("head-log 가 이미 있습니다")
     if not control.state_ok():
         raise GateRefused("state 파일이 없습니다")
     check_account_guard(control, secrets, epoch, symbols)
     return control.append_head("init", sha256_file(control.state), release=release_revision)
+
+
+def lock_account_dir(account_dir):
+    """ACCOUNT_DIR 자체의 잠금 — LOCK_DIR 설정이 달라도 같은 디렉터리의 실행·해제를 직렬화합니다."""
+    import fcntl
+
+    path = Path(account_dir) / "control" / "gate.lock"
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        raise GateRefused("이 ACCOUNT_DIR 의 실행·해제가 이미 진행 중입니다") from None
+    return descriptor
 
 
 def _account_lock(lock_dir, secrets, epoch, account_dir):
@@ -353,9 +373,14 @@ def _account_lock(lock_dir, secrets, epoch, account_dir):
     if bound != key:
         raise GateRefused("이 ACCOUNT_DIR 는 입력한 자격증명의 계좌가 아닙니다")
     try:
-        return launcher.lock_account(lock_dir, key)
+        first = launcher.lock_account(lock_dir, key)
     except launcher.Refused as error:
         raise GateRefused(str(error)) from error
+    try:
+        return first, lock_account_dir(account_dir)
+    except GateRefused:
+        os.close(first)
+        raise
 
 
 def release_hold(account_dir, reason, state_sha256, secrets, epoch, symbols, lock_dir):
@@ -368,14 +393,17 @@ def release_hold(account_dir, reason, state_sha256, secrets, epoch, symbols, loc
         raise GateRefused(f"해제 사유(대사 결과)를 {MIN_RELEASE_REASON}자 이상 적어야 합니다")
     if not HEX64.fullmatch(state_sha256 or ""):
         raise GateRefused("확인한 state sha256(64자리 hex)이 필요합니다")
-    lock_fd = _account_lock(lock_dir, secrets, epoch, account_dir)
+    lock_fds = _account_lock(lock_dir, secrets, epoch, account_dir)
     try:
         return _release_locked(control, reason, state_sha256, secrets, epoch, symbols)
     finally:
-        os.close(lock_fd)
+        for descriptor in lock_fds:
+            os.close(descriptor)
 
 
 def _release_locked(control, reason, state_sha256, secrets, epoch, symbols):
+    if control.hold_reason() is None:  # 잠금 대기 중에 다른 해제가 끝났을 수 있습니다.
+        raise GateRefused("hold 가 없습니다")
     if not control.state_ok():
         raise GateRefused("state 파일이 없습니다")
     if sha256_file(control.state) != state_sha256:

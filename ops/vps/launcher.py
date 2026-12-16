@@ -313,7 +313,7 @@ def run_lifecycle(env, run_dir, lock_fd, timeout_seconds):
             ["bash", "ops/run_lifecycle.sh"], cwd=run_dir, env=env, stdout=log,
             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
             # 런처가 죽어도 자식이 살아 있는 동안 계좌 잠금이 유지됩니다.
-            pass_fds=(lock_fd,),
+            pass_fds=tuple(lock_fd) if isinstance(lock_fd, tuple) else (lock_fd,),
         )
 
         def stop(reason):
@@ -349,7 +349,14 @@ def run_lifecycle(env, run_dir, lock_fd, timeout_seconds):
     return process.returncode, interrupted[0] if interrupted else ""
 
 
-DEFAULT_NOT_STARTED_REASON = "봇 실행 전 중단 (게이트/설정 확인)"
+# ops/run_lifecycle.sh 가 봇 시작 전 거부에서 남기는 정확한 사유 (한 글자라도 다르면 손상으로 봅니다).
+NOT_STARTED_REASONS = ("세션 게이트 판정 실패", "세션 게이트 출력 오류", "프리장 대기 시간 예산 초과")
+NOT_STARTED_REASON_PREFIX = "보류 상태 잔존: "
+
+
+def specific_not_started_reason(reason):
+    return reason in NOT_STARTED_REASONS or (
+        reason.startswith(NOT_STARTED_REASON_PREFIX) and len(reason) > len(NOT_STARTED_REASON_PREFIX))
 
 
 def read_outputs(path):
@@ -453,7 +460,13 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
     lock_fd = lock_account(config["LOCK_DIR"], key)
     try:
         (account_dir / "control").mkdir(exist_ok=True)
+        try:
+            dir_lock_fd = gate.lock_account_dir(account_dir)
+        except gate.GateRefused as error:
+            raise Refused(f"게이트: {error}") from error
+        lock_fds = (lock_fd, dir_lock_fd)
         (account_dir / "runs").mkdir(exist_ok=True)
+        gate._fsync_dir(account_dir)
         bind_account_dir(account_dir, key)
         check_state(account_dir, symbols)
         try:
@@ -467,6 +480,9 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
         run_dir = account_dir / "runs" / run_id
         run_dir.mkdir()  # 이미 있으면 실패 — 이전 실행의 근거를 덮어쓰지 않습니다.
         (run_dir / "tmp").mkdir()
+        # result.json 까지의 경로(runs/<run_id>)가 전원 장애에도 남도록 상위 디렉터리를 먼저 확정합니다.
+        gate._fsync_dir(run_dir)
+        gate._fsync_dir(run_dir.parent)
         # 실행이 확정되기 전에는 남습니다. 도중에 죽으면 다음 실행이 hold 로 전환합니다.
         gate.mark_in_progress(control, run_id, state_before, revision)
         for name in WORK_LINKS:
@@ -474,7 +490,7 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
 
         env = bot_env(config, secrets, release, run_dir, account_dir, run_id, revision)
         timeout = int(config.get("TIMEOUT_MINUTES", DEFAULT_TIMEOUT_MINUTES)) * 60
-        rc, stopped = run_lifecycle(env, run_dir, lock_fd, timeout)
+        rc, stopped = run_lifecycle(env, run_dir, lock_fds, timeout)
 
         outputs, outputs_ok = read_outputs(run_dir / "outputs")
         settlement = outputs.get("settlement_status", "")
@@ -516,8 +532,7 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
             "exit_code": 0 if succeeded else 1,
             "outputs_ok": outputs_ok,
             "state_may_change": outputs.get("state_may_change", ""),
-            "reason_specific": bool(outputs.get("run_reason"))
-            and outputs.get("run_reason") != DEFAULT_NOT_STARTED_REASON,
+            "reason_specific": specific_not_started_reason(outputs.get("run_reason", "")),
         }
         result["stopped"] = stopped
         # result.json 을 먼저 디스크에 확정한 뒤에야 head 확정·in-progress 제거를 합니다.
@@ -529,6 +544,8 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
         notify(release, base_env(config, run_dir), secrets, config, summary_message(result))
         return result
     finally:
+        if "dir_lock_fd" in locals():
+            os.close(dir_lock_fd)
         os.close(lock_fd)
 
 
