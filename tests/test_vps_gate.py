@@ -167,19 +167,51 @@ def test_failure_after_settlement_started_holds(site, live):
 def test_failure_before_anything_started_does_not_hold(site, live):
     result = site.launch(TRADE_MODE="LIVE", stub={"gate_rc": 1})
     assert result["outcome"] == "NOT_STARTED" and result["exit_code"] == 1
-    assert result["gate"] == "commit" and control_of(site).hold_reason() is None
-    assert head(site)[-1]["state_sha256"] == head(site)[0]["state_sha256"]
+    assert result["gate"] == "clear" and control_of(site).hold_reason() is None
+    assert len(head(site)) == 1 and not control_of(site).in_progress.exists()
 
 
 def test_decide_not_started_but_state_changed_holds(site):
     control = control_of(site)
     before = gate.sha256_file(control.state)
     result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": ""}
-    assert gate.decide(control, before, result)[0] == "commit"
+    assert gate.decide(control, before, result)[0] == "clear"
     control.state.write_text(control.state.read_text() + " ")
     assert gate.decide(control, before, result)[0] == "hold"
     result["settlement"] = "ATTEMPTED"
     assert gate.decide(control, gate.sha256_file(control.state), result)[0] == "hold"
+
+
+def test_decide_not_started_with_unresolved_fence_holds(site):
+    control = control_of(site)
+    data = json.loads(control.state.read_text())
+    data["SOXL"]["pending_order_batch"] = [1]
+    control.state.write_text(json.dumps(data))
+    before = gate.sha256_file(control.state)
+    result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": "",
+              "snapshot_ok": False, "verify": "failed"}
+    decision, reason = gate.decide(control, before, result)
+    assert decision == "hold" and "pending_order_batch" in reason
+
+
+def test_interrupted_leftover_can_be_released_by_a_person(site, monkeypatch):
+    def crash(*args, **kwargs):
+        raise OSError("power loss")
+
+    monkeypatch.setattr(gate, "finish", crash)
+    with pytest.raises(OSError):
+        ok_run(site)
+    monkeypatch.undo()
+    with pytest.raises(launcher.Refused, match="확정되지 않"):
+        ok_run(site)
+    control = control_of(site)
+    assert control.in_progress.exists() and control.hold_reason() is not None
+    marker = json.loads(control.in_progress.read_text())
+    entry = gate.release_hold(
+        site.account, "재부팅 뒤 브로커 대사 완료: 주문 없음", gate.sha256_file(control.state))
+    assert entry["cleared_in_progress"]["run_id"] == marker["run_id"]
+    assert not control.in_progress.exists() and control.hold_reason() is None
+    assert ok_run(site)["gate"] == "commit"
 
 
 def test_success_with_unresolved_fence_holds(site):
@@ -281,17 +313,13 @@ def test_release_requires_reason_hash_and_records_head(site):
     assert ok_run(site)["gate"] == "commit"
 
 
-def test_release_refuses_without_hold_or_with_in_progress_or_broken_chain(site):
+def test_release_refuses_without_hold_or_with_broken_chain(site):
     ok_run(site)  # 사슬 변조를 탐지하려면 항목이 둘 이상이어야 합니다 (마지막 줄 단독 변조는 외부 증인의 몫).
     sha = gate.sha256_file(site.account / "state" / ".state.json")
     with pytest.raises(gate.GateRefused, match="hold 가 없습니다"):
         gate.release_hold(site.account, "브로커 대사 완료: 주문 없음", sha)
     path = _hold(site)
     sha = gate.sha256_file(path)
-    (site.account / "control" / "in-progress").write_text("{}")
-    with pytest.raises(gate.GateRefused, match="in-progress"):
-        gate.release_hold(site.account, "브로커 대사 완료: 주문 없음", sha)
-    (site.account / "control" / "in-progress").unlink()
     _tamper(site, "edited")
     with pytest.raises(gate.GateRefused, match="사슬"):
         gate.release_hold(site.account, "브로커 대사 완료: 주문 없음", sha)

@@ -13,7 +13,8 @@
 
 실행이 끝났다고 확정하는 조건은 좁습니다 (`decide`). 중단·timeout·signal·재부팅·검산 실패·완료
 여부 불명은 head 를 갱신하지 않고 hold 로 남깁니다. 자동 해제는 없으며, hold 는 브로커와
-대사한 사람이 `release` 로 사유를 남기고 현재 state sha256 을 확인할 때만 풉니다.
+대사한 사람이 `release` 로 사유를 남기고 현재 state sha256 을 확인할 때만 풉니다 (잔존 in-progress 는 그때 해제
+항목에 내용을 남기고 치웁니다).
 
 한계: state 와 head-log 가 **함께** 과거로 되돌려지면(디스크 롤백) 이 호스트 안에서는 알 수
 없습니다. 외부 증인(백업 manifest 의 generation 대조)은 백업 작업에서 다룹니다.
@@ -244,19 +245,25 @@ def decide(control, before_sha256, result):
         if fence:
             return "hold", f"성공했지만 {fence}"
         return "commit", ""
-    # 실패: state 가 그대로이고 정산을 시도하지 않은 NOT_STARTED 만 '아무 일도 없었음'입니다.
-    if after == before_sha256 and not result.get("settlement") and result.get("outcome") == "NOT_STARTED":
-        return "commit", ""
+    # 실패: state 가 그대로이고 정산을 시도하지 않았으며 fence 도 없는 NOT_STARTED(봇 시작 전 거부)만
+    # '아무 일도 없었음'입니다. 확정 head 는 늘리지 않고 표식만 치웁니다 ("clear").
+    if result.get("outcome") == "NOT_STARTED" and not result.get("settlement"):
+        if after != before_sha256:
+            return "hold", "봇 시작 전 거부인데 state 가 바뀜"
+        fence = _unresolved_fence(control.state)
+        if fence:
+            return "hold", f"봇 시작 전 거부 — {fence}"
+        return "clear", ""
     return "hold", f"실행 실패({result.get('outcome', '?')}) — state 변경 또는 주문 여부를 확인해야 함"
 
 
 def finish(control, before_sha256, result, release_revision):
-    """결정에 따라 head 를 확정하거나 hold 를 남기고, `in-progress` 를 치웁니다."""
+    """결정에 따라 head 를 확정하거나(commit) 그대로 두거나(clear) hold 를 남기고, `in-progress` 를 치웁니다."""
     decision, reason = decide(control, before_sha256, result)
     if decision == "commit":
         control.append_head("run", sha256_file(control.state), run_id=result["run_id"],
                             release=release_revision)
-    else:
+    elif decision == "hold":
         control.set_hold(reason, run_id=result["run_id"])
     try:
         control.in_progress.unlink()
@@ -286,8 +293,6 @@ def release_hold(account_dir, reason, state_sha256):
     control = Control(account_dir)
     if control.hold_reason() is None:
         raise GateRefused("hold 가 없습니다")
-    if control.in_progress.exists():
-        raise GateRefused("in-progress 가 남아 있습니다 — 실행이 끝난 뒤 다시 시도하세요")
     if len((reason or "").strip()) < MIN_RELEASE_REASON:
         raise GateRefused(f"해제 사유(대사 결과)를 {MIN_RELEASE_REASON}자 이상 적어야 합니다")
     if not HEX64.fullmatch(state_sha256 or ""):
@@ -298,7 +303,20 @@ def release_hold(account_dir, reason, state_sha256):
     if current != state_sha256:
         raise GateRefused("현재 state 의 sha256 과 입력값이 다릅니다")
     control.read_head()  # 사슬이 깨졌으면 해제하지 않습니다.
-    entry = control.append_head("release", current, reason=reason.strip())
+    # 잔존 in-progress(중단·재부팅)는 해제 항목에 내용을 남기고 치웁니다. 호출자는 **계좌 잠금**을
+    # 잡은 상태여야 하며(CLI 가 그렇게 합니다), 그러면 실행 중인 launcher 가 없다는 뜻입니다.
+    marker = None
+    if control.in_progress.exists():
+        try:
+            marker = json.loads(control.in_progress.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            marker = {"unreadable": True}
+    fields = {"reason": reason.strip()}
+    if marker is not None:
+        fields["cleared_in_progress"] = marker
+    entry = control.append_head("release", current, **fields)
+    if marker is not None:
+        control.in_progress.unlink()
     control.hold.unlink()
     _fsync_dir(control.dir)
     return entry
