@@ -349,12 +349,30 @@ def run_lifecycle(env, run_dir, lock_fd, timeout_seconds):
     return process.returncode, interrupted[0] if interrupted else ""
 
 
+DEFAULT_NOT_STARTED_REASON = "봇 실행 전 중단 (게이트/설정 확인)"
+
+
 def read_outputs(path):
-    if not path.exists():
-        return {}
-    return dict(
-        line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line
-    )
+    """lifecycle 출력을 읽습니다. 돌려주는 (값, 온전함): 파일이 없거나 마지막 줄이 잘렸거나
+    `key=value` 가 아닌 줄이 있으면 온전하지 않습니다 (호출자는 fail-closed)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, False
+    except (OSError, UnicodeDecodeError):
+        return {}, False
+    lines = text.split("\n")
+    complete = text.endswith("\n")
+    values, clean = {}, complete and bool(text)
+    for line in lines[:-1] if complete else lines:
+        if not line:
+            continue
+        if "=" not in line:
+            clean = False
+            continue
+        key, value = line.split("=", 1)
+        values[key] = value
+    return values, clean
 
 
 def run_python(code, env, run_dir, log_name):
@@ -458,7 +476,7 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
         timeout = int(config.get("TIMEOUT_MINUTES", DEFAULT_TIMEOUT_MINUTES)) * 60
         rc, stopped = run_lifecycle(env, run_dir, lock_fd, timeout)
 
-        outputs = read_outputs(run_dir / "outputs")
+        outputs, outputs_ok = read_outputs(run_dir / "outputs")
         settlement = outputs.get("settlement_status", "")
         outcome = outputs.get("run_outcome", "") or "UNKNOWN"
         reason = outputs.get("run_reason", "")
@@ -496,15 +514,17 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
             "snapshot_ok": snapshot_ok,
             "verify": verify,
             "exit_code": 0 if succeeded else 1,
+            "outputs_ok": outputs_ok,
+            "state_may_change": outputs.get("state_may_change", ""),
+            "reason_specific": bool(outputs.get("run_reason"))
+            and outputs.get("run_reason") != DEFAULT_NOT_STARTED_REASON,
         }
         result["stopped"] = stopped
-        decision, hold_reason = gate.finish(control, state_before, result, revision)
-        result["gate"] = decision
-        if decision == "hold":
-            result["exit_code"] = 1
-            result["reason"] = (result["reason"] + " " if result["reason"] else "") + f"[hold: {hold_reason}]"
-        (run_dir / "result.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        # result.json 을 먼저 디스크에 확정한 뒤에야 head 확정·in-progress 제거를 합니다.
+        decision, hold_reason = gate.finish(
+            control, state_before, result, revision,
+            persist=lambda data: gate._write_atomic(
+                run_dir / "result.json", json.dumps(data, ensure_ascii=False, indent=2)),
         )
         notify(release, base_env(config, run_dir), secrets, config, summary_message(result))
         return result

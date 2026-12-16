@@ -207,8 +207,28 @@ def preflight(account_dir, secrets, epoch, symbols):
             head_generation=entries[-1]["generation"],
         )
         raise GateRefused("state 가 마지막 확정 head 와 달라 hold 로 전환했습니다")
+    last = entries[-1]
+    if last.get("kind") == "run":
+        problem = _run_result_problem(control, last)
+        if problem:
+            control.set_hold(f"마지막 확정 실행의 result.json 이상: {problem}", run_id=last.get("run_id", ""))
+            raise GateRefused(f"마지막 확정 실행의 result.json 이상({problem}) — hold 로 전환했습니다")
     check_account_guard(control, secrets, epoch, symbols)
     return control, current
+
+
+def _run_result_problem(control, entry):
+    run_id = entry.get("run_id")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", run_id):
+        return "run_id 없음"
+    path = control.dir.parent / "runs" / run_id / "result.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "없음 또는 손상"
+    if not isinstance(data, dict) or data.get("run_id") != run_id or data.get("gate") != "commit":
+        return "내용 불일치"
+    return ""
 
 
 def mark_in_progress(control, run_id, state_sha256, release_revision):
@@ -247,6 +267,13 @@ def decide(control, before_sha256, result):
         return "commit", ""
     # 실패: state 가 그대로이고 정산을 시도하지 않았으며 fence 도 없는 NOT_STARTED(봇 시작 전 거부)만
     # '아무 일도 없었음'입니다. 확정 head 는 늘리지 않고 표식만 치웁니다 ("clear").
+    # lifecycle 출력이 온전하고(잘림·손상 없음) state_may_change=false 가 명시돼 있으며 구체적인 거부
+    # 사유가 있을 때만 NOT_STARTED 로 믿습니다. 출력이 잘리면 시작된 실행이 NOT_STARTED 로 보일 수 있습니다.
+    if (result.get("outcome") == "NOT_STARTED" and not result.get("settlement")
+            and not (result.get("outputs_ok") is True
+                     and result.get("state_may_change") == "false"
+                     and result.get("reason_specific") is True)):
+        return "hold", "봇 시작 전 거부로 보이지만 lifecycle 출력이 불완전하거나 state 변경 가능성을 배제할 수 없음"
     if result.get("outcome") == "NOT_STARTED" and not result.get("settlement"):
         if after != before_sha256:
             return "hold", "봇 시작 전 거부인데 state 가 바뀜"
@@ -260,9 +287,19 @@ def decide(control, before_sha256, result):
     return "hold", f"실행 실패({result.get('outcome', '?')}) — state 변경 또는 주문 여부를 확인해야 함"
 
 
-def finish(control, before_sha256, result, release_revision):
-    """결정에 따라 head 를 확정하거나(commit) 그대로 두거나(clear) hold 를 남기고, `in-progress` 를 치웁니다."""
+def finish(control, before_sha256, result, release_revision, persist=None):
+    """결정을 정하고, **result 를 먼저 영속화**한 뒤 head 확정·hold·in-progress 제거를 합니다.
+
+    순서: decide → persist(result.json, fsync) → head/hold → in-progress 제거. 어느 지점에서 죽어도
+    in-progress 가 남아 다음 시작이 hold 로 막힙니다 (result 없이 head 만 앞서가지 않음).
+    """
     decision, reason = decide(control, before_sha256, result)
+    result["gate"] = decision
+    if decision == "hold":
+        result["exit_code"] = 1
+        result["reason"] = (result.get("reason", "") + " " if result.get("reason") else "") + f"[hold: {reason}]"
+    if persist is not None:
+        persist(result)
     if decision == "commit":
         control.append_head("run", sha256_file(control.state), run_id=result["run_id"],
                             release=release_revision)
@@ -279,10 +316,22 @@ def finish(control, before_sha256, result, release_revision):
 # ── 사람이 쓰는 도구 ──────────────────────────────────────────────
 
 
-def init(account_dir, secrets, epoch, symbols, release_revision):
+def init(account_dir, secrets, epoch, symbols, release_revision, lock_dir=None):
     """첫 head 기록. state 와 계좌 가드를 확인한 뒤에만 합니다 (이미 있으면 거부)."""
     control = Control(account_dir)
     control.dir.mkdir(exist_ok=True)
+    if lock_dir is not None:
+        import launcher
+
+        try:
+            launcher.bind_account_dir(Path(account_dir), launcher.account_key(secrets, epoch))
+        except launcher.Refused as error:
+            raise GateRefused(str(error)) from error
+        lock_fd = _account_lock(lock_dir, secrets, epoch, account_dir)
+        try:
+            return init(account_dir, secrets, epoch, symbols, release_revision)
+        finally:
+            os.close(lock_fd)
     if control.head_log.exists():
         raise GateRefused("head-log 가 이미 있습니다")
     if not control.state_ok():
@@ -291,8 +340,27 @@ def init(account_dir, secrets, epoch, symbols, release_revision):
     return control.append_head("init", sha256_file(control.state), release=release_revision)
 
 
-def release_hold(account_dir, reason, state_sha256):
-    """브로커와 대사한 사람이 hold 를 풉니다. 현재 state 의 sha256 을 직접 확인해야 합니다."""
+def _account_lock(lock_dir, secrets, epoch, account_dir):
+    """대상 계좌의 잠금을 잡고 ACCOUNT_DIR 가 그 계좌의 것인지 확인합니다."""
+    import launcher
+
+    key = launcher.account_key(secrets, epoch)
+    marker = Path(account_dir) / "control" / "account-key"
+    try:
+        bound = marker.read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise GateRefused("ACCOUNT_DIR 의 계좌 표식(account-key)을 읽을 수 없습니다") from error
+    if bound != key:
+        raise GateRefused("이 ACCOUNT_DIR 는 입력한 자격증명의 계좌가 아닙니다")
+    try:
+        return launcher.lock_account(lock_dir, key)
+    except launcher.Refused as error:
+        raise GateRefused(str(error)) from error
+
+
+def release_hold(account_dir, reason, state_sha256, secrets, epoch, symbols, lock_dir):
+    """브로커와 대사한 사람이 hold 를 풉니다. 대상 계좌 잠금 아래에서 state sha256·계좌 가드·미해결
+    fence 를 확인한 뒤에만 풉니다. 잠금을 잡지 못하면(실행 중) 거부합니다."""
     control = Control(account_dir)
     if control.hold_reason() is None:
         raise GateRefused("hold 가 없습니다")
@@ -300,14 +368,25 @@ def release_hold(account_dir, reason, state_sha256):
         raise GateRefused(f"해제 사유(대사 결과)를 {MIN_RELEASE_REASON}자 이상 적어야 합니다")
     if not HEX64.fullmatch(state_sha256 or ""):
         raise GateRefused("확인한 state sha256(64자리 hex)이 필요합니다")
+    lock_fd = _account_lock(lock_dir, secrets, epoch, account_dir)
+    try:
+        return _release_locked(control, reason, state_sha256, secrets, epoch, symbols)
+    finally:
+        os.close(lock_fd)
+
+
+def _release_locked(control, reason, state_sha256, secrets, epoch, symbols):
     if not control.state_ok():
         raise GateRefused("state 파일이 없습니다")
-    current = sha256_file(control.state)
-    if current != state_sha256:
+    if sha256_file(control.state) != state_sha256:
         raise GateRefused("현재 state 의 sha256 과 입력값이 다릅니다")
+    check_account_guard(control, secrets, epoch, symbols)
+    fence = _unresolved_fence(control.state)
+    if fence:
+        raise GateRefused(f"미해결 fence 가 남아 있어 해제할 수 없습니다: {fence}")
     control.read_head()  # 사슬이 깨졌으면 해제하지 않습니다.
-    # 잔존 in-progress(중단·재부팅)는 해제 항목에 내용을 남기고 치웁니다. 호출자는 **계좌 잠금**을
-    # 잡은 상태여야 하며(CLI 가 그렇게 합니다), 그러면 실행 중인 launcher 가 없다는 뜻입니다.
+    # 잔존 in-progress(중단·재부팅)는 해제 항목에 내용을 남기고 치웁니다 (계좌 잠금을 잡았으므로
+    # 실행 중인 launcher 는 없습니다).
     has_marker = control.in_progress.exists() or control.in_progress.is_symlink()
     fields = {"reason": reason.strip()}
     if has_marker:
@@ -315,9 +394,10 @@ def release_hold(account_dir, reason, state_sha256):
             marker = json.loads(control.in_progress.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             marker = None
-        # 객체가 아니거나 읽을 수 없는 표식도 내용을 보존한 채 치웁니다.
         fields["cleared_in_progress"] = marker if isinstance(marker, dict) else {"unreadable": True}
-    entry = control.append_head("release", current, **fields)
+    if sha256_file(control.state) != state_sha256:
+        raise GateRefused("해제 직전에 state 가 바뀌었습니다")
+    entry = control.append_head("release", state_sha256, **fields)
     if has_marker:
         control.in_progress.unlink()
     control.hold.unlink()
@@ -330,7 +410,7 @@ def status(account_dir):
     entries = control.read_head() if control.head_log.exists() else []
     return {
         "hold": control.hold_reason(),
-        "in_progress": control.in_progress.exists(),
+        "in_progress": control.in_progress.exists() or control.in_progress.is_symlink(),
         "generation": entries[-1]["generation"] if entries else 0,
         "head_state_sha256": entries[-1]["state_sha256"] if entries else "",
         "state_sha256": sha256_file(control.state) if control.state_ok() else "",
@@ -358,17 +438,14 @@ def main(argv=None):
             print(json.dumps(status(account_dir), ensure_ascii=False, indent=2))
             return 0
         secrets = {k: os.environ[k] for k in launcher.REQUIRED_SECRETS if os.environ.get(k)}
-        key = launcher.account_key(secrets, config["NHPLUG_STATE_EPOCH"])
-        lock_fd = launcher.lock_account(config["LOCK_DIR"], key)  # 실행 중에는 바꾸지 않습니다.
-        try:
-            if args.cmd == "init":
-                entry = init(account_dir, secrets, config["NHPLUG_STATE_EPOCH"],
-                             config.get("SYMBOLS", launcher.BOT_DEFAULTS["SYMBOLS"]),
-                             config.get("RELEASE_REVISION", ""))
-            else:
-                entry = release_hold(account_dir, args.reason, args.state_sha256)
-        finally:
-            os.close(lock_fd)
+        lock_dir = config["LOCK_DIR"]
+        symbols = config.get("SYMBOLS", launcher.BOT_DEFAULTS["SYMBOLS"])
+        if args.cmd == "init":
+            entry = init(account_dir, secrets, config["NHPLUG_STATE_EPOCH"], symbols,
+                         config.get("RELEASE_REVISION", ""), lock_dir=lock_dir)
+        else:
+            entry = release_hold(account_dir, args.reason, args.state_sha256, secrets,
+                                 config["NHPLUG_STATE_EPOCH"], symbols, lock_dir)
         print(json.dumps(entry, ensure_ascii=False))
         return 0
     except (GateRefused, launcher.Refused) as error:

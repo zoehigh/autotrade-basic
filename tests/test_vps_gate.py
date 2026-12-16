@@ -21,6 +21,18 @@ from test_vps_launcher import (  # noqa: E402,F401
 OTHER_SHA = "b" * 64
 
 
+def release(site_, reason, sha, secrets=None, epoch="3", account=None, lock_dir=None):
+    """대상 계좌 잠금 아래의 해제 (계좌 표식은 첫 실행·init 이 남기므로 테스트에서 맞춰 둡니다)."""
+    secrets = secrets or SECRETS
+    account = account or site_.account
+    try:
+        launcher.bind_account_dir(Path(account), launcher.account_key(SECRETS, "3"))
+    except launcher.Refused:
+        pass
+    return gate.release_hold(account, reason, sha, secrets, epoch, "TQQQ:NAS,SOXL:AMS",
+                             lock_dir or site_.locks)
+
+
 def control_of(site_, account=None):
     return gate.Control(account or site_.account)
 
@@ -175,7 +187,8 @@ def test_decide_not_started_but_state_changed_holds(site):
     control = control_of(site)
     before = gate.sha256_file(control.state)
     result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": "",
-              "snapshot_ok": True}
+              "snapshot_ok": True, "outputs_ok": True, "state_may_change": "false",
+              "reason_specific": True}
     assert gate.decide(control, before, result)[0] == "clear"
     control.state.write_text(control.state.read_text() + " ")
     assert gate.decide(control, before, result)[0] == "hold"
@@ -190,7 +203,8 @@ def test_decide_not_started_with_unresolved_fence_holds(site):
     control.state.write_text(json.dumps(data))
     before = gate.sha256_file(control.state)
     result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": "",
-              "snapshot_ok": True, "verify": "failed"}
+              "snapshot_ok": True, "verify": "failed", "outputs_ok": True,
+              "state_may_change": "false", "reason_specific": True}
     decision, reason = gate.decide(control, before, result)
     assert decision == "hold" and "pending_order_batch" in reason
 
@@ -198,7 +212,8 @@ def test_decide_not_started_with_unresolved_fence_holds(site):
 def test_decide_not_started_without_snapshot_holds(site):
     control = control_of(site)
     result = {"exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": "",
-              "snapshot_ok": False, "verify": "failed"}
+              "snapshot_ok": False, "verify": "failed", "outputs_ok": True,
+              "state_may_change": "false", "reason_specific": True}
     assert gate.decide(control, gate.sha256_file(control.state), result)[0] == "hold"
     assert gate.decide(control, gate.sha256_file(control.state), {**result, "snapshot_ok": True})[0] == "clear"
 
@@ -208,8 +223,7 @@ def test_odd_in_progress_marker_is_preserved_and_cleared_on_release(site, conten
     control = control_of(site)
     control.in_progress.write_text(content)
     control.set_hold("테스트 hold")
-    entry = gate.release_hold(
-        site.account, "브로커 대사 완료: 주문 없음", gate.sha256_file(control.state))
+    entry = release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(control.state))
     assert entry["cleared_in_progress"] == {"unreadable": True}
     assert not control.in_progress.exists() and ok_run(site)["gate"] == "commit"
 
@@ -227,8 +241,7 @@ def test_interrupted_leftover_can_be_released_by_a_person(site, monkeypatch):
     control = control_of(site)
     assert control.in_progress.exists() and control.hold_reason() is not None
     marker = json.loads(control.in_progress.read_text())
-    entry = gate.release_hold(
-        site.account, "재부팅 뒤 브로커 대사 완료: 주문 없음", gate.sha256_file(control.state))
+    entry = release(site, "재부팅 뒤 브로커 대사 완료: 주문 없음", gate.sha256_file(control.state))
     assert entry["cleared_in_progress"]["run_id"] == marker["run_id"]
     assert not control.in_progress.exists() and control.hold_reason() is None
     assert ok_run(site)["gate"] == "commit"
@@ -325,9 +338,9 @@ def test_release_requires_reason_hash_and_records_head(site):
         ("브로커 대사 완료: 주문 없음", OTHER_SHA, "다릅니다"),
     ):
         with pytest.raises(gate.GateRefused, match=message):
-            gate.release_hold(site.account, reason, given)
+            release(site, reason, given)
         assert control_of(site).hold_reason() is not None
-    entry = gate.release_hold(site.account, "브로커 대사 완료: 주문 없음", sha)
+    entry = release(site, "브로커 대사 완료: 주문 없음", sha)
     assert entry["kind"] == "release" and entry["state_sha256"] == sha and entry["generation"] == 2
     assert control_of(site).hold_reason() is None
     assert ok_run(site)["gate"] == "commit"
@@ -337,19 +350,19 @@ def test_release_refuses_without_hold_or_with_broken_chain(site):
     ok_run(site)  # 사슬 변조를 탐지하려면 항목이 둘 이상이어야 합니다 (마지막 줄 단독 변조는 외부 증인의 몫).
     sha = gate.sha256_file(site.account / "state" / ".state.json")
     with pytest.raises(gate.GateRefused, match="hold 가 없습니다"):
-        gate.release_hold(site.account, "브로커 대사 완료: 주문 없음", sha)
+        release(site, "브로커 대사 완료: 주문 없음", sha)
     path = _hold(site)
     sha = gate.sha256_file(path)
     _tamper(site, "edited")
     with pytest.raises(gate.GateRefused, match="사슬"):
-        gate.release_hold(site.account, "브로커 대사 완료: 주문 없음", sha)
+        release(site, "브로커 대사 완료: 주문 없음", sha)
     assert control_of(site).hold_reason() is not None
 
 
 def test_release_cannot_be_used_to_skip_the_state_check(site):
     """해제 뒤에도 head 는 '그 시점 state' 이므로 이후 다른 state 는 다시 hold 입니다."""
     path = _hold(site)
-    gate.release_hold(site.account, "브로커 대사 완료: 주문 없음", gate.sha256_file(path))
+    release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(path))
     path.write_text(path.read_text() + " ")
     with pytest.raises(launcher.Refused):
         site.launch()
@@ -395,3 +408,219 @@ def test_live_is_still_blocked_with_the_gate_in_place(site):
     with pytest.raises(launcher.Refused, match="LIVE"):
         site.launch(TRADE_MODE="LIVE")
     assert len(head(site)) == 1 and control_of(site).hold_reason() is None
+
+
+# ── #67 보완: release 검증·result 영속화 순서·lifecycle 출력 fail-closed ──────────
+
+
+def _held_with(site_, mutate):
+    """state 를 mutate 로 바꾸고 head 를 맞춘 뒤 hold 를 겁니다 (state 변조 단독 hold 와 구분)."""
+    path = site_.account / "state" / ".state.json"
+    data = json.loads(path.read_text())
+    mutate(data)
+    path.write_text(json.dumps(data))
+    control = control_of(site_)
+    control.set_hold("테스트 hold")
+    return path
+
+
+@pytest.mark.parametrize("key", ["pending_order_intent", "pending_order_batch", "balance_mismatch"])
+def test_release_refuses_unresolved_fence(site, key):
+    path = _held_with(site, lambda d: d["TQQQ"].__setitem__(key, {"x": 1}))
+    with pytest.raises(gate.GateRefused, match="fence"):
+        release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(path))
+    assert control_of(site).hold_reason() is not None and len(head(site)) == 1
+
+
+@pytest.mark.parametrize("mutate", ["missing_guard", "other_account", "other_epoch", "other_mode"])
+def test_release_refuses_account_guard_mismatch(site, mutate):
+    def change(data):
+        if mutate == "missing_guard":
+            del data["SOXL"]["account_guard"]
+        elif mutate == "other_account":
+            data["TQQQ"]["account_guard"]["account_id"] = "hmac-sha256:" + "0" * 64
+        elif mutate == "other_epoch":
+            data["TQQQ"]["account_guard"]["namespace"] = "v9-nhplug-demo"
+        else:
+            data["SOXL"]["account_guard"]["broker_mode"] = "real"
+
+    path = _held_with(site, change)
+    with pytest.raises(gate.GateRefused, match="계좌 가드"):
+        release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(path))
+    assert control_of(site).hold_reason() is not None and len(head(site)) == 1
+
+
+def test_release_refuses_when_account_lock_is_held(site):
+    path = _held_with(site, lambda d: None)
+    key = launcher.account_key(SECRETS, "3")
+    descriptor = launcher.lock_account(site.locks, key)
+    try:
+        with pytest.raises(gate.GateRefused, match="진행 중"):
+            release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(path))
+    finally:
+        os.close(descriptor)
+    assert control_of(site).hold_reason() is not None
+
+
+def test_release_refuses_other_account_credentials_for_this_dir(site):
+    """ACCOUNT_DIR 와 다른 계좌의 자격증명으로는 (그 계좌의 잠금을 잡더라도) 해제할 수 없습니다."""
+    path = _held_with(site, lambda d: None)
+    other = {**SECRETS, "NHPLUG_ACCT_NO": "99999999"}
+    with pytest.raises(gate.GateRefused, match="계좌"):
+        release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(path), secrets=other)
+    assert control_of(site).hold_reason() is not None
+
+
+def test_release_requires_lock_dir_and_account_key(site):
+    path = _held_with(site, lambda d: None)
+    (site.account / "control" / "account-key").unlink(missing_ok=True)
+    with pytest.raises(gate.GateRefused, match="account-key"):
+        gate.release_hold(site.account, "브로커 대사 완료: 주문 없음", gate.sha256_file(path),
+                          SECRETS, "3", "TQQQ:NAS,SOXL:AMS", site.locks)
+
+
+def test_release_detects_state_change_after_hash_check(site, monkeypatch):
+    path = _held_with(site, lambda d: None)
+    sha = gate.sha256_file(path)
+    original = gate._unresolved_fence
+
+    def racing(state_path):
+        path.write_text(path.read_text() + " ")
+        return original(state_path)
+
+    monkeypatch.setattr(gate, "_unresolved_fence", racing)
+    with pytest.raises(gate.GateRefused, match="바뀌었"):
+        release(site, "브로커 대사 완료: 주문 없음", sha)
+    assert control_of(site).hold_reason() is not None and len(head(site)) == 1
+
+
+def test_cli_release_uses_lock_of_the_account_dir(site, monkeypatch):
+    for key, value in SECRETS.items():
+        monkeypatch.setenv(key, value)
+    path = _held_with(site, lambda d: None)
+    launcher.bind_account_dir(site.account, launcher.account_key(SECRETS, "3"))
+    other = site.make_account("other", acct_no="99999999")
+    config = site.config(account=other)
+    # 입력한 자격증명(계좌 00000000)은 other(99999999) 의 ACCOUNT_DIR 와 맞지 않아 거부됩니다.
+    control_of(site, other).set_hold("테스트 hold")
+    assert gate.main(["release", "--config", str(config), "--reason", "브로커 대사 완료: 주문 없음",
+                      "--state-sha256", gate.sha256_file(other / "state" / ".state.json")]) == 2
+    assert control_of(site, other).hold_reason() is not None
+
+
+def test_result_json_is_persisted_before_head_and_marker_removal(site, monkeypatch):
+    order = []
+    original_append = gate.Control.append_head
+    original_write = gate._write_atomic
+
+    def append(self, *args, **kwargs):
+        order.append(("head", (site.account / "runs").glob("*/result.json").__next__().exists()))
+        return original_append(self, *args, **kwargs)
+
+    monkeypatch.setattr(gate.Control, "append_head", append)
+    result = ok_run(site)
+    assert order == [("head", True)] and result["gate"] == "commit"
+    saved = json.loads(next((site.account / "runs").glob("*/result.json")).read_text())
+    assert saved["gate"] == "commit" and saved["run_id"] == result["run_id"]
+
+
+def test_crash_while_persisting_result_keeps_marker_and_head(site, monkeypatch):
+    original = gate._write_atomic
+
+    def crash(path, text):
+        if Path(path).name == "result.json":
+            raise OSError("disk full")
+        return original(path, text)
+
+    monkeypatch.setattr(gate, "_write_atomic", crash)
+    with pytest.raises(OSError):
+        ok_run(site)
+    monkeypatch.undo()
+    assert len(head(site)) == 1 and control_of(site).in_progress.exists()
+    with pytest.raises(launcher.Refused, match="확정되지 않"):
+        ok_run(site)
+
+
+def test_crash_after_result_before_head_still_blocks_next_start(site, monkeypatch):
+    def crash(self, *args, **kwargs):
+        raise OSError("power loss")
+
+    monkeypatch.setattr(gate.Control, "append_head", crash)
+    with pytest.raises(OSError):
+        ok_run(site)
+    monkeypatch.undo()
+    assert len(head(site)) == 1 and control_of(site).in_progress.exists()
+    with pytest.raises(launcher.Refused, match="확정되지 않"):
+        ok_run(site)
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated", "other_run", "not_commit"])
+def test_next_start_holds_when_last_committed_result_is_missing_or_bad(site, damage):
+    result = ok_run(site)
+    path = Path(result["run_dir"]) / "result.json"
+    if damage == "missing":
+        path.unlink()
+    elif damage == "truncated":
+        path.write_text(path.read_text()[:20])
+    elif damage == "other_run":
+        path.write_text(json.dumps({**json.loads(path.read_text()), "run_id": "x"}))
+    else:
+        path.write_text(json.dumps({**json.loads(path.read_text()), "gate": "hold"}))
+    time.sleep(1.1)
+    with pytest.raises(launcher.Refused, match="result.json"):
+        ok_run(site)
+    assert "result.json" in control_of(site).hold_reason() and len(head(site)) == 2
+
+
+NOT_STARTED = {
+    "exit_code": 1, "outcome": "NOT_STARTED", "settlement": "", "stopped": "", "snapshot_ok": True,
+    "outputs_ok": True, "state_may_change": "false", "reason_specific": True,
+}
+
+
+@pytest.mark.parametrize("change", [
+    {"outputs_ok": False}, {"state_may_change": ""}, {"state_may_change": "true"},
+    {"reason_specific": False}, {"outputs_ok": None},
+])
+def test_decide_not_started_needs_complete_lifecycle_outputs(site, change):
+    control = control_of(site)
+    before = gate.sha256_file(control.state)
+    assert gate.decide(control, before, NOT_STARTED)[0] == "clear"
+    assert gate.decide(control, before, {**NOT_STARTED, **change})[0] == "hold"
+
+
+@pytest.mark.parametrize("content,ok", [
+    ("", False), ("run_outcome=NOT_STARTED", False), ("run_outcome=NOT_STARTED\nrun_re", False),
+    ("garbage\nrun_outcome=X\n", False), ("run_outcome=X\nstate_may_change=false\n", True),
+])
+def test_read_outputs_integrity(tmp_path, content, ok):
+    path = tmp_path / "outputs"
+    path.write_text(content)
+    values, clean = launcher.read_outputs(path)
+    assert clean is ok
+    assert launcher.read_outputs(tmp_path / "none") == ({}, False)
+
+
+def test_truncated_outputs_never_clear_the_marker(site, live):
+    """초기 NOT_STARTED 줄만 남고 뒤가 잘린 출력은 시작 전 거부로 믿지 않고 hold 합니다."""
+    original = launcher.read_outputs
+
+    def truncated(path):
+        return {"run_outcome": "NOT_STARTED", "run_reason": "세션 게이트 판정 실패",
+                "state_may_change": "false"}, False
+
+    import pytest as _p
+    mp = _p.MonkeyPatch()
+    mp.setattr(launcher, "read_outputs", truncated)
+    try:
+        result = site.launch(TRADE_MODE="LIVE", stub={"gate_rc": 1})
+    finally:
+        mp.undo()
+    assert result["gate"] == "hold" and control_of(site).hold_reason() is not None
+    assert len(head(site)) == 1
+
+
+def test_status_reports_dangling_symlink_in_progress(site):
+    control = control_of(site)
+    control.in_progress.symlink_to(site.tmp / "nowhere")
+    assert gate.status(site.account)["in_progress"] is True
