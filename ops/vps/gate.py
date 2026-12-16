@@ -271,6 +271,7 @@ def decide(control, before_sha256, result):
         if (result.get("outputs_ok") is not True
                 or result.get("outcome") not in SUCCESS_OUTCOMES
                 or result.get("state_may_change") not in ("true", "false")
+                or result.get("settlement") not in ("", "SKIPPED", "ATTEMPTED")
                 or skipped != (result.get("outcome") == "SKIPPED")):
             return "hold", "성공(종료코드 0)이지만 lifecycle 출력이 누락·손상·불일치하여 확정할 수 없음"
         fence = _unresolved_fence(control.state)
@@ -346,11 +347,18 @@ def init(account_dir, secrets, epoch, symbols, release_revision, lock_dir=None):
             fence = _unresolved_fence(control.state)
             if fence:
                 raise GateRefused(f"미해결 fence 가 있는 state 는 확정(init)할 수 없습니다: {fence}")
+            marker = Path(account_dir) / "control" / "account-key"
+            newly_bound = not marker.exists()
             try:
                 launcher.bind_account_dir(Path(account_dir), key)
             except launcher.Refused as error:
                 raise GateRefused(str(error)) from error
-            return control.append_head("init", sha256_file(control.state), release=release_revision)
+            try:
+                return control.append_head("init", sha256_file(control.state), release=release_revision)
+            except BaseException:
+                if newly_bound and not control.head_log.exists():
+                    marker.unlink(missing_ok=True)  # 기록하지 못한 init 이 계좌 묶음만 남기지 않게 합니다.
+                raise
         finally:
             for descriptor in lock_fds:
                 os.close(descriptor)

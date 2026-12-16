@@ -751,6 +751,7 @@ RUN_OK = {"exit_code": 0, "outcome": "COMPLETED", "stopped": "", "outputs_ok": T
     {"outputs_ok": False}, {"outputs_ok": None}, {"outcome": "UNKNOWN"}, {"outcome": ""},
     {"outcome": "SKIPPE"}, {"outcome": "NOT_STARTED"}, {"outcome": "FAILED"},
     {"state_may_change": ""}, {"outcome": "SKIPPED"}, {"settlement": "SKIPPED"},
+    {"settlement": "ATTEMPTE"},
 ])
 def test_exit_code_zero_with_bad_lifecycle_outputs_is_not_committed(site, change):
     control = control_of(site)
@@ -829,3 +830,18 @@ def test_init_refusal_after_binding_check_leaves_no_account_key(site, monkeypatc
     monkeypatch.setattr(gate, "_unresolved_fence", appears_late)
     entry = gate.init(account, SECRETS, "3", "TQQQ:NAS,SOXL:AMS", REVISION, lock_dir=site.locks)
     assert entry["kind"] == "init" and len(calls) == 1  # fence 는 바인딩 전에 한 번만 확인합니다
+
+
+def test_init_write_failure_does_not_leave_new_account_key(site, monkeypatch):
+    account = site.make_account("enospc", init_head=False)
+
+    def full(self, *args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(gate.Control, "append_head", full)
+    with pytest.raises(OSError):
+        gate.init(account, SECRETS, "3", "TQQQ:NAS,SOXL:AMS", REVISION, lock_dir=site.locks)
+    monkeypatch.undo()
+    assert not (account / "control" / "account-key").exists()
+    assert gate.init(account, SECRETS, "3", "TQQQ:NAS,SOXL:AMS", REVISION,
+                     lock_dir=site.locks)["kind"] == "init"
