@@ -25,6 +25,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -70,15 +71,22 @@ def check_keys(recovery, verifier):
 
 
 def _gpg(args, passphrase, data):
-    with tempfile.TemporaryDirectory() as directory:
-        source, target = Path(directory) / "in", Path(directory) / "out"
-        source.write_bytes(data)
-        command = ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
-                   "--output", str(target), *args, str(source)]
-        done = subprocess.run(command, input=passphrase.encode("utf-8"), capture_output=True, timeout=300)
-        if done.returncode != 0 or not target.is_file():
-            raise BackupError("gpg 실행 실패 (키 불일치·손상 가능)")
-        return target.read_bytes()
+    """평문을 디스크에 쓰지 않습니다: 입력은 stdin, 출력은 stdout, 암호문구는 별도 파이프."""
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, passphrase.encode("utf-8"))
+        os.close(write_end)
+        write_end = None
+        command = ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-fd", str(read_end),
+                   *args]
+        done = subprocess.run(command, input=data, capture_output=True, timeout=300, pass_fds=(read_end,))
+    finally:
+        os.close(read_end)
+        if write_end is not None:
+            os.close(write_end)
+    if done.returncode != 0 or not done.stdout:
+        raise BackupError("gpg 실행 실패 (키 불일치·손상 가능)")
+    return done.stdout
 
 
 def encrypt(data, passphrase):
@@ -106,14 +114,20 @@ def _write_new(path, data):
 # ── 수집 ─────────────────────────────────────────────────────────
 
 
-def _latest_run_dir(account_dir):
+def _run_dirs(account_dir, confirmed_run_id):
+    """묶음에 넣을 실행 디렉터리: head 가 확정한 실행 + (다르면) 가장 최근 실행(미확정·hold 근거)."""
     runs = Path(account_dir) / "runs"
     names = sorted(p.name for p in runs.iterdir() if p.is_dir() and not p.is_symlink()) if runs.is_dir() else []
-    return runs / names[-1] if names else None
+    wanted = []
+    if confirmed_run_id and SAFE_NAME.fullmatch(confirmed_run_id) and confirmed_run_id in names:
+        wanted.append(confirmed_run_id)
+    if names and names[-1] not in wanted:
+        wanted.append(names[-1])
+    return [runs / name for name in wanted], names[-1] if names else ""
 
 
-def collect(account_dir):
-    """묶음에 넣을 {경로: bytes}. 심볼릭 링크와 큰 파일은 넣지 않습니다."""
+def collect(account_dir, confirmed_run_id=""):
+    """묶음에 넣을 {경로: bytes}. 심볼릭 링크와 8MiB 넘는 파일은 허용하지 않고 실패합니다."""
     account = Path(account_dir)
     files = {}
     for relative in ("state/.state.json", "control/head-log", "control/account-key"):
@@ -123,13 +137,16 @@ def collect(account_dir):
                 continue
             raise BackupError(f"{relative} 가 없습니다")
         files[relative] = path.read_bytes()
-    run = _latest_run_dir(account)
-    if run is not None:
+    directories, latest = _run_dirs(account, confirmed_run_id)
+    for run in directories:
         for pattern in RUN_FILE_PATTERNS:
             for path in sorted(run.glob(pattern)):
-                if path.is_file() and not path.is_symlink() and path.stat().st_size <= 8 << 20:
-                    files[f"runs/{run.name}/{path.name}"] = path.read_bytes()
-    return files
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if path.stat().st_size > 8 << 20:
+                    raise BackupError(f"{run.name}/{path.name} 가 8MiB 를 넘어 묶을 수 없습니다")
+                files[f"runs/{run.name}/{path.name}"] = path.read_bytes()
+    return files, latest
 
 
 def _tar(files):
@@ -164,16 +181,73 @@ def read_index(backup_dir):
     text = path.read_text(encoding="utf-8")
     if text and not text.endswith("\n"):
         raise BackupError("index.jsonl 이 줄바꿈으로 끝나지 않습니다")
-    entries = []
+    entries, previous = [], 0
     for number, line in enumerate(text.splitlines(), 1):
         try:
             entry = json.loads(line)
         except ValueError as error:
             raise BackupError(f"index.jsonl {number}행을 해석할 수 없습니다") from error
-        if not isinstance(entry, dict) or entry.get("seq") != number:
+        if not isinstance(entry, dict) or not isinstance(entry.get("seq"), int) or entry["seq"] <= previous:
             raise BackupError(f"index.jsonl {number}행이 순번과 맞지 않습니다")
+        previous = entry["seq"]
         entries.append(entry)
     return entries
+
+
+def _entry_files_problem(backup_dir, entry):
+    """색인이 가리키는 파일이 있고 hash 가 같은지 (평문 색인만 믿지 않습니다)."""
+    for name_key, sha_key in (("manifest_file", "manifest_sha256"), ("bundle_file", "bundle_sha256")):
+        name = entry.get(name_key)
+        path = Path(backup_dir) / name if isinstance(name, str) and SAFE_NAME.fullmatch(name) else None
+        if path is None or not path.is_file():
+            return f"{name_key} 가 없습니다"
+        if _sha(path.read_bytes()) != entry.get(sha_key):
+            return f"{name_key} 의 hash 가 색인과 다릅니다"
+    return ""
+
+
+def _repair_index_tail(backup_dir):
+    """쓰다 만 마지막 색인 줄은 버립니다 (그 항목은 확정 전이었습니다)."""
+    path = Path(backup_dir) / "index.jsonl"
+    if path.exists():
+        text = path.read_text(encoding="utf-8")
+        if text and not text.endswith("\n"):
+            gate._write_atomic(path, text[: text.rfind("\n") + 1])
+
+
+def _recover_orphans(backup_dir, index, verifier_key):
+    """게시 도중 중단된 흔적을 정리합니다: manifest 없는 bundle 은 지우고, manifest·bundle 이 완전하면 색인만 잇습니다."""
+    last = index[-1]["seq"] if index else 0
+    bundles = {int(m.group(1)): p for p in Path(backup_dir).iterdir() if (m := BUNDLE_RE.fullmatch(p.name))}
+    manifests = {int(m.group(1)): p for p in Path(backup_dir).iterdir() if (m := MANIFEST_RE.fullmatch(p.name))}
+    for seq in sorted(set(bundles) | set(manifests)):
+        if seq <= last:
+            continue
+        if seq in manifests and seq in bundles:
+            sealed = manifests[seq].read_bytes()
+            manifest = json.loads(decrypt(sealed, verifier_key))
+            if manifest.get("seq") != seq or _sha(bundles[seq].read_bytes()) != manifest.get("bundle_sha256") \
+                    or manifest.get("prev_manifest_sha256") != (index[-1]["manifest_sha256"] if index else ""):
+                raise BackupError(f"중단된 게시 {seq} 의 manifest 와 bundle 이 맞지 않습니다 — 사람이 확인해야 합니다")
+            entry = _index_entry(manifest, _sha(sealed))
+            _append_index(backup_dir, entry)
+            index.append(entry)
+            last = seq
+        elif seq in bundles:  # manifest 가 없으면 아직 아무도 본 적 없는 미완성 게시
+            bundles[seq].unlink()
+        else:
+            raise BackupError(f"manifest {seq} 만 있고 bundle 이 없습니다 — 사람이 확인해야 합니다")
+    return index
+
+
+def _index_entry(manifest, manifest_sha):
+    seq = manifest["seq"]
+    return {"seq": seq, "head_generation": manifest["head_generation"],
+            "head_last_line_sha256": manifest["head_last_line_sha256"],
+            "fingerprint": manifest["fingerprint"],
+            "manifest_file": f"manifest-{seq:06d}.json.gpg", "manifest_sha256": manifest_sha,
+            "bundle_file": f"bundle-{seq:06d}.tar.gpg", "bundle_sha256": manifest["bundle_sha256"],
+            "created_at": manifest["created_at"]}
 
 
 def _append_index(backup_dir, entry):
@@ -187,13 +261,14 @@ def _append_index(backup_dir, entry):
 
 
 def _head_summary(control):
-    """(항목 수, 마지막 줄 sha256, 마지막 항목의 state sha256, head-log 전체 sha256)."""
+    """(항목 수, 마지막 줄 sha256, 마지막 항목의 state sha256, head-log 전체 sha256, 줄별 sha256 목록, 마지막 run_id)."""
     entries = control.read_head()
     lines = control._raw_lines()
     if not entries:
         raise BackupError("head-log 가 비어 있습니다 (gate.py init 필요)")
-    return (len(entries), _sha(lines[-1].encode("utf-8")), entries[-1]["state_sha256"],
-            gate.sha256_file(control.head_log))
+    line_hashes = [_sha(line.encode("utf-8")) for line in lines]
+    return (len(entries), line_hashes[-1], entries[-1]["state_sha256"], gate.sha256_file(control.head_log),
+            line_hashes, entries[-1].get("run_id", "") if entries[-1].get("kind") == "run" else "")
 
 
 # ── 백업 ─────────────────────────────────────────────────────────
@@ -224,43 +299,52 @@ def _lock(account_dir):
 def _create_locked(account, backup_dir, recovery_key, verifier_key, now):
     control = gate.Control(account)
     try:
-        generation, last_line, head_state, head_log_sha = _head_summary(control)
+        generation, last_line, head_state, head_log_sha, line_hashes, run_id = _head_summary(control)
     except gate.GateRefused as error:
         raise BackupError(f"head-log 이상: {error}") from error
-    index = read_index(backup_dir)
-    if index and index[-1].get("head_generation") == generation and index[-1].get("head_last_line_sha256") == last_line:
+    _repair_index_tail(backup_dir)
+    index = _recover_orphans(backup_dir, read_index(backup_dir), verifier_key)
+    files, latest_run = collect(account, run_id)
+    if (_sha(files["control/head-log"]) != head_log_sha):
+        raise BackupError("읽는 도중 head-log 가 바뀌었습니다")
+    holding = control.hold_reason() is not None
+    marker = control.in_progress.exists() or control.in_progress.is_symlink()
+    fingerprint = _sha(json.dumps([latest_run, holding, marker], ensure_ascii=False).encode("utf-8"))
+    if index and index[-1].get("head_generation") == generation and index[-1].get("head_last_line_sha256") == last_line \
+            and index[-1].get("fingerprint") == fingerprint:
+        problem = _entry_files_problem(backup_dir, index[-1])
+        if problem:
+            raise BackupError(f"기존 백업 {index[-1]['seq']} 이상: {problem}")
         return {"status": "ALREADY_BACKED_UP", "seq": index[-1]["seq"], "head_generation": generation}
-    files = collect(account)
     state_sha = _sha(files["state/.state.json"])
-    seq = len(index) + 1
-    consistent = state_sha == head_state and not (control.in_progress.exists() or control.in_progress.is_symlink())
+    seq = (index[-1]["seq"] if index else 0) + 1
+    result_hash = next((_sha(d) for n, d in sorted(files.items()) if n == f"runs/{run_id}/result.json"), "")
+    # 확정된 실행이면 그 실행의 result 가 있어야 일관됩니다.
+    consistent = (state_sha == head_state and not marker and (not run_id or bool(result_hash)))
     hashes = {name: _sha(data) for name, data in files.items()}
     meta = {"format": FORMAT, "seq": seq, "head_generation": generation, "state_sha256": state_sha,
             "files": hashes}
     bundle = encrypt(_tar({**files, "meta.json": json.dumps(meta, sort_keys=True).encode("utf-8")}), recovery_key)
-    run_ids = sorted({n.split("/")[1] for n in files if n.startswith("runs/")})
     manifest = {
         "format": FORMAT, "seq": seq, "created_at": _now(now),
         "prev_manifest_sha256": index[-1]["manifest_sha256"] if index else "",
         "account_key_sha256": hashes.get("control/account-key", ""),
         "head_generation": generation, "head_last_line_sha256": last_line, "head_log_sha256": head_log_sha,
-        "state_sha256": state_sha, "run_id": run_ids[-1] if run_ids else "",
-        "result_sha256": next((h for n, h in hashes.items() if n.endswith("/result.json")), ""),
-        "files": hashes, "consistent": consistent, "hold": control.hold_reason() is not None,
+        "head_line_hashes": line_hashes,
+        "state_sha256": state_sha, "run_id": run_id, "result_sha256": result_hash,
+        # 파일 이름(종목 포함)은 검산용 manifest 에 넣지 않고 전체 hash 만 둡니다.
+        "files_sha256": _sha(json.dumps(hashes, sort_keys=True).encode("utf-8")), "file_count": len(hashes),
+        "consistent": consistent, "hold": holding, "in_progress": marker, "fingerprint": fingerprint,
         "bundle_sha256": _sha(bundle),
     }
     sealed = encrypt(json.dumps(manifest, sort_keys=True).encode("utf-8"), verifier_key)
-    # 왕복 확인: 복호화한 내용이 원본과 같아야 색인에 올립니다.
+    # 왕복 확인: 복호화한 내용이 원본과 같아야 게시합니다.
     if _untar(decrypt(bundle, recovery_key)).get("meta.json") is None or \
             json.loads(decrypt(sealed, verifier_key)) != manifest:
         raise BackupError("암호화 왕복 확인 실패")
     _write_new(backup_dir / f"bundle-{seq:06d}.tar.gpg", bundle)
     _write_new(backup_dir / f"manifest-{seq:06d}.json.gpg", sealed)
-    entry = {"seq": seq, "head_generation": generation, "head_last_line_sha256": last_line,
-             "manifest_file": f"manifest-{seq:06d}.json.gpg", "manifest_sha256": _sha(sealed),
-             "bundle_file": f"bundle-{seq:06d}.tar.gpg", "bundle_sha256": manifest["bundle_sha256"],
-             "created_at": manifest["created_at"]}
-    _append_index(backup_dir, entry)  # 색인 추가가 확정 시점입니다
+    _append_index(backup_dir, _index_entry(manifest, _sha(sealed)))  # 색인 추가가 확정 시점입니다
     return {"status": "BACKED_UP", "seq": seq, "head_generation": generation, "consistent": consistent}
 
 
@@ -269,13 +353,16 @@ def check_fresh(account_dir, backup_dir):
     control = gate.Control(account_dir)
     try:
         index = read_index(backup_dir)
-        generation, last_line, _, _ = _head_summary(control)
+        generation, last_line = _head_summary(control)[:2]
     except (BackupError, gate.GateRefused) as error:
         raise gate.GateRefused(f"백업 확인 불가: {error}") from error
     if not index:
         raise gate.GateRefused("백업이 없습니다 — `backup.py create` 가 필요합니다")
     last = index[-1]
     if last.get("head_generation") == generation and last.get("head_last_line_sha256") == last_line:
+        problem = _entry_files_problem(backup_dir, last)
+        if problem:
+            raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 이상: {problem}")
         return last
     if isinstance(last.get("head_generation"), int) and last["head_generation"] > generation:
         raise gate.GateRefused("백업이 현재 head 보다 앞서 있습니다 — state·head-log 롤백 의심")
@@ -299,13 +386,30 @@ def _witness_read(path):
     return value
 
 
+BLOCKING = ("TAMPERED", "FORK", "ROLLBACK", "DIVERGED", "BUNDLE_MISSING", "BUNDLE_MISMATCH",
+            "ACCOUNT_CHANGED", "GAP", "BACKUP_SET_ROLLBACK")
+
+
 def verify(backup_dir, verifier_key, witness_path, *, max_age_hours=36, now=None):
     """백업 디렉터리 복사본을 witness 와 대조합니다. (발견 목록, 새 witness). 발견이 없으면 정상.
 
-    witness 는 모든 새 항목이 정상일 때만 앞으로 나아갑니다 (발견이 있으면 갱신하지 않음)."""
+    - witness 는 변조·롤백 계열 발견이 없을 때만 앞으로 나아갑니다 (witness 파일 잠금 아래).
+    - 이미 본 항목도 매번 bundle 존재·hash 를 다시 확인합니다.
+    - 마지막 manifest 의 hold·INCONSISTENT 상태는 이미 본 항목이어도 매번 보고합니다."""
+    import fcntl
+
     if not verifier_key or len(verifier_key) < MIN_KEY_LENGTH:
         raise BackupError("BACKUP_VERIFIER_KEY 가 없거나 짧습니다")
     backup_dir = Path(backup_dir)
+    lock = os.open(str(witness_path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _verify_locked(backup_dir, verifier_key, witness_path, max_age_hours, now)
+    finally:
+        os.close(lock)
+
+
+def _verify_locked(backup_dir, verifier_key, witness_path, max_age_hours, now):
     witness = _witness_read(witness_path)
     findings = []
     manifests = sorted(
@@ -317,7 +421,7 @@ def verify(backup_dir, verifier_key, witness_path, *, max_age_hours=36, now=None
     if len(seqs) < witness["seq"]:
         findings.append(f"BACKUP_SET_ROLLBACK: 백업 {len(seqs)}건 < 이미 확인한 {witness['seq']}건")
     state = dict(witness)
-    previous = ""
+    previous, manifest = "", None
     for seq, path in manifests:
         data = path.read_bytes()
         try:
@@ -329,11 +433,6 @@ def verify(backup_dir, verifier_key, witness_path, *, max_age_hours=36, now=None
             findings.append(f"FORK: manifest {seq} 의 사슬이 맞지 않습니다")
             break
         previous = _sha(data)
-        if seq <= witness["seq"]:
-            if seq == witness["seq"] and previous != witness["last_manifest_sha256"]:
-                findings.append(f"FORK: 이미 확인한 manifest {seq} 의 내용이 달라졌습니다")
-                break
-            continue
         bundle = backup_dir / f"bundle-{seq:06d}.tar.gpg"
         if not bundle.is_file():
             findings.append(f"BUNDLE_MISSING: bundle {seq} 가 없습니다")
@@ -341,37 +440,52 @@ def verify(backup_dir, verifier_key, witness_path, *, max_age_hours=36, now=None
         if _sha(bundle.read_bytes()) != manifest.get("bundle_sha256"):
             findings.append(f"BUNDLE_MISMATCH: bundle {seq} 의 hash 가 manifest 와 다릅니다")
             break
+        if seq <= witness["seq"]:
+            if seq == witness["seq"] and previous != witness["last_manifest_sha256"]:
+                findings.append(f"FORK: 이미 확인한 manifest {seq} 의 내용이 달라졌습니다")
+                break
+            continue
         if witness["account_key_sha256"] and manifest.get("account_key_sha256") != witness["account_key_sha256"]:
             findings.append(f"ACCOUNT_CHANGED: manifest {seq} 의 계좌가 이전과 다릅니다")
             break
-        if not manifest.get("consistent"):
-            findings.append(f"INCONSISTENT: manifest {seq} 시점의 state 가 head 와 다르거나 실행이 미확정")
         generation = manifest.get("head_generation")
+        hashes = manifest.get("head_line_hashes")
+        if not isinstance(generation, int) or not isinstance(hashes, list) or len(hashes) != generation:
+            findings.append(f"TAMPERED: manifest {seq} 의 head 정보가 올바르지 않습니다")
+            break
         if generation < state["head_generation"]:
             findings.append(f"ROLLBACK: manifest {seq} 의 head generation {generation} < 이미 확인한 {state['head_generation']}")
             break
-        if generation == state["head_generation"] and state["head_generation"] and (
-            manifest.get("head_last_line_sha256") != state["head_last_line_sha256"]
-            or manifest.get("state_sha256") != state["state_sha256"]
-        ):
-            findings.append(f"DIVERGED: manifest {seq} 가 같은 generation {generation} 에서 다른 head·state 를 가집니다")
+        seen = state["head_generation"]
+        # 이미 본 head 가 새 head-log 의 같은 위치에 그대로 있어야 합니다 (같은 generation 의 다른 hash, 분기 포함).
+        if seen and hashes[seen - 1] != state["head_last_line_sha256"]:
+            findings.append(f"DIVERGED: manifest {seq} 의 head-log 가 이미 확인한 generation {seen} 을 포함하지 않습니다")
             break
-        state.update(seq=seq, last_manifest_sha256=previous, account_key_sha256=manifest["account_key_sha256"])
+        if generation == seen and seen and manifest.get("state_sha256") != state["state_sha256"] \
+                and manifest.get("consistent"):
+            findings.append(f"DIVERGED: manifest {seq} 가 같은 generation {generation} 에서 다른 state 를 가집니다")
+            break
+        if not manifest.get("consistent"):
+            findings.append(f"INCONSISTENT: manifest {seq} 시점의 state·head·실행 근거가 일치하지 않거나 실행이 미확정")
+        state.update(seq=seq, last_manifest_sha256=previous, account_key_sha256=manifest["account_key_sha256"],
+                     created_at=manifest.get("created_at", ""))
         if manifest.get("consistent"):
-            state.update(head_generation=generation, head_last_line_sha256=manifest["head_last_line_sha256"],
+            state.update(head_generation=generation, head_last_line_sha256=hashes[-1],
                          state_sha256=manifest["state_sha256"])
-        state["created_at"] = manifest.get("created_at", "")
-    if manifests and not findings:
+    if manifest is not None and not any(f.split(":")[0] in BLOCKING for f in findings):
+        if manifest.get("hold"):
+            findings.append("HOLD: 운영 호스트가 hold 상태입니다 (마지막 백업 시점)")
+        if not manifest.get("consistent") and not any(f.startswith("INCONSISTENT") for f in findings):
+            findings.append("INCONSISTENT: 마지막 백업이 일관되지 않습니다")
         try:
-            last_at = datetime.strptime(state.get("created_at") or manifest["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            last_at = datetime.strptime(manifest["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         except (KeyError, ValueError):
             last_at = None
         if last_at is None or (now or datetime.now(timezone.utc)) - last_at > timedelta(hours=max_age_hours):
             findings.append(f"STALE: 마지막 백업이 {max_age_hours}시간보다 오래됐거나 시각을 알 수 없습니다")
     if not manifests:
         findings.append("MISSING: manifest 가 없습니다")
-    if not any(f.split(":")[0] in ("TAMPERED", "FORK", "ROLLBACK", "DIVERGED", "BUNDLE_MISSING", "BUNDLE_MISMATCH",
-                                    "ACCOUNT_CHANGED", "GAP", "BACKUP_SET_ROLLBACK") for f in findings):
+    if not any(f.split(":")[0] in BLOCKING for f in findings):
         state["verified_at"] = _now(now)
         gate._write_atomic(witness_path, json.dumps(state, sort_keys=True, indent=2) + "\n")
     return findings, state
@@ -381,15 +495,16 @@ def verify(backup_dir, verifier_key, witness_path, *, max_age_hours=36, now=None
 
 
 def restore(bundle_path, recovery_key, target_dir, *, min_generation=0):
-    """묶음을 **빈 디렉터리**에 풀고 hold 를 겁니다. 운영 ACCOUNT_DIR 을 덮어쓰지 않습니다.
+    """묶음을 **새 디렉터리**에 풀고 hold 를 겁니다. 운영 ACCOUNT_DIR 을 덮어쓰지 않습니다.
 
-    풀린 state 와 head-log 가 서로 맞는지 검산하고, 사람이 브로커와 대사한 뒤 `gate.py release` 해야 시작합니다.
+    같은 부모 아래 임시 디렉터리에 풀어 검산·hold 까지 끝낸 뒤 한 번에 이름을 바꿉니다 (중간에 죽어도
+    hold 없는 대상이 남지 않습니다). 사람이 브로커와 대사한 뒤 `gate.py release` 해야 시작합니다.
     `min_generation`(witness 의 generation)보다 낮은 묶음은 거부합니다 (롤백 복원 방지)."""
     if not recovery_key or len(recovery_key) < MIN_KEY_LENGTH:
         raise BackupError("BACKUP_RECOVERY_KEY 가 없거나 짧습니다")
     target = Path(target_dir)
-    if target.exists() and (not target.is_dir() or any(target.iterdir())):
-        raise BackupError("복원 대상은 존재하지 않거나 빈 디렉터리여야 합니다")
+    if target.is_symlink() or (target.exists() and (not target.is_dir() or any(target.iterdir()))):
+        raise BackupError("복원 대상은 존재하지 않거나 빈 디렉터리(심볼릭 링크 아님)여야 합니다")
     files = _untar(decrypt(Path(bundle_path).read_bytes(), recovery_key))
     try:
         meta = json.loads(files.pop("meta.json"))
@@ -399,23 +514,32 @@ def restore(bundle_path, recovery_key, target_dir, *, min_generation=0):
         raise BackupError("묶음의 파일 hash 가 meta 와 다릅니다")
     if meta.get("head_generation", 0) < min_generation:
         raise BackupError(f"묶음의 generation {meta.get('head_generation')} < 요구 {min_generation} — 롤백 복원 거부")
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for name, data in files.items():
-        path = target / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        path.chmod(0o600)
-    control = gate.Control(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".restore-{target.name}-", dir=target.parent))
     try:
-        entries = control.read_head()
-    except gate.GateRefused as error:
-        raise BackupError(f"복원된 head-log 이상: {error}") from error
-    if (not entries or len(entries) != meta["head_generation"]
-            or entries[-1]["state_sha256"] != gate.sha256_file(control.state)):
-        raise BackupError("복원된 state 와 head-log 가 서로 맞지 않습니다")
-    gate._write_atomic(control.hold, json.dumps(
-        {"reason": "백업 복원 직후 — 브로커와 대사한 뒤 gate.py release 로 풀어야 합니다",
-         "at": _now(), "backup_seq": meta["seq"]}, ensure_ascii=False, indent=2) + "\n")
+        for name, data in files.items():
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o600)
+        control = gate.Control(stage)
+        try:
+            entries = control.read_head()
+        except gate.GateRefused as error:
+            raise BackupError(f"복원된 head-log 이상: {error}") from error
+        if (not entries or len(entries) != meta["head_generation"]
+                or entries[-1]["state_sha256"] != gate.sha256_file(control.state)):
+            raise BackupError("복원된 state 와 head-log 가 서로 맞지 않습니다")
+        gate._write_atomic(control.hold, json.dumps(
+            {"reason": "백업 복원 직후 — 브로커와 대사한 뒤 gate.py release 로 풀어야 합니다",
+             "at": _now(), "backup_seq": meta["seq"]}, ensure_ascii=False, indent=2) + "\n")
+        if target.exists():
+            target.rmdir()
+        os.rename(stage, target)
+        gate._fsync_dir(target.parent)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
     return {"seq": meta["seq"], "head_generation": meta["head_generation"], "files": sorted(files)}
 
 

@@ -41,6 +41,8 @@ import gate  # noqa: E402
 # 게이트(hold·head 확인)가 구현되기 전에는 실제 주문 경로를 열지 않습니다.
 # 설정 파일이나 환경변수로 켤 수 없습니다.
 LIVE_ENABLED = False
+# LIVE 는 암호화 백업(BACKUP_DIR) 없이 시작하지 않습니다 (테스트에서만 끕니다).
+LIVE_REQUIRES_BACKUP = True
 
 SUPPORTED = ("nhplug", "demo")
 
@@ -160,6 +162,8 @@ def check_config(config):
     for key in ("ACCOUNT_DIR", "LOCK_DIR"):
         if not os.path.isabs(config.get(key, "")) or not os.path.isdir(config[key]):
             raise Refused(f"{key} 는 존재하는 디렉터리의 절대경로여야 합니다")
+    if trade_mode == "LIVE" and LIVE_REQUIRES_BACKUP and not config.get("BACKUP_DIR"):
+        raise Refused("LIVE 는 BACKUP_DIR(암호화 백업)이 있어야 합니다")
     if "BACKUP_DIR" in config and (
             not os.path.isabs(config["BACKUP_DIR"]) or not os.path.isdir(config["BACKUP_DIR"])):
         raise Refused("BACKUP_DIR 는 존재하는 디렉터리의 절대경로여야 합니다")

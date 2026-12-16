@@ -16,7 +16,7 @@ import backup  # noqa: E402
 import gate  # noqa: E402
 import launcher  # noqa: E402
 from test_vps_launcher import (  # noqa: E402,F401
-    REVISION, SECRETS, Site, _evidence_hook, site,
+    REVISION, SECRETS, Site, _evidence_hook, live, site,
 )
 
 RK = "recovery-key-" + "a" * 16
@@ -287,7 +287,7 @@ def test_missing_gap_stale_and_empty_backups_are_reported(site, box, tmp_path):
     ok_run(site)
     make(site, box)
     (box / "manifest-000001.json.gpg").unlink()
-    assert any(f.startswith("GAP") for f in backup.verify(box, VK, witness(tmp_path / "w2"))[0])
+    assert any(f.startswith("GAP") for f in backup.verify(box, VK, tmp_path / "w2.json")[0])
 
 
 @pytest.mark.parametrize("damage", ["manifest", "bundle", "bundle_missing", "wrong_key"])
@@ -406,3 +406,210 @@ def test_cli_create_verify_restore(site, box, tmp_path, monkeypatch, capsys):
     assert backup.main(["create", "--config", str(config)]) == 2
     assert backup.main(["restore", "--bundle", str(box / "bundle-000001.tar.gpg"),
                         "--target", str(tmp_path / "r")]) == 2  # 비어 있지 않은 대상
+
+
+# ── Codex 리뷰 반영 ──────────────────────────────────────────────
+
+
+def test_start_gate_checks_that_index_points_to_real_unmodified_files(site, box):
+    make(site, box)
+    assert backup.check_fresh(site.account, box)
+    bundle = box / "bundle-000001.tar.gpg"
+    bundle.write_bytes(bundle.read_bytes() + b"x")
+    with pytest.raises(gate.GateRefused, match="이상"):
+        backup.check_fresh(site.account, box)
+    bundle.unlink()
+    with pytest.raises(gate.GateRefused, match="이상"):
+        backup.check_fresh(site.account, box)
+    with pytest.raises(backup.BackupError, match="이상"):
+        backup.create(site.account, box, RK, VK)  # 있는 척 ALREADY 로 넘기지 않음
+
+
+def test_forged_index_without_files_does_not_open_the_gate(site, box):
+    control = gate.Control(site.account)
+    generation, last_line = backup._head_summary(control)[:2]
+    (box / "index.jsonl").write_text(json.dumps({
+        "seq": 1, "head_generation": generation, "head_last_line_sha256": last_line,
+        "manifest_file": "manifest-000001.json.gpg", "manifest_sha256": "0" * 64,
+        "bundle_file": "bundle-000001.tar.gpg", "bundle_sha256": "0" * 64}) + "\n")
+    with pytest.raises(gate.GateRefused, match="이상"):
+        backup.check_fresh(site.account, box)
+
+
+def test_live_requires_backup_dir(site, live, monkeypatch):
+    monkeypatch.setattr(launcher, "LIVE_REQUIRES_BACKUP", True)
+    with pytest.raises(launcher.Refused, match="BACKUP_DIR"):
+        site.launch(TRADE_MODE="LIVE")
+
+
+def test_higher_generation_on_a_different_branch_is_detected(site, box, tmp_path):
+    make(site, box)
+    old = snapshot(site.account, tmp_path, "gen1")
+    time.sleep(1.1)
+    ok_run(site)
+    make(site, box)  # 개발 VPS 가 generation 2 를 봄
+    assert backup.verify(copy_to_verifier(box, tmp_path), VK, witness(tmp_path))[0] == []
+    # 호스트가 generation 1 로 되돌아간 뒤 다른 경로로 generation 3 까지 확정
+    roll_back(site.account, old)
+    control = gate.Control(site.account)
+    state = site.account / "state" / ".state.json"
+    for note in ("분기 A", "분기 B"):
+        data = json.loads(state.read_text())
+        data["TQQQ"]["T"] = data["TQQQ"].get("T", 0) + 1
+        state.write_text(json.dumps(data))
+        control.append_head("release", gate.sha256_file(state), reason=note + " 로 새 head")
+    assert backup.create(site.account, box, RK, VK)["head_generation"] == 3
+    findings, _ = backup.verify(copy_to_verifier(box, tmp_path, "dev-b"), VK, witness(tmp_path))
+    assert any(f.startswith("DIVERGED") for f in findings)
+    assert json.loads(witness(tmp_path).read_text())["head_generation"] == 2
+
+
+def test_restore_stages_then_renames_and_leaves_nothing_when_interrupted(site, box, tmp_path, monkeypatch):
+    make(site, box)
+    target = tmp_path / "out" / "restored"
+
+    def crash(*args, **kwargs):
+        raise OSError("killed before hold")
+
+    monkeypatch.setattr(gate, "_write_atomic", crash)
+    with pytest.raises(OSError):
+        backup.restore(box / "bundle-000001.tar.gpg", RK, target)
+    monkeypatch.undo()
+    assert not target.exists() and list((tmp_path / "out").iterdir()) == []
+
+
+def test_restore_refuses_symlink_target(site, box, tmp_path):
+    make(site, box)
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(backup.BackupError, match="심볼릭"):
+        backup.restore(box / "bundle-000001.tar.gpg", RK, link)
+    assert list(real.iterdir()) == []
+
+
+def test_backup_binds_the_confirmed_run_and_the_latest_unconfirmed_run(site, box):
+    first = ok_run(site)
+    unconfirmed = Path(first["run_dir"]).parent / "vps-99999999T999999Z-1"
+    unconfirmed.mkdir()
+    (unconfirmed / "result.json").write_text("{}")
+    make(site, box)
+    names = set(backup._untar(backup.decrypt((box / "bundle-000001.tar.gpg").read_bytes(), RK)))
+    assert f"runs/{first['run_id']}/result.json" in names and f"runs/{unconfirmed.name}/result.json" in names
+
+
+def test_missing_confirmed_result_makes_backup_inconsistent(site, box):
+    result = ok_run(site)
+    (Path(result["run_dir"]) / "result.json").unlink()
+    assert make(site, box)["consistent"] is False
+
+
+def test_oversized_evidence_file_fails_the_backup(site, box):
+    result = ok_run(site)
+    (Path(result["run_dir"]) / "outputs").write_bytes(b"x" * ((8 << 20) + 1))
+    with pytest.raises(backup.BackupError, match="8MiB"):
+        make(site, box)
+    assert list(box.iterdir()) == []
+
+
+def test_hold_after_same_generation_is_backed_up_and_reported(site, box, tmp_path):
+    make(site, box)
+    gate.Control(site.account).set_hold("테스트 hold")
+    status = make(site, box)
+    assert status["status"] == "BACKED_UP" and status["seq"] == 2
+    findings, _ = backup.verify(box, VK, witness(tmp_path))
+    assert any(f.startswith("HOLD") for f in findings)
+    again, _ = backup.verify(box, VK, witness(tmp_path))
+    assert any(f.startswith("HOLD") for f in again)  # 이미 본 항목이어도 계속 보고
+
+
+def test_inconsistent_latest_backup_keeps_being_reported(site, box, tmp_path):
+    path = site.account / "state" / ".state.json"
+    path.write_text(path.read_text() + " ")
+    make(site, box)
+    for _ in range(2):
+        findings, _state = backup.verify(box, VK, witness(tmp_path))
+        assert any(f.startswith("INCONSISTENT") for f in findings)
+
+
+def test_already_seen_bundle_is_rechecked_every_time(site, box, tmp_path):
+    make(site, box)
+    assert backup.verify(box, VK, witness(tmp_path))[0] == []
+    (box / "bundle-000001.tar.gpg").unlink()
+    findings, _ = backup.verify(box, VK, witness(tmp_path))
+    assert any(f.startswith("BUNDLE_MISSING") for f in findings)
+
+
+def test_manifest_hides_file_names_and_symbols(site, box):
+    ok_run(site)
+    make(site, box)
+    manifest = json.loads(backup.decrypt((box / "manifest-000001.json.gpg").read_bytes(), VK))
+    assert "files" not in manifest and manifest["file_count"] >= 4
+    assert "settlement" not in json.dumps(manifest) and "TQQQ" not in json.dumps(manifest)
+
+
+def test_gpg_leaves_no_plaintext_temp_files(site, box, tmp_path, monkeypatch):
+    import tempfile
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "t"))
+    (tmp_path / "t").mkdir()
+    tempfile.tempdir = None
+    try:
+        make(site, box)
+        backup.restore(box / "bundle-000001.tar.gpg", RK, tmp_path / "r2")
+    finally:
+        tempfile.tempdir = None
+    assert list((tmp_path / "t").iterdir()) == []
+
+
+def test_interrupted_publish_is_recovered_on_retry(site, box, tmp_path, monkeypatch):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)
+    # 번들만 쓰고 중단 → 재시도가 정리하고 같은 순번으로 다시 만든다
+    monkeypatch.setattr(backup, "_append_index", lambda *a, **k: (_ for _ in ()).throw(OSError("killed")))
+    with pytest.raises(OSError):
+        backup.create(site.account, box, RK, VK)
+    monkeypatch.undo()
+    assert (box / "manifest-000002.json.gpg").exists() and len(backup.read_index(box)) == 1
+    status = backup.create(site.account, box, RK, VK)  # manifest·bundle 이 완전하면 색인만 이어 붙임
+    assert status["status"] == "ALREADY_BACKED_UP" and [e["seq"] for e in backup.read_index(box)] == [1, 2]
+    assert backup.verify(box, VK, witness(tmp_path))[0] == []
+
+
+def test_bundle_without_manifest_is_discarded_on_retry(site, box):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)
+    (box / "bundle-000002.tar.gpg").write_bytes(b"partial")
+    assert backup.create(site.account, box, RK, VK)["seq"] == 2
+    assert backup.decrypt((box / "bundle-000002.tar.gpg").read_bytes(), RK)
+
+
+def test_partial_index_tail_is_repaired(site, box):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)
+    with open(box / "index.jsonl", "a") as handle:
+        handle.write('{"seq": 2, "head_gen')
+    assert backup.create(site.account, box, RK, VK)["seq"] == 2
+    assert [e["seq"] for e in backup.read_index(box)] == [1, 2]
+
+
+def test_concurrent_verifiers_are_serialized_by_the_witness_lock(site, box, tmp_path):
+    import fcntl
+    import os
+
+    make(site, box)
+    lock = os.open(str(witness(tmp_path)) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    import threading
+    done = []
+    thread = threading.Thread(target=lambda: done.append(backup.verify(box, VK, witness(tmp_path))))
+    thread.start()
+    time.sleep(0.5)
+    assert done == []  # 잠금이 풀리기 전에는 진행하지 않음
+    os.close(lock)
+    thread.join(10)
+    assert done and done[0][0] == []
