@@ -1222,8 +1222,16 @@ def _fill_already_applied(state, odno, row):
         return False
     if "ord_tmd" not in row:
         return False  # 세션 헬퍼는 ord_tmd 키가 있을 때만 ord_dt 를 세션으로 씁니다(모든 어댑터가 제공)
-    if row.get("_ord_dt_is_kst_date") and not str(row.get("ord_tmd", "") or "").strip().isdigit():
-        return False
+    if row.get("_ord_dt_is_kst_date"):
+        # 세션 헬퍼와 같은 해석(KST 날짜+시각)이 **실제로 성공**해야 합니다. 실패하면 헬퍼가 워터마크용
+        # ord_datetime_utc 로 대신 계산하므로 신뢰하지 않습니다 (예: ord_tmd="999999").
+        tmd = str(row.get("ord_tmd", "") or "").strip()
+        try:
+            if not tmd.isdigit():
+                return False
+            datetime.strptime(str(row.get("ord_dt", "")) + tmd.zfill(6), "%Y%m%d%H%M%S")
+        except ValueError:
+            return False
     row_session = _order_us_session_date(row)
     if row_session is None or submitted != row_session:
         return False
@@ -1234,7 +1242,7 @@ def _fill_already_applied(state, odno, row):
     if raw_amount is None or isinstance(raw_amount, bool):
         return False
     # 수량·금액은 float 반올림(예: "3.0000000000000001" → 3.0)을 거치지 않고 문자열 그대로
-    # Decimal 로 비교합니다. 비정수·비유한 수량은 반영됨으로 인정하지 않습니다.
+    # Decimal 로 비교합니다. 비정수·비유한·비정상 크기/정밀도 값은 반영됨으로 인정하지 않습니다.
     try:
         processed_amount = Decimal(str(raw_amount))
         filled_qty = Decimal(str(row.get("ft_ccld_qty", "0") or "0").strip())
@@ -1243,6 +1251,12 @@ def _fill_already_applied(state, odno, row):
         return False
     if not (processed_amount.is_finite() and filled_amount.is_finite() and filled_qty.is_finite()):
         return False
+    limit = Decimal("1e12")
+    if (processed_amount.copy_abs() >= limit or filled_amount.copy_abs() >= limit
+            or filled_qty.copy_abs() >= limit):
+        return False  # 과대 값(지수 폭주 포함)은 연산하지 않습니다
+    if filled_amount.as_tuple().exponent < -6:
+        return False  # 센트 단위 비교에서 의미 없는 초과 정밀도는 반올림으로 가리지 않습니다
     if filled_qty != filled_qty.to_integral_value():
         return False  # 비정수 체결수량은 절삭·반올림하지 않고 새 체결로 둡니다
     # 반영분과 **일치**할 때만 인정합니다. 누적 수량·금액이 줄어든 응답(정정·오류 응답)은
@@ -1251,7 +1265,8 @@ def _fill_already_applied(state, odno, row):
         return False
     if filled_amount <= 0:  # 금액 미확정은 반영 여부를 증명할 수 없음
         return False
-    return abs(filled_amount - processed_amount) <= Decimal(str(FILL_AMOUNT_TOLERANCE))
+    micro = Decimal("0.000001")  # 반영 마커는 float 누적값(예: 29.999999999999996)이므로 마이크로 단위로 정리
+    return abs(filled_amount - processed_amount.quantize(micro)) <= Decimal(str(FILL_AMOUNT_TOLERANCE))
 
 
 def _history_new_fill_odnos(state, order_history):

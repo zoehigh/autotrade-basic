@@ -249,3 +249,26 @@ def test_amount_exactly_at_tolerance_boundary_is_applied():
     row = dict(STALE, ft_ccld_amt3="30.01")
     assert pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row)
     assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", dict(STALE, ft_ccld_amt3="30.011"))
+
+
+# ── Codex 재검토 반영: KST 시각 파싱 실패, Decimal 과대 지수, 초과 정밀도 ────────────────────
+
+def test_kst_row_with_unparseable_time_is_not_applied():
+    row = dict(STALE, _ord_dt_is_kst_date=True, ord_tmd="999999")
+    assert not pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row)
+
+
+@pytest.mark.parametrize("amount", ["1e1000000", "-1e1000000", "30.010000000000000000000000000001", "30.0000001"])
+def test_extreme_or_over_precise_amount_is_not_applied_and_never_raises(amount):
+    row = dict(STALE, ft_ccld_amt3=amount)
+    assert pipeline._fill_already_applied(_state(**{"200": _meta(3, 30.0)}), "200", row) is False
+
+
+@pytest.mark.parametrize("marker", [1e1000000 if False else "1e1000000", "nan", float("inf")])
+def test_extreme_marker_amount_never_raises(marker):
+    assert pipeline._fill_already_applied(_state(**{"200": _meta(3, marker)}), "200", STALE) is False
+
+
+def test_float_accumulated_marker_still_matches():
+    """반영 마커는 float 누적값일 수 있습니다 (29.999999999999996 ≈ 30.00)."""
+    assert pipeline._fill_already_applied(_state(**{"200": _meta(3, 29.999999999999996)}), "200", STALE)
