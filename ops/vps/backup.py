@@ -73,6 +73,8 @@ def check_keys(recovery, verifier):
 
 def _gpg(args, passphrase, data):
     """평문을 디스크에 쓰지 않습니다: 입력은 stdin, 출력은 stdout, 암호문구는 별도 파이프."""
+    if not passphrase or len(passphrase) > 1024:
+        raise BackupError("암호문구 길이가 올바르지 않습니다")
     read_end, write_end = os.pipe()
     try:
         os.write(write_end, passphrase.encode("utf-8"))
@@ -235,7 +237,10 @@ def _recover_orphans(backup_dir, index, verifier_key):
             index.append(entry)
             last = seq
         elif seq in bundles:  # manifest 가 없으면 아직 아무도 본 적 없는 미완성 게시 — 지우지 않고 치워 둡니다
-            os.rename(bundles[seq], bundles[seq].with_name(f"orphan-{bundles[seq].name}.{int(time.time())}"))
+            target = bundles[seq].with_name(f"orphan-{bundles[seq].name}.{time.time_ns()}")
+            while target.exists():
+                target = target.with_name(target.name + "x")
+            os.rename(bundles[seq], target)
             gate._fsync_dir(Path(backup_dir))
         else:
             raise BackupError(f"manifest {seq} 만 있고 bundle 이 없습니다 — 사람이 확인해야 합니다")
@@ -313,11 +318,14 @@ def _create_locked(account, backup_dir, recovery_key, verifier_key, now):
     marker = control.in_progress.exists() or control.in_progress.is_symlink()
     fingerprint = _sha(json.dumps([latest_run, holding, marker], ensure_ascii=False).encode("utf-8"))
     if index and index[-1].get("head_generation") == generation and index[-1].get("head_last_line_sha256") == last_line \
-            and index[-1].get("fingerprint") == fingerprint and index[-1].get("consistent") is True:
+            and index[-1].get("fingerprint") == fingerprint:
         problem = _entry_files_problem(backup_dir, index[-1])
         if problem:
             raise BackupError(f"기존 백업 {index[-1]['seq']} 이상: {problem}")
-        return {"status": "ALREADY_BACKED_UP", "seq": index[-1]["seq"], "head_generation": generation}
+        # 일관성은 평문 색인이 아니라 manifest 로 확인합니다 (일관되지 않았으면 다시 백업).
+        previous = json.loads(decrypt((Path(backup_dir) / index[-1]["manifest_file"]).read_bytes(), verifier_key))
+        if previous.get("consistent") is True:
+            return {"status": "ALREADY_BACKED_UP", "seq": index[-1]["seq"], "head_generation": generation}
     state_sha = _sha(files["state/.state.json"])
     seq = (index[-1]["seq"] if index else 0) + 1
     result_hash = next((_sha(d) for n, d in sorted(files.items()) if n == f"runs/{run_id}/result.json"), "")
@@ -375,6 +383,8 @@ def check_fresh(account_dir, backup_dir, verifier_key=None):
             if (manifest.get("head_generation") != generation or manifest.get("head_last_line_sha256") != last_line
                     or manifest.get("seq") != last.get("seq")):
                 raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 의 manifest 가 색인·현재 head 와 다릅니다")
+            if _sha((Path(backup_dir) / last["bundle_file"]).read_bytes()) != manifest.get("bundle_sha256"):
+                raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 의 bundle 이 manifest 와 다릅니다")
             if not manifest.get("consistent"):
                 raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 는 일관되지 않은 상태입니다 — 다시 백업해야 합니다")
         elif last.get("consistent") is not True:

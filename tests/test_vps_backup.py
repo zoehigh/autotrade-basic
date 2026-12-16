@@ -670,3 +670,53 @@ def test_account_change_inside_a_first_time_verification_is_reported(site, box, 
 def test_overlong_key_is_rejected_before_gpg(site, box):
     with pytest.raises(backup.BackupError):
         backup.create(site.account, box, "k" * 20000, VK)
+
+
+# ── 3차 리뷰 반영 ────────────────────────────────────────────────
+
+
+def test_swapped_bundle_with_matching_index_hash_is_caught_by_the_manifest(site, box):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)
+    make(site, box)
+    entries = backup.read_index(box)
+    fake = backup.encrypt(b"not the real bundle", RK)
+    (box / "bundle-000002.tar.gpg").write_bytes(fake)
+    entries[-1]["bundle_sha256"] = backup._sha(fake)
+    (box / "index.jsonl").write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in entries))
+    assert backup.check_fresh(site.account, box)  # 색인만 보면 속습니다
+    with pytest.raises(gate.GateRefused, match="bundle 이 manifest"):
+        backup.check_fresh(site.account, box, VK)
+
+
+def test_two_orphans_of_the_same_seq_are_both_preserved(site, box, monkeypatch):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)
+    monkeypatch.setattr(backup.time, "time_ns", lambda: 1234)
+    for payload in (b"first", b"second"):
+        (box / "bundle-000002.tar.gpg").write_bytes(payload)
+        backup._recover_orphans(box, backup.read_index(box), VK)
+    kept = sorted(p.read_bytes() for p in box.glob("orphan-*"))
+    assert kept == [b"first", b"second"]
+
+
+def test_forged_consistent_flag_in_index_cannot_suppress_a_redo(site, box):
+    path = site.account / "state" / ".state.json"
+    good = path.read_text()
+    path.write_text(good + " ")
+    make(site, box)
+    path.write_text(good)
+    entries = backup.read_index(box)
+    entries[-1]["consistent"] = True
+    (box / "index.jsonl").write_text(json.dumps(entries[-1], sort_keys=True) + "\n")
+    assert backup.create(site.account, box, RK, VK)["status"] == "BACKED_UP"
+
+
+def test_overlong_keys_are_rejected_for_verify_and_restore_too(site, box, tmp_path):
+    make(site, box)
+    with pytest.raises(backup.BackupError):
+        backup.restore(box / "bundle-000001.tar.gpg", "k" * 20000, tmp_path / "r")
+    findings, _ = backup.verify(box, "k" * 20000, witness(tmp_path))
+    assert any(f.startswith("TAMPERED") for f in findings) and not witness(tmp_path).exists()
