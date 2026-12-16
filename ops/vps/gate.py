@@ -323,17 +323,18 @@ def init(account_dir, secrets, epoch, symbols, release_revision, lock_dir=None):
     if lock_dir is not None:
         import launcher
 
-        if control.head_log.exists():
-            raise GateRefused("head-log 가 이미 있습니다")
-        if not control.state_ok():
-            raise GateRefused("state 파일이 없습니다")
-        check_account_guard(control, secrets, epoch, symbols)  # 가드가 맞는 계좌만 ACCOUNT_DIR 에 묶습니다.
+        key = launcher.account_key(secrets, epoch)
+        lock_fds = _take_locks(lock_dir, key, account_dir)  # 가드 확인·바인딩·기록 모두 잠금 안에서 합니다.
         try:
-            launcher.bind_account_dir(Path(account_dir), launcher.account_key(secrets, epoch))
-        except launcher.Refused as error:
-            raise GateRefused(str(error)) from error
-        lock_fds = _account_lock(lock_dir, secrets, epoch, account_dir)
-        try:
+            if control.head_log.exists():
+                raise GateRefused("head-log 가 이미 있습니다")
+            if not control.state_ok():
+                raise GateRefused("state 파일이 없습니다")
+            check_account_guard(control, secrets, epoch, symbols)  # 가드가 맞는 계좌만 ACCOUNT_DIR 에 묶습니다.
+            try:
+                launcher.bind_account_dir(Path(account_dir), key)
+            except launcher.Refused as error:
+                raise GateRefused(str(error)) from error
             return init(account_dir, secrets, epoch, symbols, release_revision)
         finally:
             for descriptor in lock_fds:
@@ -357,7 +358,25 @@ def lock_account_dir(account_dir):
     except BlockingIOError:
         os.close(descriptor)
         raise GateRefused("이 ACCOUNT_DIR 의 실행·해제가 이미 진행 중입니다") from None
+    except BaseException:
+        os.close(descriptor)
+        raise
     return descriptor
+
+
+def _take_locks(lock_dir, key, account_dir):
+    """계좌 잠금(LOCK_DIR)과 ACCOUNT_DIR 잠금을 함께 잡습니다. 어느 실패에서도 fd 를 남기지 않습니다."""
+    import launcher
+
+    try:
+        first = launcher.lock_account(lock_dir, key)
+    except launcher.Refused as error:
+        raise GateRefused(str(error)) from error
+    try:
+        return first, lock_account_dir(account_dir)
+    except BaseException:
+        os.close(first)
+        raise
 
 
 def _account_lock(lock_dir, secrets, epoch, account_dir):
@@ -372,15 +391,7 @@ def _account_lock(lock_dir, secrets, epoch, account_dir):
         raise GateRefused("ACCOUNT_DIR 의 계좌 표식(account-key)을 읽을 수 없습니다") from error
     if bound != key:
         raise GateRefused("이 ACCOUNT_DIR 는 입력한 자격증명의 계좌가 아닙니다")
-    try:
-        first = launcher.lock_account(lock_dir, key)
-    except launcher.Refused as error:
-        raise GateRefused(str(error)) from error
-    try:
-        return first, lock_account_dir(account_dir)
-    except GateRefused:
-        os.close(first)
-        raise
+    return _take_locks(lock_dir, key, account_dir)
 
 
 def release_hold(account_dir, reason, state_sha256, secrets, epoch, symbols, lock_dir):

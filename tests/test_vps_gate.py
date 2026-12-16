@@ -681,7 +681,7 @@ def test_release_rechecks_hold_inside_the_lock(site, monkeypatch):
 
 @pytest.mark.parametrize("reason,expected", [
     ("세션 게이트 판정 실패", True), ("세션 게이트 출력 오류", True), ("프리장 대기 시간 예산 초과", True),
-    ("보류 상태 잔존: SOXL", True), ("보류 상태 잔존: ", False),
+    ("보류 상태 잔존: SOXL:x", False), ("보류 상태 잔존: SOXL", False), ("보류 상태 잔존: ", False),
     ("봇 실행 전 중단 (게이트/설정 확인)", False), ("봇 실행 전 중단 (게이트/설정 확안)", False),
     ("세션 게이트 판정 실", False), ("", False),
 ])
@@ -699,3 +699,27 @@ def test_release_does_not_require_old_run_result_again(site):
     release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(control_of(site).state))
     time.sleep(1.1)
     assert ok_run(site)["gate"] == "commit"
+
+
+def test_lock_failures_leave_no_open_lock(site, tmp_path):
+    """잠금 하나를 잡은 뒤 다른 단계가 실패해도 fd 가 남지 않아 곧바로 다시 잡을 수 있습니다."""
+    path = _held_with(site, lambda d: None)
+    gate_lock = site.account / "control" / "gate.lock"
+    gate_lock.mkdir()  # open() 이 EISDIR 로 실패
+    with pytest.raises(OSError):
+        release(site, "브로커 대사 완료: 주문 없음", gate.sha256_file(path))
+    key = launcher.account_key(SECRETS, "3")
+    descriptor = launcher.lock_account(site.locks, key)  # 누수가 있었다면 여기서 Refused
+    os.close(descriptor)
+
+
+def test_init_binds_only_under_lock_after_guard_check(site):
+    account = site.make_account("fresh3", init_head=False)
+    key = launcher.account_key(SECRETS, "3")
+    descriptor = launcher.lock_account(site.locks, key)
+    try:
+        with pytest.raises(gate.GateRefused, match="진행 중"):
+            gate.init(account, SECRETS, "3", "TQQQ:NAS,SOXL:AMS", REVISION, lock_dir=site.locks)
+    finally:
+        os.close(descriptor)
+    assert not (account / "control" / "account-key").exists()

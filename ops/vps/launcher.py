@@ -349,14 +349,13 @@ def run_lifecycle(env, run_dir, lock_fd, timeout_seconds):
     return process.returncode, interrupted[0] if interrupted else ""
 
 
-# ops/run_lifecycle.sh 가 봇 시작 전 거부에서 남기는 정확한 사유 (한 글자라도 다르면 손상으로 봅니다).
+# ops/run_lifecycle.sh 가 봇 시작 전 거부에서 남기는 고정 사유 (한 글자라도 다르면 손상으로 봅니다).
+# 가변 접미사가 붙는 "보류 상태 잔존: …" 은 잘림을 구별할 수 없어 clear 하지 않고 hold 합니다.
 NOT_STARTED_REASONS = ("세션 게이트 판정 실패", "세션 게이트 출력 오류", "프리장 대기 시간 예산 초과")
-NOT_STARTED_REASON_PREFIX = "보류 상태 잔존: "
 
 
 def specific_not_started_reason(reason):
-    return reason in NOT_STARTED_REASONS or (
-        reason.startswith(NOT_STARTED_REASON_PREFIX) and len(reason) > len(NOT_STARTED_REASON_PREFIX))
+    return reason in NOT_STARTED_REASONS
 
 
 def read_outputs(path):

@@ -27,7 +27,7 @@
 ## 실행 게이트 (gate.py)
 `ACCOUNT_DIR/control/` 의 `head-log`(추가 전용, 줄마다 이전 줄의 sha256), `in-progress`, `hold`.
 - **시작 전**: hold 없음 → in-progress 없음 → head-log 사슬 정상 → state sha256 이 마지막 head 와 같음 → state 의 모든 종목 기록이 기대 계좌 가드(epoch·계좌 지문)와 같음. 미확정 실행·사슬 이상·state 불일치는 hold 로 남기고 시작하지 않습니다 (계좌 가드 불일치는 거부만).
-- **확정**: 정상 종료 + 최종 스냅샷 + 검산 통과 + 미해결 fence 없음일 때만 head 를 갱신합니다. 정산 시도 전에 멈춘 `NOT_STARTED`(state 불변, lifecycle 출력이 온전하고 `state_may_change=false`·구체적 거부 사유가 있을 때만)는 head 를 늘리지 않고 표식만 치웁니다. 출력이 없거나 잘리면 hold.
+- **확정**: 정상 종료 + 최종 스냅샷 + 검산 통과 + 미해결 fence 없음일 때만 head 를 갱신합니다. 정산 시도 전에 멈춘 `NOT_STARTED`(state 불변, lifecycle 출력이 온전하고 `state_may_change=false`·구체적 거부 사유가 있을 때만)는 head 를 늘리지 않고 표식만 치웁니다. 출력이 없거나 잘리면 hold. 사유는 lifecycle 이 남기는 고정 문구(세션 게이트 판정 실패·출력 오류·프리장 대기 예산 초과)와 정확히 같을 때만 믿고, 가변 접미사가 붙는 `보류 상태 잔존: …` 은 잘림을 구별할 수 없어 hold 합니다.
 - **순서**: `result.json` 영속화(fsync) → head 확정/hold → `in-progress` 제거. 어느 지점에서 죽어도 `in-progress` 가 남아 다음 시작이 막히고, 마지막 확정 실행(head-log 의 마지막 항목이 `run` 일 때)의 `result.json` 이 없거나 손상되면 시작 전에 hold 합니다. 사람이 `release` 한 뒤(마지막 항목이 `release`)에는 그 해제 사유가 대사 결과이므로 이전 실행의 result.json 을 다시 요구하지 않습니다. 중단·timeout·signal·재부팅·검산 실패·완료 여부 불명은 head 를 갱신하지 않고 **hold**.
 - **도구**: `gate.py init`(첫 head, 사람이 state 확인 뒤), `status`, `release --reason … --state-sha256 …`(브로커 대사 뒤 사람이 해제, 현재 state sha256 을 직접 입력). release 는 **계좌 잠금(LOCK_DIR)과 ACCOUNT_DIR 잠금(`control/gate.lock`)**을 잡고(실행 중이면 거부), 자격증명이 그 디렉터리의 계좌(`control/account-key`)인지·계좌 가드·미해결 fence(`pending_order_intent`·`pending_order_batch`·`balance_mismatch`)가 없는지 확인한 뒤에만 풉니다.
 - hold 는 자동으로 풀리지 않고, state 를 원래대로 돌려도 풀리지 않습니다. 해제 항목(release)도 head-log 에 남습니다.
