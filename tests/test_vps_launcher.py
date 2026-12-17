@@ -139,6 +139,7 @@ def site(tmp_path):
 def live(monkeypatch):
     """게이트 구현 전의 LIVE 차단을 테스트 안에서만 풉니다 (가짜 uv)."""
     monkeypatch.setattr(launcher, "LIVE_ENABLED", True)
+    monkeypatch.setattr(launcher, "LIVE_REQUIRES_BACKUP", False)
 
 
 # ── LIVE 차단 ────────────────────────────────────────────────────

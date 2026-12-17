@@ -2977,6 +2977,9 @@ def write_final_snapshot(
             # 정상값처럼 보이므로 검증기가 구분할 수 있어야 합니다.
             "effective_seed": data.get("effective_seed"),
         }
+        # 계좌 가드도 저장된 그대로 옮깁니다 (VPS 백업의 독립 재검산이 대조). 없으면 키를 만들지 않습니다.
+        if account_namespace.GUARD_FIELD in data:
+            states[str(symbol).upper()][account_namespace.GUARD_FIELD] = data[account_namespace.GUARD_FIELD]
 
     if symbols is None:
         expected_symbols = sorted(states)
