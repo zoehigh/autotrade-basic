@@ -571,3 +571,61 @@ def test_in_progress_marker_and_hold_reason_are_kept_for_recovery(site, box, tmp
     backup.restore(box / "recovery-000001.tar.gpg", target, gnupg_home=REC())
     marker = json.loads((target / "control" / "in-progress").read_text())
     assert marker["run_id"] == "vps-20991231T000000Z-1" and gate.Control(target).hold_reason() is not None
+
+
+# ── Codex 2차 리뷰 반영 ──────────────────────────────────────────
+
+
+def test_evidence_deleted_on_a_live_host_does_not_inherit_the_earlier_pass(site, box, tmp_path):
+    result = ok_run(site)
+    make(site, box)
+    assert dev_verify(site, box, tmp_path, name="d1", ack=False)[1]["recheck"] == "PASS"
+    run = Path(result["run_dir"])
+    for pattern in ("settlement-*", "final-settlement-*", "odno-map-*"):
+        for path in run.glob(pattern):
+            path.unlink()
+    gate.Control(site.account).set_hold("테스트 hold")
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path, name="d2")
+    assert any(f.startswith("RECHECK_FAILED") for f in findings) and "ack_file" not in state
+
+
+def test_a_cached_skip_is_judged_again_on_every_new_manifest(site, box, tmp_path):
+    result = ok_run(site)
+    make_normal_skip(result)
+    make(site, box)
+    assert dev_verify(site, box, tmp_path, name="d1", ack=False)[1]["recheck"] == "SKIPPED"
+    run = Path(result["run_dir"])
+    (run / "outputs").write_text("settlement_status=FAILED\n")
+    gate.Control(site.account).set_hold("테스트 hold")
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path, name="d2")
+    assert any(f.startswith("RECHECK_FAILED") for f in findings) and "ack_file" not in state
+
+
+def test_a_backup_first_seen_without_recheck_is_rechecked_when_expectations_arrive(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    target = tmp_path / "d1"
+    shutil.copytree(box, target)
+    assert backup.verify(target, witness(tmp_path))[1]["recheck"] == "NOT_RUN"  # 구조 대조만
+    findings, state = dev_verify(site, box, tmp_path, name="d2")
+    assert state["recheck"] == "PASS" and state["ack_file"]
+
+
+def test_release_pin_accepts_a_list_for_older_unchecked_releases(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    state = dev_verify(site, box, tmp_path, pin="c" * 40 + "," + REVISION)[1]
+    assert state["recheck"] == "PASS"
+
+
+def test_release_api_callback_must_return_the_ack_hash_for_a_restore_hold(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    target = tmp_path / "restored"
+    backup.restore(box / "recovery-000001.tar.gpg", target, gnupg_home=REC())
+    with pytest.raises(gate.GateRefused, match="서명 ack"):
+        gate.release_hold(target, REASON, gate.sha256_file(gate.Control(target).state), SECRETS, "3", SYMBOLS,
+                          site.locks, before_release=lambda control: {})
+    assert gate.Control(target).hold_reason() is not None

@@ -460,9 +460,9 @@ def _release_locked(control, reason, state_sha256, secrets, epoch, symbols, befo
     if fence:
         raise GateRefused(f"미해결 fence 가 남아 있어 해제할 수 없습니다: {fence}")
     control.read_head()  # 사슬이 깨졌으면 해제하지 않습니다.
-    if before_release is None and control.hold_requires_ack():
-        raise GateRefused("복원으로 생긴 hold 는 백업 설정(BACKUP_DIR·공개키)과 개발 VPS 의 서명 ack 로만 풉니다")
     extra = before_release(control) if before_release else {}
+    if control.hold_requires_ack() and not (extra or {}).get("ack_sha256"):
+        raise GateRefused("복원으로 생긴 hold 는 백업 설정(BACKUP_DIR·공개키)과 개발 VPS 의 서명 ack 로만 풉니다")
     # 잔존 in-progress(중단·재부팅)는 해제 항목에 내용을 남기고 치웁니다 (계좌 잠금을 잡았으므로
     # 실행 중인 launcher 는 없습니다).
     has_marker = control.in_progress.exists() or control.in_progress.is_symlink()

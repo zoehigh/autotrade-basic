@@ -534,6 +534,7 @@ def _create_locked(account, backup_dir, recipients, config_bytes, secrets, now, 
     scan_secrets({**recovery, **{f"(검산){n}": d for n, d in evidence.items()}}, secrets)
     holding = control.hold_reason() is not None
     hold_sha = _hold_sha(control)
+    restore_hold = control.hold_reason() is not None and control.hold_requires_ack()
     marker = control.in_progress.exists() or control.in_progress.is_symlink()
     fingerprint = _sha(_canonical([latest_run, holding, hold_sha, marker, _sha(_canonical(
         {n: _sha(d) for n, d in sorted({**recovery, **evidence}.items())}))]))
@@ -566,7 +567,8 @@ def _create_locked(account, backup_dir, recipients, config_bytes, secrets, now, 
         "state_sha256": state_sha, "run_id": head["run_id"], "release": head["release"],
         "result_sha256": result_hash,
         "recovery_files_sha256": recovery_files_sha, "evidence_files_sha256": evidence_files_sha,
-        "consistent": consistent, "hold": holding, "hold_sha256": hold_sha, "in_progress": marker,
+        "consistent": consistent, "hold": holding, "hold_sha256": hold_sha, "restore_hold": restore_hold,
+        "in_progress": marker,
         "fingerprint": fingerprint,
         "recovery_sha256": _sha(recovery_blob), "evidence_sha256": _sha(evidence_blob),
         "recovery_fpr": recipients.recovery_fpr, "verifier_fpr": recipients.verifier_fpr,
@@ -873,8 +875,9 @@ def _recheck_new_runs(backup_dir, manifests, state, rechecked, expect, gnupg_hom
     마지막 manifest 의 결과를 돌려줍니다 (PASS·SKIPPED·NOT_APPLICABLE·FAIL, 못 정하면 NOT_RUN)."""
     expect_id = _expect_id(expect)
     last = "NOT_RUN"
+    final_seq = state["seq"]
     for seq, path in manifests:
-        if seq > state["seq"]:
+        if seq > final_seq:
             break
         manifest = json.loads(path.read_bytes())
         run_id = manifest.get("run_id") or ""
@@ -882,7 +885,9 @@ def _recheck_new_runs(backup_dir, manifests, state, rechecked, expect, gnupg_hom
             last = "NOT_APPLICABLE"
             continue
         key = f"{run_id}@{manifest.get('release', '')}@{expect_id}"
-        if seq > seen_seq:  # 이미 본 항목은 묶음 hash 로만 다시 확인합니다 (위 _bundle_problem)
+        # 새 항목은 모두, 이미 본 항목은 마지막 것만(이 기대값으로 아직 검산하지 않았을 때) 검산합니다.
+        # 나머지 이미 본 항목은 묶음 hash 로만 다시 확인합니다 (_bundle_problem).
+        if seq > seen_seq or (seq == final_seq and key not in rechecked):
             outcome, note, evidence_sha = recheck_run(backup_dir, seq, manifest, expect, gnupg_home, passphrase,
                                                       rechecked.get(key))
             if outcome == "FAIL":
@@ -943,12 +948,16 @@ def recheck_run(backup_dir, seq, manifest, expect, gnupg_home, passphrase, cache
         mine = {n[len(prefix):]: d for n, d in files.items() if n.startswith(prefix)}
         picked = {n: _sha(d) for n, d in mine.items() if n.startswith(EVIDENCE_PREFIXES)}
         evidence_sha = _sha(_canonical(picked))
-        if cached and cached.get("result") in OK_RECHECK:
-            if cached.get("evidence_sha256") == evidence_sha or (
-                    not picked and cached["result"] == "PASS"):
-                return cached["result"], "이전 검산 결과를 이어받음", cached.get("evidence_sha256", evidence_sha)
-        pin = expect.config.get("RELEASE_REVISION")
-        if pin and pin != release:
+        # PASS 만 캐시로 이어받습니다 (SKIPPED 는 outputs·result.json 이 바뀔 수 있어 매번 다시 판단).
+        # 근거가 사라진 묶음은 복원 호스트(복원 hold 의 manifest)이거나 이미 근거가 없던 경우에만 이어받습니다.
+        if cached and cached.get("result") == "PASS":
+            if cached.get("evidence_sha256") == evidence_sha:
+                return "PASS", "이전 검산 결과를 이어받음", evidence_sha
+            if not picked and (manifest.get("restore_hold") is True
+                               or cached.get("evidence_sha256") == _sha(_canonical({}))):
+                return "PASS", "복원된 호스트 — 이전 검산 결과를 이어받음", evidence_sha
+        pins = [item.strip() for item in (expect.config.get("RELEASE_REVISION") or "").split(",") if item.strip()]
+        if pins and release not in pins:
             return "FAIL", "manifest 의 release 가 개발 VPS 가 기대하는 release 와 다릅니다", evidence_sha
         if _normal_skip(mine, manifest, expect):
             return "SKIPPED", "정상 SKIP — 런처와 같이 건너뜁니다", evidence_sha
