@@ -102,9 +102,11 @@ class Control:
         """복원이 건 hold 는 `requires_ack` 가 있습니다. 읽을 수 없으면 해제 쪽에서는 요구하는 것으로 보고(기본),
         복원 증거로 쓸 때(strict)는 요구하지 않는 것으로 봅니다."""
         try:
-            return bool(json.loads(self.hold.read_text(encoding="utf-8")).get("requires_ack"))
+            value = json.loads(self.hold.read_text(encoding="utf-8")).get("requires_ack")
         except (OSError, ValueError, AttributeError):
             return not strict
+        # 증거로는 정확히 true 만 인정하고, 해제 쪽은 키가 있는데 true 가 아닌 값(문자열 등)도 요구로 봅니다.
+        return value is True if strict else value is not None and value is not False
 
     def set_hold(self, reason, **details):
         """이미 hold 가 있으면 덮어쓰지 않습니다 (최초 사유 보존)."""

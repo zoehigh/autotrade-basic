@@ -666,3 +666,15 @@ def test_a_corrupted_ordinary_hold_is_not_taken_as_a_restore(site, box, tmp_path
     findings, state = dev_verify(site, box, tmp_path, name="d2")
     assert any(f.startswith("RECHECK_FAILED") for f in findings) and "ack_file" not in state
     assert control.hold_requires_ack() is True  # 해제 쪽에서는 읽을 수 없는 hold 를 ack 필요로 봅니다
+
+
+def test_a_malformed_requires_ack_value_is_not_restore_evidence_but_still_blocks_release(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    control = gate.Control(site.account)
+    control.hold.write_text('{"reason": "일반 hold", "requires_ack": "false"}')
+    assert control.hold_requires_ack(strict=True) is False and control.hold_requires_ack() is True
+    control.hold.write_text('{"reason": "일반 hold"}')
+    assert control.hold_requires_ack() is False
+    control.hold.write_text('{"reason": "복원", "requires_ack": true}')
+    assert control.hold_requires_ack(strict=True) is True
