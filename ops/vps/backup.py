@@ -422,7 +422,9 @@ def _recover_orphans(account_dir, backup_dir, index):
                     or manifest.get("prev_manifest_sha256") != (index[-1]["manifest_sha256"] if index else "")):
                 raise BackupError(f"중단된 게시 {seq} 의 manifest 와 묶음이 맞지 않습니다 — 사람이 확인해야 합니다")
             entry = _index_entry(manifest, _sha(raw))
-            _record_latest(account_dir, entry)  # 새 백업과 같은 순서: 최신 기록 → 색인
+            recorded = _latest_record(account_dir)
+            if recorded is None or seq >= recorded["seq"]:
+                _record_latest(account_dir, entry)  # 새 백업과 같은 순서: 최신 기록 → 색인
             _append_index(backup_dir, entry)
             index.append(entry)
             last = seq
@@ -532,6 +534,7 @@ def _create_locked(account, backup_dir, recipients, config_bytes, secrets, now, 
         raise BackupError(f"head-log 이상: {error}") from error
     _repair_index_tail(backup_dir)
     index = _recover_orphans(account, backup_dir, read_index(backup_dir))
+    _check_not_behind(account, index)  # 되돌려진 백업 디렉터리에는 새 순번을 만들지 않습니다
     recovery, evidence, latest_run = collect(account, head["run_id"], config_bytes)
     if _sha(recovery["control/head-log"]) != head["log_sha"]:
         raise BackupError("읽는 도중 head-log 가 바뀌었습니다")
@@ -552,9 +555,7 @@ def _create_locked(account, backup_dir, recipients, config_bytes, secrets, now, 
         if problem:
             raise BackupError(f"기존 {problem}")
         if previous.get("consistent") is True:
-            recorded = _latest_record(account)
-            if recorded is None or recorded["seq"] < last["seq"]:  # 뒤로는 옮기지 않습니다
-                _record_latest(account, last)
+            _record_latest(account, last)
             return {"status": "ALREADY_BACKED_UP", "seq": last["seq"], "head_generation": head["generation"]}
     state_sha = _sha(recovery["state/.state.json"])
     seq = (last["seq"] if last else 0) + 1
@@ -617,17 +618,40 @@ def _loose_seqs(backup_dir, last_seq):
 
 
 def _latest_record(account_dir):
-    """ACCOUNT_DIR 에 남긴 마지막 백업 (순번·manifest hash). 백업 디렉터리만 되돌린 경우를 드러냅니다."""
-    try:
-        value = json.loads((Path(account_dir) / "control" / "backup-latest").read_text(encoding="utf-8"))
-        return value if isinstance(value["seq"], int) and isinstance(value["manifest_sha256"], str) else None
-    except (OSError, ValueError, KeyError, TypeError):
+    """ACCOUNT_DIR 에 남긴 마지막 백업 (순번·manifest hash). 없으면 None, 읽을 수 없으면 BackupError (fail-closed)."""
+    path = Path(account_dir) / "control" / "backup-latest"
+    if not path.exists() and not path.is_symlink():
         return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(value["seq"], int) and isinstance(value["manifest_sha256"], str):
+            return {"seq": value["seq"], "manifest_sha256": value["manifest_sha256"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    raise BackupError("control/backup-latest 를 읽을 수 없습니다 — 사람이 확인해야 합니다")
 
 
 def _record_latest(account_dir, entry):
-    gate._write_atomic(Path(account_dir) / "control" / "backup-latest", json.dumps(
-        {"seq": entry["seq"], "manifest_sha256": entry["manifest_sha256"]}, sort_keys=True) + "\n")
+    """마지막 백업 기록은 앞으로만 갑니다. 낮은 순번이나 같은 순번의 다른 hash 는 거부합니다."""
+    value = {"seq": entry["seq"], "manifest_sha256": entry["manifest_sha256"]}
+    recorded = _latest_record(account_dir)
+    if recorded == value:
+        return
+    if recorded and value["seq"] <= recorded["seq"]:
+        raise BackupError(f"백업 {value['seq']} 이 마지막 백업 기록 {recorded['seq']} 과 맞지 않습니다 "
+                          "(순번 역행·hash 충돌 — 백업 디렉터리 되돌림 의심, 사람이 확인해야 합니다)")
+    gate._write_atomic(Path(account_dir) / "control" / "backup-latest", json.dumps(value, sort_keys=True) + "\n")
+
+
+def _check_not_behind(account_dir, index):
+    """색인이 마지막 백업 기록까지 이어지고, 그 순번의 hash 가 기록과 같은지."""
+    recorded = _latest_record(account_dir)
+    if recorded is None:
+        return
+    same = [e for e in index if e["seq"] == recorded["seq"]]
+    if not same or same[0].get("manifest_sha256") != recorded["manifest_sha256"]:
+        raise BackupError(f"백업 디렉터리가 마지막 백업 기록 {recorded['seq']} 과 다릅니다 "
+                          "(순번 역행·hash 충돌 — 되돌림 의심, 사람이 확인해야 합니다)")
 
 
 def check_fresh(account_dir, backup_dir):
@@ -655,6 +679,12 @@ def check_fresh(account_dir, backup_dir):
             raise gate.GateRefused(f"마지막 {problem}")
         if not manifest.get("consistent"):
             raise gate.GateRefused(f"마지막 백업 {last.get('seq')} 는 일관되지 않은 상태입니다 — 다시 백업해야 합니다")
+        try:
+            recorded = _latest_record(account_dir)
+        except BackupError as error:
+            raise gate.GateRefused(f"백업 확인 불가: {error}") from error
+        if recorded != {"seq": last.get("seq"), "manifest_sha256": last.get("manifest_sha256")}:
+            raise gate.GateRefused("마지막 백업이 이 계좌의 마지막 백업 기록과 다릅니다 (되돌림 의심)")
         return last
     if isinstance(last.get("head_generation"), int) and last["head_generation"] > head["generation"]:
         raise gate.GateRefused("백업이 현재 head 보다 앞서 있습니다 — state·head-log 롤백 의심")

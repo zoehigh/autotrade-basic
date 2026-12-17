@@ -842,7 +842,8 @@ def test_a_manifest_that_omits_the_run_does_not_release(site, box, tmp_path):
     path.write_bytes(raw)
     entry = {**backup.read_index(box)[0], "manifest_sha256": backup._sha(raw)}
     (box / "index.jsonl").write_text(json.dumps(entry, sort_keys=True) + "\n")
-    backup._record_latest(site.account, entry)
+    (site.account / "control" / "backup-latest").write_text(
+        json.dumps({"seq": 1, "manifest_sha256": entry["manifest_sha256"]}))
     state = dev_verify(site, box, tmp_path)[1]
     assert state["recheck"] == "NOT_APPLICABLE"
     with pytest.raises(gate.GateRefused, match="마지막 실행"):
@@ -880,3 +881,74 @@ def test_a_crash_before_the_index_row_does_not_leave_the_old_ack_usable(site, bo
         (box / pattern).unlink()  # 백업 디렉터리만 되돌림
     with pytest.raises(gate.GateRefused, match="되돌림 의심"):
         release(site, box, ack)
+
+
+# ── backup-latest 는 앞으로만 ────────────────────────────────────
+
+
+def latest(site_):
+    return json.loads((site_.account / "control" / "backup-latest").read_text())
+
+
+def two_backups(site_, box_, tmp_path):
+    ok_run(site_)
+    make(site_, box_)
+    old = tmp_path / "box-at-1"
+    shutil.copytree(box_, old)
+    make(site_, box_, refresh=True)
+    return old
+
+
+def test_create_and_start_refuse_a_rolled_back_backup_directory(site, box, tmp_path):
+    old = two_backups(site, box, tmp_path)
+    recorded = latest(site)
+    shutil.rmtree(box)
+    shutil.copytree(old, box)
+    with pytest.raises(gate.GateRefused, match="마지막 백업 기록"):
+        backup.check_fresh(site.account, box)
+    for refresh in (False, True):
+        with pytest.raises(backup.BackupError, match="되돌림"):
+            make(site, box, refresh=refresh)
+    assert latest(site) == recorded and not (box / "manifest-000002.json").exists()
+
+
+@pytest.mark.parametrize("how", ["other_hash", "unreadable"])
+def test_a_conflicting_or_unreadable_latest_record_is_refused(site, box, tmp_path, how):
+    two_backups(site, box, tmp_path)
+    path = site.account / "control" / "backup-latest"
+    path.write_text(json.dumps({"seq": 2, "manifest_sha256": "0" * 64}) if how == "other_hash" else "{")
+    before = path.read_text()
+    with pytest.raises(gate.GateRefused):
+        backup.check_fresh(site.account, box)
+    with pytest.raises(backup.BackupError):
+        make(site, box)
+    assert path.read_text() == before
+
+
+def test_orphan_recovery_does_not_replace_the_recorded_hash_of_the_same_seq(site, box, tmp_path):
+    two_backups(site, box, tmp_path)
+    index = (box / "index.jsonl").read_text().splitlines(keepends=True)
+    (box / "index.jsonl").write_text(index[0])  # 2번은 색인에 없는 상태
+    path = site.account / "control" / "backup-latest"
+    path.write_text(json.dumps({"seq": 2, "manifest_sha256": "0" * 64}))
+    with pytest.raises(backup.BackupError, match="hash 충돌"):
+        make(site, box)
+    assert (box / "index.jsonl").read_text() == index[0]
+
+
+@pytest.mark.parametrize("crash", ["_record_latest", "_append_index"])
+def test_an_interrupted_publication_is_still_recovered(site, box, monkeypatch, crash):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)
+
+    def die(*args):
+        raise OSError("중단")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, crash, die)
+        with pytest.raises(OSError):
+            make(site, box)
+    make(site, box)
+    assert latest(site)["seq"] == backup.read_index(box)[-1]["seq"] == 2
+    assert backup.check_fresh(site.account, box)["seq"] == 2
