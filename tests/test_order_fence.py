@@ -111,6 +111,7 @@ def test_모두_확인되면_해제():
         ({"evidence": _evidence([{**_row(), "ft_ccld_qty": ""}])}, "fill_unreadable"),
         ({"evidence": _evidence([{**_row(), "ft_ccld_qty": "nan"}])}, "fill_unreadable"),
         ({"evidence": _evidence([{"ft_ccld_qty": "1", "odno": "1001"}])}, "fill_unreadable"),
+        ({"evidence": _evidence([{**_row(), "_qty_unverified": True}])}, "fill_unreadable"),
     ],
 )
 def test_하나라도_확인할_수_없으면_HOLD(kwargs, code):
@@ -194,6 +195,8 @@ def test_래퍼는_근거를_그대로_전달(wrapper):
 def test_읽을_수_없는_잔량은_미체결로_본다():
     rows = [_row(nccs="0"), _row(nccs="0.0"), _row(nccs=""), {"odno": "1"}, _row(nccs="2")]
     assert history_open_rows(rows) == rows[2:]
+    flagged = [_row(nccs="0") | {"_qty_unverified": True}]
+    assert history_open_rows(flagged) == flagged
 
 
 # ── SETTLE 연결: 저장 전 차단 ─────────────────────────────────────

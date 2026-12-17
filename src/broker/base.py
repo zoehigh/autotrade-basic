@@ -135,6 +135,19 @@ class FenceEvidence:
     reason: str = ""                                # 확인하지 못한 이유 (주문번호를 넣지 않습니다)
 
 
+# 정규화 행 표식: 원본 응답의 수량 필드가 없거나 읽을 수 없어 0 으로 채웠습니다.
+QTY_UNVERIFIED = "_qty_unverified"
+
+
+def is_qty_text(value):
+    """원본 수량 값이 0 이상의 유한한 숫자인지 (누락·빈 값을 0 으로 보지 않기 위한 확인)."""
+    try:
+        qty = float(str(value).replace(",", ""))
+    except ValueError:
+        return False
+    return 0 <= qty < float("inf")
+
+
 def history_open_rows(rows):
     """이력에서 미체결 잔량이 0 으로 확인되지 않는 행을 돌려줍니다 (읽을 수 없으면 포함)."""
     open_rows = []
@@ -143,7 +156,7 @@ def history_open_rows(rows):
             remaining = float(str(row.get("nccs_qty")).replace(",", ""))
         except ValueError:
             remaining = None
-        if remaining != 0:
+        if remaining != 0 or row.get(QTY_UNVERIFIED):
             open_rows.append(row)
     return open_rows
 

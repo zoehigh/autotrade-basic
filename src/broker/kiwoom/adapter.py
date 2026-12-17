@@ -704,17 +704,14 @@ class KiwoomBroker(Broker):
             ymd = day.strftime("%Y%m%d")
             body = {"ord_dt": ymd, "slby_tp": "0", "stex_tp": "", "stk_cd": ""}
             cont_yn, next_key, seen = "N", "", set()
-            for page in range(1, 51):
-                try:
-                    data, headers = self._request_with_rate_retry(
-                        "ust21050", body, token,
-                        extra_headers={"cont-yn": cont_yn, "next-key": next_key},
-                        return_headers=True,
-                    )
-                except BrokerError as error:
-                    if page == 1 and self._is_confirmed_no_history_error(error):
-                        break
-                    raise
+            for _ in range(50):
+                # "행 없음"은 return_code=0 + 빈 result_list 로만 인정합니다. 이력 TR 의
+                # 501724 예외는 ust21050 에서 확인한 적이 없어 오류로 둡니다.
+                data, headers = self._request_with_rate_retry(
+                    "ust21050", body, token,
+                    extra_headers={"cont-yn": cont_yn, "next-key": next_key},
+                    return_headers=True,
+                )
                 for row in self._require_history_rows(data, list_keys=("result_list",)):
                     remaining = str(row.get("ord_remnq", "")).strip()
                     if not re.fullmatch(r"\d+(?:\.0+)?", remaining):

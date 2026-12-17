@@ -68,6 +68,7 @@ def test_키움_다음_페이지의_미체결도_찾는다():
     "responses",
     [
         [BrokerError("키움 API 오류 (return_code=20)")],
+        [BrokerError("키움 API 오류 (return_code=20): [501724] 관련자료가 없습니다.")],
         [_page([{"ord_no": "1"}])],                                   # 잔량 필드 없음
         [_page([], "", "")],                                          # cont-yn 누락
         [_page([], "Y", "")],                                         # next-key 누락
@@ -186,8 +187,65 @@ def test_메리츠_정상_응답은_확인():
         ([{"data": {"list": []}}], BrokerError("당일 실패")),
         ([{"data": {"list": []}}], {"data": {}}),
         ([{"data": {"list": []}}], {"data": {"list": []}, "tr_cont_key": "k"}),
+        ([{"rsp_cd": "5762", "data": {"list": []}}], None),                              # 연속 키 없음
+        ([{"data": {"list": []}}], {"rsp_cd": "5762", "data": {"list": []}}),
     ],
 )
 def test_메리츠_불완전하면_HOLD(period, today):
     evidence = _meritz(period, today).get_fence_evidence("TQQQ", "NAS")
     assert (evidence.history_complete, evidence.open_verified) == (False, False)
+
+
+# ── 수량 필드 누락을 0 으로 확정하지 않는다 ──
+
+
+@pytest.mark.parametrize(
+    "raw, flagged",
+    [
+        ({"cns_qty": "0", "ny_cns_orr_qty": "0"}, False),
+        ({"cns_qty": "0"}, True),                      # 미체결수량 없음
+        ({"ny_cns_orr_qty": "0"}, True),               # 체결수량 없음
+    ],
+)
+def test_NHPlug_수량_누락_표시(raw, flagged):
+    row = _bare(NHPlugBroker)._normalize_unexecuted_item({"orr_dt": "20261023", "orr_no": "1", **raw})
+    assert row.get("_qty_unverified", False) is flagged
+
+
+@pytest.mark.parametrize(
+    "raw, flagged",
+    [
+        ({"cntg_qty": "0", "ncnt_qty": "0"}, False),
+        ({"cntg_dqty": "0", "der_dqty": "3"}, False),
+        ({"ncnt_qty": "0"}, True),
+        ({"cntg_qty": "0"}, True),
+    ],
+)
+def test_메리츠_수량_누락_표시(raw, flagged):
+    row = _bare(MeritzBroker)._normalize_order_row({"der_no": "1", "der_date": "20261023", **raw}, "today")
+    assert row.get("_qty_unverified", False) is flagged
+
+
+@pytest.mark.parametrize("execution, flagged", [({"filledQuantity": "0"}, False), ({}, True)])
+def test_토스_체결수량_누락_표시(execution, flagged):
+    row = _bare(TossBroker)._normalize_order_item({"orderId": "1", "execution": execution})
+    assert row.get("_qty_unverified", False) is flagged
+
+
+def test_토스는_OPEN_을_먼저_읽어_전환_중인_주문을_놓치지_않는다(monkeypatch):
+    """CLOSED 스캔 뒤에 종결되는 주문: OPEN 을 먼저 읽었으므로 어느 쪽에든 남습니다."""
+    monkeypatch.setattr("broker.toss.adapter._raw_order_needs_last_price", lambda item: False)
+    broker = _toss({})
+    calls = []
+
+    def request(method, path, token, params=None, return_headers=False):
+        calls.append(params["status"])
+        # 첫 조회 직후 주문 7 이 OPEN → CLOSED 로 이동합니다.
+        is_open_now = len(calls) == 1
+        here = (params["status"] == "OPEN") == is_open_now
+        return _toss_page([{"odno": "7"}] if here else []), {}
+
+    broker._request_with_rate_retry = request
+    evidence = broker.get_fence_evidence("TQQQ", "NAS")
+    assert calls == ["OPEN", "CLOSED"]
+    assert [row["odno"] for row in evidence.rows] == ["7"]

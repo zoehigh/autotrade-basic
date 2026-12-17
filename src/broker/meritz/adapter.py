@@ -39,6 +39,8 @@ import requests
 from broker.base import (
     FenceEvidence,
     history_open_rows,
+    is_qty_text,
+    QTY_UNVERIFIED,
     Broker,
     StockPrice,
     StockQuotation,
@@ -94,6 +96,7 @@ _ACCOUNT_SUCCESS_RSP_CDS = {"5766", "0000"}              # 보유 / 주문가능
 _TRADE_QUERY_SUCCESS_RSP_CDS = {"5766", "5762", "0000", "0001"}  # 이력(5762=다음페이지)/당일
 _CANCEL_SUCCESS_RSP_CDS = {"0001", "0000"}               # 주문 취소 접수
 _ORDER_ACCEPT_RSP_CD = "0001"                            # 주문 접수 성공
+_NEXT_PAGE_RSP_CD = "5762"                                # 다음 페이지 있음
 _NO_DATA_RSP_CD = "5820"                                 # 조회결과 없음
 _QUERY_RETRY_RSP_CD = "EGW00200"                         # 조회 API 전용 재시도 코드
 _QUERY_RETRY_LIMIT = 2
@@ -767,6 +770,14 @@ class MeritzBroker(Broker):
         if not avg_price and amount and filled_qty:
             avg_price = amount / filled_qty
 
+        # 수량 필드가 없거나 읽을 수 없어 0 으로 채우는 경우를 표시합니다 (fence 판정에서 HOLD).
+        qty_unverified = not is_qty_text(
+            self._first_value(raw, ("cntg_dqty", "cntg_qty", "ft_ccld_qty", "ccl_qty"))
+        ) or not (
+            is_qty_text(raw.get("ncnt_qty"))
+            or is_qty_text(self._first_value(raw, ("der_dqty", "odqt", "oder_dqty", "oder_qty")))
+        )
+
         # 잔량: 당일 ncnt_qty는 공식 신뢰값(0 포함) → 있으면 그대로 사용,
         # 없으면 주문수량-체결수량으로 계산 (구형 ncnt_odqt는 문서상 항상 0 → 신뢰하지 않음)
         if raw.get("ncnt_qty") not in (None, ""):
@@ -851,6 +862,8 @@ class MeritzBroker(Broker):
         # 원주문 수량 필드가 없으면 "0"을 합성하지 않고 키를 생략합니다.
         if any(key in raw for key in ("der_dqty", "odqt", "oder_dqty", "oder_qty")):
             row["ft_ord_qty"] = str(ordered_qty)
+        if qty_unverified:
+            row[QTY_UNVERIFIED] = True
         return row
 
     def _merge_order_rows(self, period_rows: list[dict], today_rows: list[dict]) -> list[dict]:
@@ -872,6 +885,8 @@ class MeritzBroker(Broker):
                 order.append(key)
                 continue
 
+            if item.get(QTY_UNVERIFIED):
+                existing[QTY_UNVERIFIED] = True
             # 당일 이력이 잔량·체결의 우선 기준
             existing["nccs_qty"] = item["nccs_qty"]
             existing["_remaining"] = item["_remaining"]
@@ -959,7 +974,7 @@ class MeritzBroker(Broker):
         if gaps is not None and not no_data:
             if not self._has_rows_list(body):
                 gaps.append("당일 이력 응답 형태를 알 수 없음")
-            if self._next_page_key(body):
+            if self._next_page_key(body) or str(body.get("rsp_cd", "") or "") == _NEXT_PAGE_RSP_CD:
                 gaps.append("당일 이력에 다음 페이지가 있음")
         rows = []
         for row in self._extract_rows(body):
@@ -1029,6 +1044,12 @@ class MeritzBroker(Broker):
                 self._check_rsp_cd(body, _TRADE_QUERY_SUCCESS_RSP_CDS, "주문이력 조회")
                 if gaps is not None and not self._has_rows_list(body):
                     gaps.append("기간 이력 응답 형태를 알 수 없음")
+                if (
+                    gaps is not None
+                    and str(body.get("rsp_cd", "") or "") == _NEXT_PAGE_RSP_CD
+                    and not self._next_page_key(body)
+                ):
+                    gaps.append("다음 페이지 코드에 연속 키가 없음")
                 period_rows.extend(
                     self._normalize_order_row(row, "history")
                     for row in self._extract_rows(body)

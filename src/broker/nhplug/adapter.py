@@ -30,6 +30,8 @@ import requests
 from broker.base import (
     FenceEvidence,
     history_open_rows,
+    is_qty_text,
+    QTY_UNVERIFIED,
     Broker,
     StockPrice,
     StockQuotation,
@@ -969,6 +971,11 @@ class NHPlugBroker(Broker):
             "odno": odno,
             "ovrs_excg_cd": raw.get("ovrs_excg_cd", ""),
         }
+        if not (
+            is_qty_text(raw.get("cns_qty", raw.get("ft_ccld_qty")))
+            and is_qty_text(raw.get("ny_cns_orr_qty", raw.get("nccs_qty")))
+        ):
+            row[QTY_UNVERIFIED] = True
         # 원주문 수량 필드가 없으면 "0"을 합성하지 않고 키를 생략합니다.
         if "orr_qty" in raw or "ft_ord_qty" in raw:
             row["ft_ord_qty"] = str(ft_ord_qty)

@@ -13,7 +13,7 @@ import math
 from datetime import date
 from zoneinfo import ZoneInfo
 
-from broker.base import FenceEvidence
+from broker.base import QTY_UNVERIFIED, FenceEvidence
 from broker.market_utils import us_session_after_hours_end, us_session_on_or_after
 from state import _order_us_session_date, compute_position_from_history
 
@@ -134,6 +134,10 @@ def evaluate_fence(state, evidence, live_qty, settled_session, now):
     registered = {str(odno) for odno in (state.get("orders_meta") or {})}
     registered |= {str(odno) for odno in (state.get("additional_loc_odno") or [])}
     for row in evidence.rows:
+        if row.get(QTY_UNVERIFIED):
+            session = _row_session(row)
+            if session is None or session >= start:
+                return "fill_unreadable"
         qty = _filled_qty(row)
         if qty is None:
             return "fill_unreadable"
