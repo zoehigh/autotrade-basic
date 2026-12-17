@@ -26,7 +26,7 @@ def _bare(cls, **attrs):
     return broker
 
 
-@pytest.mark.parametrize("cls", [KISBroker, LSBroker])
+@pytest.mark.parametrize("cls", [KISBroker, LSBroker, MeritzBroker])
 def test_검증하지_않은_어댑터는_기본값_HOLD(cls):
     assert cls.get_fence_evidence is Broker.get_fence_evidence
 
@@ -161,50 +161,6 @@ def test_토스_확인_실패(closed, opened, complete, verified):
     assert (evidence.history_complete, evidence.open_verified) == (complete, verified)
 
 
-# ── 메리츠 ──
-
-
-def _meritz(period, today=None):
-    broker = _bare(MeritzBroker)
-    ok = {"rsp_cd": "OK", "data": {"list": []}}
-    period_pages = iter(period)
-
-    def request(method, path, params=None):
-        if "today" in path:
-            if isinstance(today, Exception):
-                raise today
-            return today or ok
-        return next(period_pages)
-
-    broker._request = request
-    broker._check_rsp_cd = lambda *args: None
-    broker._merge_order_rows = lambda period_rows, today_rows: period_rows + today_rows
-    return broker
-
-
-def test_메리츠_정상_응답은_확인():
-    evidence = _meritz([{"data": {"list": []}}]).get_fence_evidence("TQQQ", "NAS")
-    assert (evidence.history_complete, evidence.open_verified) == (True, True)
-
-
-@pytest.mark.parametrize(
-    "period, today",
-    [
-        ([{"data": "?"}], None),                                                        # 알 수 없는 형태
-        ([{"data": {"list": []}, "tr_cont_key": "k"}] * 2, None),                       # 키 반복
-        ([{"data": {"list": []}, "tr_cont_key": f"k{i}"} for i in range(60)], None),    # 페이지 상한
-        ([{"data": {"list": []}}], BrokerError("당일 실패")),
-        ([{"data": {"list": []}}], {"data": {}}),
-        ([{"data": {"list": []}}], {"data": {"list": []}, "tr_cont_key": "k"}),
-        ([{"rsp_cd": "5762", "data": {"list": []}}], None),                              # 연속 키 없음
-        ([{"data": {"list": []}}], {"rsp_cd": "5762", "data": {"list": []}}),
-    ],
-)
-def test_메리츠_불완전하면_HOLD(period, today):
-    evidence = _meritz(period, today).get_fence_evidence("TQQQ", "NAS")
-    assert (evidence.history_complete, evidence.open_verified) == (False, False)
-
-
 # ── 수량 필드 누락을 0 으로 확정하지 않는다 ──
 
 
@@ -218,21 +174,6 @@ def test_메리츠_불완전하면_HOLD(period, today):
 )
 def test_NHPlug_수량_누락_표시(raw, flagged):
     row = _bare(NHPlugBroker)._normalize_unexecuted_item({"orr_dt": "20261023", "orr_no": "1", **raw})
-    assert row.get("_qty_unverified", False) is flagged
-
-
-@pytest.mark.parametrize(
-    "raw, flagged",
-    [
-        ({"cntg_qty": "0", "ncnt_qty": "0"}, False),
-        ({"cntg_dqty": "0", "der_dqty": "3"}, False),
-        ({"ncnt_qty": "0"}, True),
-        ({"cntg_qty": "0", "ncnt_qty": "?", "odqt": "3"}, True),   # 읽을 수 없는 잔량
-        ({"cntg_qty": "0"}, True),
-    ],
-)
-def test_메리츠_수량_누락_표시(raw, flagged):
-    row = _bare(MeritzBroker)._normalize_order_row({"der_no": "1", "der_date": "20261023", **raw}, "today")
     assert row.get("_qty_unverified", False) is flagged
 
 
