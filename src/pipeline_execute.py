@@ -936,6 +936,7 @@ def _execute_approved_plan(
                                 t_target = 0.0 if is_additional else 1.0
 
                             order_meta = {
+                                **fence_target,  # fence 판정이 체결과 주문을 세션까지 대조합니다
                                 "side": order["side"],
                                 "total_qty": int(order["quantity"]),
                                 "t_target": float(t_target),

@@ -98,6 +98,18 @@ def _row_session(row):
     return f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}" if ymd else None
 
 
+def _is_registered_fill(state, odno, session):
+    """체결이 봇이 등록한 **그 주문**인지. 주문번호는 재사용될 수 있어 세션까지 맞아야 합니다."""
+    meta = (state.get("orders_meta") or {}).get(odno)
+    if not isinstance(meta, dict):
+        return False
+    target = _parse_session(meta.get("target_session"))
+    if target is None:
+        submitted = _parse_session(meta.get("submitted_session"))
+        target = us_session_on_or_after(submitted) if submitted else None
+    return target == session
+
+
 def evaluate_fence(state, evidence, live_qty, settled_session, now):
     """fence 를 해제해도 되는지 판정합니다.
 
@@ -131,8 +143,6 @@ def evaluate_fence(state, evidence, live_qty, settled_session, now):
         if session is None or session >= start:
             return "open_order"
 
-    registered = {str(odno) for odno in (state.get("orders_meta") or {})}
-    registered |= {str(odno) for odno in (state.get("additional_loc_odno") or [])}
     for row in evidence.rows:
         if row.get(QTY_UNVERIFIED):
             session = _row_session(row)
@@ -146,7 +156,7 @@ def evaluate_fence(state, evidence, live_qty, settled_session, now):
         session = _row_session(row)
         if session is None:
             return "fill_unreadable"
-        if session >= start and str(row.get("odno") or "") not in registered:
+        if session >= start and not _is_registered_fill(state, str(row.get("odno") or ""), session):
             return "unregistered_fill"
 
     try:

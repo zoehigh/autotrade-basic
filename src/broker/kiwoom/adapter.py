@@ -675,19 +675,22 @@ class KiwoomBroker(Broker):
         return rows
 
     def get_fence_evidence(self, symbol, exchange, days=30, since="", verbose=False):
-        """이력(ust21150, 불완전하면 예외) + 원장 미체결(ust21050). 모의에서만 확인한 경로입니다."""
-        rows = self.get_order_history(symbol, exchange, days=days, verbose=verbose)
+        """원장 미체결(ust21050) → 이력(ust21150, 불완전하면 예외). 모의에서만 확인한 경로입니다.
+
+        미체결을 **먼저** 읽습니다. 조회 사이에 체결된 주문이 양쪽 모두에서 빠지지 않게 합니다.
+        """
         if self._mode != "demo" or not since:
+            rows = self.get_order_history(symbol, exchange, days=days, verbose=verbose)
             return FenceEvidence(rows=rows, reason="키움 fence 근거는 모의투자만 확인됨")
+        open_rows, open_error = [], ""
         try:
             open_rows = self._fetch_unfilled_rows(since)
         except (BrokerError, requests.exceptions.RequestException) as error:
-            kind = self._order_history_error_kind(error)
-            return FenceEvidence(
-                rows=rows, history_complete=True, reason=f"미체결 조회 실패: {kind}"
-            )
+            open_error = f"미체결 조회 실패: {self._order_history_error_kind(error)}"
+        rows = self.get_order_history(symbol, exchange, days=days, verbose=verbose)
         return FenceEvidence(
-            rows=rows, open_rows=open_rows, history_complete=True, open_verified=True
+            rows=rows, open_rows=open_rows, history_complete=True,
+            open_verified=not open_error, reason=open_error,
         )
 
     def _fetch_unfilled_rows(self, since: str) -> list[dict]:

@@ -23,6 +23,7 @@ from broker.base import (
     BrokerError,
     DryBroker,
     FenceEvidence,
+    OrderResult,
     ReadOnlyBroker,
     history_open_rows,
 )
@@ -68,7 +69,7 @@ def _fenced(**overrides):
     """첫 주문(1001)은 등록·체결, 다음 주문의 접수 여부를 모르는 상태."""
     state = {
         "cycle_start_date": "",
-        "orders_meta": {"1001": {}},
+        "orders_meta": {"1001": {"submitted_session": "2026-10-23"}},
         "pending_order_intent": _intent(),
         "pending_order_batch": {"session": "2026-10-23", "orders": []},
     }
@@ -163,6 +164,19 @@ def test_batch_만_남아도_같은_조건():
     state = _fenced(pending_order_intent=None)
     assert _judge(state) == ""
     assert _judge(state, _evidence([_row(), _row("2002", "1")]), live_qty=11) == "unregistered_fill"
+
+
+@pytest.mark.parametrize(
+    "meta, code",
+    [
+        ({"submitted_session": "2026-10-23"}, ""),
+        ({"target_session": "2026-10-23", "submitted_session": "2026-10-22"}, ""),
+        ({"submitted_session": "2026-10-16"}, "unregistered_fill"),  # 같은 번호의 이전 주문
+        ({}, "unregistered_fill"),                                   # 세션을 대조할 수 없음
+    ],
+)
+def test_주문번호가_같아도_세션이_다르면_등록된_주문이_아니다(meta, code):
+    assert _judge(_fenced(orders_meta={"1001": meta})) == code
 
 
 # ── 기본값·래퍼 ───────────────────────────────────────────────────
@@ -319,3 +333,14 @@ def test_불확실_주문의_fence_에_대상_세션과_계획_정보를_남긴�
         assert record["plan_id"] == plan.plan_id
     for record in (fenced["pending_order_intent"], fenced["pending_order_batch"]["orders"][0]):
         assert (record["t_target"], record["is_additional"], record["plan_order_index"]) == (1.0, False, 1)
+
+
+def test_접수된_주문_메타에도_대상_세션을_남긴다(io, tmp_path):
+    state, plan, path = _approve(tmp_path)
+    io["load"]("TQQQ", deepcopy(state))
+    broker = _make_broker()
+    broker.place_order.return_value = OrderResult("1001", "20261026093000", False)
+
+    pipeline_execute.execute_approved_plan(broker, str(path), now=_fixed_now())
+
+    assert io["saved"][-1]["orders_meta"]["1001"]["target_session"] == plan.session

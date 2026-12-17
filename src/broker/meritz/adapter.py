@@ -773,9 +773,11 @@ class MeritzBroker(Broker):
         # 수량 필드가 없거나 읽을 수 없어 0 으로 채우는 경우를 표시합니다 (fence 판정에서 HOLD).
         qty_unverified = not is_qty_text(
             self._first_value(raw, ("cntg_dqty", "cntg_qty", "ft_ccld_qty", "ccl_qty"))
-        ) or not (
-            is_qty_text(raw.get("ncnt_qty"))
-            or is_qty_text(self._first_value(raw, ("der_dqty", "odqt", "oder_dqty", "oder_qty")))
+        ) or not is_qty_text(
+            # 잔량 계산에 **실제로 쓰는** 값을 검사합니다 (ncnt_qty 가 있으면 그것, 없으면 주문수량)
+            raw.get("ncnt_qty")
+            if raw.get("ncnt_qty") not in (None, "")
+            else self._first_value(raw, ("der_dqty", "odqt", "oder_dqty", "oder_qty"))
         )
 
         # 잔량: 당일 ncnt_qty는 공식 신뢰값(0 포함) → 있으면 그대로 사용,

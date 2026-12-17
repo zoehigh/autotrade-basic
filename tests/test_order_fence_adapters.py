@@ -55,6 +55,15 @@ def test_키움_미체결_없음_확인():
     assert broker._request_with_rate_retry.call_args.args[0] == "ust21050"
 
 
+def test_키움은_미체결을_이력보다_먼저_읽는다():
+    calls = []
+    broker = _kiwoom(None)
+    broker.get_order_history = lambda *a, **k: calls.append("history") or []
+    broker._request_with_rate_retry = lambda *a, **k: calls.append("unfilled") or _page([])
+    broker.get_fence_evidence("SOXL", "NYS", since=TODAY)
+    assert calls == ["unfilled", "history"]
+
+
 def test_키움_다음_페이지의_미체결도_찾는다():
     broker = _kiwoom([
         _page([{"ord_no": "1", "ord_remnq": "0"}], "Y", "k1"),
@@ -218,6 +227,7 @@ def test_NHPlug_수량_누락_표시(raw, flagged):
         ({"cntg_qty": "0", "ncnt_qty": "0"}, False),
         ({"cntg_dqty": "0", "der_dqty": "3"}, False),
         ({"ncnt_qty": "0"}, True),
+        ({"cntg_qty": "0", "ncnt_qty": "?", "odqt": "3"}, True),   # 읽을 수 없는 잔량
         ({"cntg_qty": "0"}, True),
     ],
 )

@@ -16,7 +16,7 @@
   - **불확실(네트워크 타임아웃/연결 오류, 주문번호 누락)**: fence 유지 → 해당 종목만 중단, 다음 종목은 계속 진행 (`SymbolScopedError`). **다음 RUN에서 아래 조건을 확인해** 자동 복구를 시도합니다. state 저장 실패(intent/checkpoint)는 공통 장애로 전체 중단 (`GlobalScopedError`, 단일 `.state.json` 공유 때문)
   - **이전 세션 자동 복구** (`src/order_fence.py` `evaluate_fence` → `trading_bot.py` `_recover_order_fence`): SETTLE 은 fence 가 있으면 T/순투입 계산과 저장 **전**에 아래를 모두 확인합니다. 하나라도 확인할 수 없으면 LIVE 는 `order_fence_unverified` 로 저장 없이 보류합니다(DRY 는 경고만).
     1. 대상 세션(`target_session`, 없으면 접수일 이후 첫 XNYS 세션)이 정산 대상에 포함되고 애프터아워까지 끝났으며, 접수일이 오늘(ET)보다 과거
-    2. 주문 이력이 완전함, 3. fence 이후 미체결 잔량 없음, 4. fence 이후 `orders_meta` 에 없는 체결 없음, 5. 이력 순수량 == 실잔고
+    2. 주문 이력이 완전함, 3. fence 이후 미체결 잔량 없음, 4. fence 이후 `orders_meta` 에 없는 체결 없음(주문번호는 재사용될 수 있어 **주문번호와 세션이 모두** 맞아야 등록 주문), 5. 이력 순수량 == 실잔고
   - 2·3 은 어댑터의 `Broker.get_fence_evidence()` 가 명시합니다. **기본값은 확인 불가(HOLD)** 이며 현재 Kiwoom 모의·NHPlug·Toss·Meritz 만 재정의합니다. `get_open_orders()` 를 재정의하면 잔여 주문 취소 동작이 켜지므로 별개로 둡니다
   - 보류는 SETTLE 실패로 집계되어 LIFECYCLE 의 **모든 종목** 주문 단계가 실행되지 않습니다
   - 수동 확인·보정 절차: `docs/order-fence-manual-correction.md`
