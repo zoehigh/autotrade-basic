@@ -1,6 +1,7 @@
 """`ops/vps/backup.py` — 묶음 분리·비밀 스캔·개발 VPS 재검산(verify_run)·서명 ack·hold 해제 게이트 (실제 gpg, 브로커 호출 없음)."""
 import json
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -35,19 +36,20 @@ def releases_dir(site_, tmp_path):
     return path
 
 
-def expect_file(tmp_path, epoch="3", mode="DRY"):
+def expect_file(tmp_path, epoch="3", mode="DRY", pin=None):
     path = tmp_path / "dev-expect.conf"
-    path.write_text(f"BROKER=nhplug\nBROKER_MODE=demo\nTRADE_MODE={mode}\nNHPLUG_STATE_EPOCH={epoch}\n")
+    path.write_text(f"BROKER=nhplug\nBROKER_MODE=demo\nTRADE_MODE={mode}\nNHPLUG_STATE_EPOCH={epoch}\n"
+                    + (f"RELEASE_REVISION={pin}\n" if pin else ""))
     return path
 
 
-def dev_verify(site_, box_, tmp_path, *, name="dev", epoch="3", releases=True, ack=True, w=None, now=None):
+def dev_verify(site_, box_, tmp_path, *, name="dev", epoch="3", releases=True, ack=True, w=None, now=None, pin=None):
     """개발 VPS: 백업 복사본을 받아 재검산·대조하고 ack 를 만듭니다."""
     target = tmp_path / name
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(box_, target)
-    expect = backup.load_expect(expect_file(tmp_path, epoch), releases_dir(site_, tmp_path) if releases
+    expect = backup.load_expect(expect_file(tmp_path, epoch, pin=pin), releases_dir(site_, tmp_path) if releases
                                 else tmp_path / "no-releases")
     return backup.verify(target, w or witness(tmp_path), expect=expect, gnupg_home=VER(), now=now,
                          ack=(tmp_path / "acks", KEYS["recipients"].verifier_fpr) if ack else None)
@@ -173,7 +175,7 @@ def test_dev_vps_rechecks_settlement_evidence_with_verify_run(site, box, tmp_pat
     make(site, box)
     findings, state = dev_verify(site, box, tmp_path)
     assert findings == [] and state["recheck"] == "PASS"
-    assert list(state["rechecked"].values()) == ["PASS"]
+    assert [v["result"] for v in state["rechecked"].values()] == ["PASS"]
 
 
 def test_recheck_fails_when_settlement_evidence_is_altered(site, box, tmp_path):
@@ -202,14 +204,78 @@ def test_recheck_needs_the_verification_code_of_the_recorded_release(site, box, 
     assert any(f.startswith("RECHECK_FAILED") and "release" in f for f in findings) and "ack_file" not in state
 
 
+def make_normal_skip(result):
+    """런처가 정상 SKIP 으로 남기는 모양: 정산 근거 없음, outputs·result.json 이 SKIP."""
+    run = Path(result["run_dir"])
+    for path in run.glob("settlement-*.json"):
+        path.unlink()
+    (run / "outputs").write_text("settlement_status=SKIPPED\n")
+    data = json.loads((run / "result.json").read_text())
+    data.update(settlement="SKIPPED", verify="skipped", lifecycle_rc=0, exit_code=0)
+    (run / "result.json").write_text(json.dumps(data))
+
+
 def test_recheck_is_skipped_for_normal_skip_and_not_applicable_without_a_run(site, box, tmp_path):
     make(site, box)  # 실행 없이 init 만 있는 상태
     assert dev_verify(site, box, tmp_path, name="d1")[1]["recheck"] == "NOT_APPLICABLE"
     time.sleep(1.1)
     result = ok_run(site)
-    (Path(result["run_dir"]) / "outputs").write_text("settlement_status=SKIPPED\n")
+    make_normal_skip(result)
     make(site, box)
     assert dev_verify(site, box, tmp_path, name="d2")[1]["recheck"] == "SKIPPED"
+
+
+def test_a_skip_claim_in_outputs_alone_does_not_skip_the_recheck(site, box, tmp_path):
+    result = ok_run(site)
+    run = Path(result["run_dir"])
+    (run / "outputs").write_text("settlement_status=SKIPPED\n")
+    path = next(run.glob("settlement-TQQQ-*.json"))
+    path.write_text(path.read_text().replace('"run_id"', '"run_idx"'))  # 근거 손상
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path)
+    assert any(f.startswith("RECHECK_FAILED") for f in findings) and "ack_file" not in state
+
+
+def test_a_skip_with_inconsistent_result_record_is_not_a_normal_skip(site, box, tmp_path):
+    result = ok_run(site)
+    make_normal_skip(result)
+    run = Path(result["run_dir"])
+    data = json.loads((run / "result.json").read_text())
+    data["verify"] = "passed"  # 런처는 SKIP 이면 verify=skipped 를 남깁니다
+    (run / "result.json").write_text(json.dumps(data))
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path)
+    assert any(f.startswith("RECHECK_FAILED") for f in findings)
+
+
+def test_cached_pass_does_not_cover_changed_evidence_or_changed_expectations(site, box, tmp_path):
+    result = ok_run(site)
+    make(site, box)
+    assert dev_verify(site, box, tmp_path, name="d1", ack=False)[1]["recheck"] == "PASS"
+    path = next(Path(result["run_dir"]).glob("settlement-TQQQ-*.json"))
+    path.write_text(path.read_text().replace('"run_id"', '"run_idx"'))  # 같은 실행의 근거를 나중에 손상
+    gate.Control(site.account).set_hold("테스트 hold")
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path, name="d2")
+    assert any(f.startswith("RECHECK_FAILED") for f in findings) and "ack_file" not in state
+
+
+def test_changed_expectations_are_not_served_from_the_cache(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    assert dev_verify(site, box, tmp_path, name="d1", ack=False)[1]["recheck"] == "PASS"
+    gate.Control(site.account).set_hold("테스트 hold")
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path, name="d2", epoch="4")
+    assert any(f.startswith("RECHECK_FAILED") for f in findings)
+
+
+def test_dev_side_release_pin_is_enforced(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path, pin="b" * 40)
+    assert any(f.startswith("RECHECK_FAILED") and "release" in f for f in findings) and "ack_file" not in state
+    assert dev_verify(site, box, tmp_path, name="ok", w=tmp_path / "w2.json", pin=REVISION)[1]["recheck"] == "PASS"
 
 
 def test_recheck_runs_once_per_confirmed_run(site, box, tmp_path, monkeypatch):
@@ -424,3 +490,84 @@ def test_cli_verify_with_recheck_and_ack(site, box, tmp_path, monkeypatch, capsy
     result = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert result["recheck"] == "PASS" and Path(result["ack"]).is_file()
     assert backup.main(["verify", "--backup-dir", str(box), "--witness", str(witness(tmp_path)), "--ack-dir", "x"]) == 2
+
+
+# ── Codex 1차 리뷰 반영 ──────────────────────────────────────────
+
+
+def test_restore_hold_cannot_be_released_without_the_backup_gate(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    target = tmp_path / "restored"
+    backup.restore(box / "recovery-000001.tar.gpg", target, gnupg_home=REC())
+    assert gate.Control(target).hold_requires_ack()
+    with pytest.raises(gate.GateRefused, match="서명 ack"):  # BACKUP_DIR 설정이 없는 호출(API)
+        gate.release_hold(target, REASON, gate.sha256_file(gate.Control(target).state), SECRETS, "3", SYMBOLS,
+                          site.locks)
+    assert gate.Control(target).hold_reason() is not None
+
+
+def test_restore_hold_release_through_cli_needs_backup_config(site, box, tmp_path, monkeypatch):
+    ok_run(site)
+    make(site, box)
+    target = tmp_path / "restored"
+    backup.restore(box / "recovery-000001.tar.gpg", target, gnupg_home=REC())
+    for key, value in SECRETS.items():
+        monkeypatch.setenv(key, value)
+    config = site.config(account=target)  # BACKUP_DIR 없는 설정
+    state_sha = gate.sha256_file(gate.Control(target).state)
+    assert gate.main(["release", "--config", str(config), "--reason", REASON, "--state-sha256", state_sha]) == 2
+    assert gate.Control(target).hold_reason() is not None
+
+
+def test_truncated_index_with_newer_manifest_blocks_the_start(site, box):
+    make(site, box)
+    time.sleep(1.1)
+    ok_run(site)
+    make(site, box)
+    log = site.account / "control" / "head-log"
+    lines = log.read_text().splitlines(keepends=True)
+    log.write_text(lines[0])
+    entries = backup.read_index(box)
+    (box / "index.jsonl").write_text(json.dumps(entries[0], sort_keys=True) + "\n")  # 최신 행만 지움
+    with pytest.raises(gate.GateRefused, match="색인에 없는 백업"):
+        backup.check_fresh(site.account, box)
+
+
+def test_refresh_makes_a_new_backup_of_the_same_state_for_a_fresh_ack(site, box, tmp_path):
+    ok_run(site)
+    gate.Control(site.account).set_hold("테스트 hold")
+    make(site, box)
+    assert make(site, box)["status"] == "ALREADY_BACKED_UP"
+    refreshed = make(site, box, refresh=True)
+    assert refreshed["status"] == "BACKED_UP" and refreshed["seq"] == 2
+    findings, state = dev_verify(site, box, tmp_path)
+    assert state["ack_file"] and state["seq"] == 2
+    assert release(site, box, state["ack_file"])["kind"] == "release"
+
+
+def test_a_private_key_file_is_rejected_before_it_is_imported(site, box, tmp_path, monkeypatch):
+    private = tmp_path / "private.asc"
+    private.write_bytes(subprocess.run(["gpg", "--homedir", REC(), "--armor", "--export-secret-keys"],
+                                       capture_output=True, check=True).stdout)
+    calls = []
+    real = backup._gpg_run
+    monkeypatch.setattr(backup, "_gpg_run", lambda home, args, *a, **k: calls.append(args[0]) or real(home, args, *a, **k))
+    with pytest.raises(backup.BackupError, match="개인키"):
+        with backup._public_home(private, KEYS["recipients"].recovery_fpr):
+            pass
+    assert "--import" not in calls
+
+
+def test_in_progress_marker_and_hold_reason_are_kept_for_recovery(site, box, tmp_path):
+    ok_run(site)
+    control = gate.Control(site.account)
+    control.in_progress.write_text(json.dumps({"run_id": "vps-20991231T000000Z-1", "state_sha256": "a" * 64,
+                                               "release": REVISION}))
+    make(site, box)
+    names_ = names(box / "recovery-000001.tar.gpg", REC())
+    assert "control/in-progress" in names_
+    target = tmp_path / "restored"
+    backup.restore(box / "recovery-000001.tar.gpg", target, gnupg_home=REC())
+    marker = json.loads((target / "control" / "in-progress").read_text())
+    assert marker["run_id"] == "vps-20991231T000000Z-1" and gate.Control(target).hold_reason() is not None

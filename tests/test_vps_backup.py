@@ -438,10 +438,11 @@ def test_restore_roundtrip_installs_nothing_live_and_leaves_a_hold(site, box, tm
         assert (target / name).read_bytes() == (site.account / name).read_bytes()
     control = gate.Control(target)
     assert control.hold_reason() is not None and "복원" in control.hold_reason()
-    # hold 때문에 사람이 대사하고 release 해야 합니다 (계좌 표식 포함 복원)
-    entry = gate.release_hold(target, "복원 뒤 브로커 대사 완료: 주문 없음", gate.sha256_file(control.state),
-                              SECRETS, "3", "TQQQ:NAS,SOXL:AMS", site.locks)
-    assert entry["kind"] == "release"
+    # 복원 hold 는 개발 VPS 의 서명 ack 없이는 풀리지 않습니다 (정상 해제 경로는 test_vps_backup_ack.py).
+    with pytest.raises(gate.GateRefused, match="서명 ack"):
+        gate.release_hold(target, "복원 뒤 브로커 대사 완료: 주문 없음", gate.sha256_file(control.state),
+                          SECRETS, "3", "TQQQ:NAS,SOXL:AMS", site.locks)
+    assert control.hold_reason() is not None
 
 
 def test_restore_refuses_wrong_key_nonempty_target_old_generation_and_tampered_bundle(site, box, tmp_path):

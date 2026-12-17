@@ -98,6 +98,13 @@ class Control:
         except (OSError, ValueError, AttributeError):
             return "hold 파일을 읽을 수 없음"
 
+    def hold_requires_ack(self):
+        """복원이 건 hold 는 `requires_ack` 가 있습니다 (읽을 수 없으면 요구하는 쪽으로 봅니다)."""
+        try:
+            return bool(json.loads(self.hold.read_text(encoding="utf-8")).get("requires_ack"))
+        except (OSError, ValueError, AttributeError):
+            return True
+
     def set_hold(self, reason, **details):
         """이미 hold 가 있으면 덮어쓰지 않습니다 (최초 사유 보존)."""
         if self.hold_reason() is not None:
@@ -453,6 +460,8 @@ def _release_locked(control, reason, state_sha256, secrets, epoch, symbols, befo
     if fence:
         raise GateRefused(f"미해결 fence 가 남아 있어 해제할 수 없습니다: {fence}")
     control.read_head()  # 사슬이 깨졌으면 해제하지 않습니다.
+    if before_release is None and control.hold_requires_ack():
+        raise GateRefused("복원으로 생긴 hold 는 백업 설정(BACKUP_DIR·공개키)과 개발 VPS 의 서명 ack 로만 풉니다")
     extra = before_release(control) if before_release else {}
     # 잔존 in-progress(중단·재부팅)는 해제 항목에 내용을 남기고 치웁니다 (계좌 잠금을 잡았으므로
     # 실행 중인 launcher 는 없습니다).
