@@ -179,6 +179,27 @@ def test_주문번호가_같아도_세션이_다르면_등록된_주문이_아�
     assert _judge(_fenced(orders_meta={"1001": meta})) == code
 
 
+@pytest.mark.parametrize(
+    "rows, live",
+    [
+        # 앞 매수 5주가 조회 구간에서 빠짐: FIFO 는 매도를 버려 10 주로 계산하지만 부호합은 5 주
+        ([_row("1001", "5", "20261020", side="매도"), _row("1001", "10")], 10),
+        ([_row("1001", "5", "20261020", side="매도")], 0),
+        ([{**_row(), "sll_buy_dvsn_cd_name": ""}], 10),
+        ([{**_row(), "ord_datetime_utc": None}], 10),
+    ],
+)
+def test_이력만으로_설명되지_않는_수량은_HOLD(rows, live):
+    state = _fenced(orders_meta={"1001": {"submitted_session": "2026-10-23"}})
+    old_sessions = [{**row, "odno": "old"} if row["ord_dt"] < "20261023" else row for row in rows]
+    assert _judge(state, _evidence(old_sessions), live_qty=live) == "qty_mismatch"
+
+
+def test_매수_뒤_매도는_순수량으로_대조한다():
+    rows = [_row("old", "10", "20261020"), _row("old2", "4", "20261021", side="매도")]
+    assert _judge(evidence=_evidence(rows), live_qty=6) == ""
+
+
 # ── 기본값·래퍼 ───────────────────────────────────────────────────
 
 

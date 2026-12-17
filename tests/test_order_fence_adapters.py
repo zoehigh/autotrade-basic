@@ -1,5 +1,6 @@
 """브로커별 fence 근거 — 완전성이나 미체결을 확인하지 못하면 False (네트워크 없음)."""
 import sys
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -53,6 +54,16 @@ def test_키움_미체결_없음_확인():
     evidence = broker.get_fence_evidence("SOXL", "NYS", since=TODAY)
     assert (evidence.history_complete, evidence.open_verified, evidence.open_rows) == (True, True, [])
     assert broker._request_with_rate_retry.call_args.args[0] == "ust21050"
+
+
+def test_키움_미체결_조회는_날짜마다_간격을_둔다(monkeypatch):
+    waits = []
+    monkeypatch.setattr("broker.kiwoom.adapter.time.sleep", waits.append)
+    since = (get_kst_now() - timedelta(days=2)).strftime("%Y-%m-%d")
+    broker = _kiwoom([_page([]), _page([]), _page([])])
+    broker._rate_limit_wait = 1.0
+    broker.get_fence_evidence("SOXL", "NYS", since=since)
+    assert waits == [1.0, 1.0, 1.0]
 
 
 def test_키움은_미체결을_이력보다_먼저_읽는다():

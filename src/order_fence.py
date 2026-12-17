@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from broker.base import QTY_UNVERIFIED, FenceEvidence
 from broker.market_utils import us_session_after_hours_end, us_session_on_or_after
-from state import _order_us_session_date, compute_position_from_history
+from state import _order_us_session_date
 
 # (state 키, 기록 안의 접수 세션 키)
 _FENCE_RECORDS = (
@@ -110,6 +110,30 @@ def _is_registered_fill(state, odno, session):
     return target == session
 
 
+def _history_net_qty(rows, cycle_start_date):
+    """체결을 시간순으로 더한 순수량. 이력만으로 설명되지 않으면 None.
+
+    `compute_position_from_history()`(FIFO) 는 짝이 없는 매도를 버리므로, 앞 매수가 빠진 이력도 잔고와
+    맞아 보일 수 있습니다. 여기서는 보유가 음수가 되는 순간이 있으면 확인 불가로 봅니다.
+    """
+    ymd = str(cycle_start_date or "").replace("-", "")
+    fills = [
+        row for row in rows
+        if _filled_qty(row) and (not ymd or str(row.get("ord_dt", "")) >= ymd)
+    ]
+    if any(not row.get("ord_datetime_utc") for row in fills):
+        return None
+    net = 0.0
+    for row in sorted(fills, key=lambda r: (str(r["ord_datetime_utc"]), str(r.get("odno", "")))):
+        sign = {"매수": 1, "매도": -1}.get(row.get("sll_buy_dvsn_cd_name"))
+        if sign is None:
+            return None
+        net += sign * _filled_qty(row)
+        if net < 0:
+            return None
+    return net
+
+
 def evaluate_fence(state, evidence, live_qty, settled_session, now):
     """fence 를 해제해도 되는지 판정합니다.
 
@@ -159,12 +183,6 @@ def evaluate_fence(state, evidence, live_qty, settled_session, now):
         if session >= start and not _is_registered_fill(state, str(row.get("odno") or ""), session):
             return "unregistered_fill"
 
-    try:
-        computed = compute_position_from_history(
-            evidence.rows, cycle_start_date=state.get("cycle_start_date", "")
-        )
-    except (TypeError, ValueError):
-        return "qty_mismatch"
-    if int(computed["net_qty"]) != int(live_qty):
+    if _history_net_qty(evidence.rows, state.get("cycle_start_date", "")) != float(live_qty):
         return "qty_mismatch"
     return ""

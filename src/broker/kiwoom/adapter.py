@@ -736,6 +736,8 @@ class KiwoomBroker(Broker):
                 time.sleep(self._rate_limit_wait)
             else:
                 raise BrokerError("키움 미체결 연속조회 실패: 페이지 상한 초과")
+            # 날짜 사이와 뒤따르는 이력 조회 사이에도 간격을 둡니다.
+            time.sleep(self._rate_limit_wait)
             day += timedelta(days=1)
         return open_rows
 
