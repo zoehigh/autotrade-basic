@@ -420,9 +420,12 @@ def _account_lock(lock_dir, secrets, epoch, account_dir):
     return _take_locks(lock_dir, key, account_dir)
 
 
-def release_hold(account_dir, reason, state_sha256, secrets, epoch, symbols, lock_dir):
+def release_hold(account_dir, reason, state_sha256, secrets, epoch, symbols, lock_dir, before_release=None):
     """브로커와 대사한 사람이 hold 를 풉니다. 대상 계좌 잠금 아래에서 state sha256·계좌 가드·미해결
-    fence 를 확인한 뒤에만 풉니다. 잠금을 잡지 못하면(실행 중) 거부합니다."""
+    fence 를 확인한 뒤에만 풉니다. 잠금을 잡지 못하면(실행 중) 거부합니다.
+
+    `before_release(control)` 은 잠금 안에서 마지막으로 호출되는 추가 확인입니다 (백업이 있는 계좌의 개발 VPS ack).
+    GateRefused 를 내면 풀지 않고, 돌려준 dict 는 해제 항목에 함께 기록합니다."""
     control = Control(account_dir)
     if control.hold_reason() is None:
         raise GateRefused("hold 가 없습니다")
@@ -432,13 +435,13 @@ def release_hold(account_dir, reason, state_sha256, secrets, epoch, symbols, loc
         raise GateRefused("확인한 state sha256(64자리 hex)이 필요합니다")
     lock_fds = _account_lock(lock_dir, secrets, epoch, account_dir)
     try:
-        return _release_locked(control, reason, state_sha256, secrets, epoch, symbols)
+        return _release_locked(control, reason, state_sha256, secrets, epoch, symbols, before_release)
     finally:
         for descriptor in lock_fds:
             os.close(descriptor)
 
 
-def _release_locked(control, reason, state_sha256, secrets, epoch, symbols):
+def _release_locked(control, reason, state_sha256, secrets, epoch, symbols, before_release=None):
     if control.hold_reason() is None:  # 잠금 대기 중에 다른 해제가 끝났을 수 있습니다.
         raise GateRefused("hold 가 없습니다")
     if not control.state_ok():
@@ -450,10 +453,11 @@ def _release_locked(control, reason, state_sha256, secrets, epoch, symbols):
     if fence:
         raise GateRefused(f"미해결 fence 가 남아 있어 해제할 수 없습니다: {fence}")
     control.read_head()  # 사슬이 깨졌으면 해제하지 않습니다.
+    extra = before_release(control) if before_release else {}
     # 잔존 in-progress(중단·재부팅)는 해제 항목에 내용을 남기고 치웁니다 (계좌 잠금을 잡았으므로
     # 실행 중인 launcher 는 없습니다).
     has_marker = control.in_progress.exists() or control.in_progress.is_symlink()
-    fields = {"reason": reason.strip()}
+    fields = {"reason": reason.strip(), **(extra or {})}
     if has_marker:
         try:
             marker = json.loads(control.in_progress.read_text(encoding="utf-8"))
@@ -491,6 +495,7 @@ def main(argv=None):
         if name == "release":
             item.add_argument("--reason", required=True)
             item.add_argument("--state-sha256", required=True)
+            item.add_argument("--ack", help="개발 VPS 가 서명한 ack 파일 (BACKUP_DIR 이 있는 계좌는 필수)")
     args = parser.parse_args(argv)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import launcher
@@ -509,8 +514,27 @@ def main(argv=None):
             entry = init(account_dir, secrets, config["NHPLUG_STATE_EPOCH"], symbols,
                          config.get("RELEASE_REVISION", ""), lock_dir=lock_dir)
         else:
+            check = None
+            if config.get("BACKUP_DIR"):  # 백업이 있는 계좌는 hold 를 풀 때 개발 VPS 의 서명 ack 가 필요합니다.
+                import backup
+
+                if not args.ack:
+                    raise GateRefused("백업이 설정된 계좌의 hold 해제에는 --ack(개발 VPS 서명)가 필요합니다")
+                try:
+                    recipients = backup.recipients_from_config(config)
+                except backup.BackupError as error:
+                    raise GateRefused(f"백업 키: {error}") from error
+
+                def check(control):
+                    return backup.check_release_ack(account_dir, config["BACKUP_DIR"], recipients, args.ack)
             entry = release_hold(account_dir, args.reason, args.state_sha256, secrets,
-                                 config["NHPLUG_STATE_EPOCH"], symbols, lock_dir)
+                                 config["NHPLUG_STATE_EPOCH"], symbols, lock_dir, before_release=check)
+            if config.get("BACKUP_DIR"):  # 해제로 head 가 늘었으니 바로 백업합니다 (아니면 다음 시작이 막힙니다).
+                try:
+                    backup.create(account_dir, config["BACKUP_DIR"], recipients, config_path=args.config,
+                                  secrets=secrets)
+                except backup.BackupError as error:
+                    print(f"[게이트] 해제 후 백업 실패 — backup.py create 가 필요합니다: {error}", file=sys.stderr)
         print(json.dumps(entry, ensure_ascii=False))
         return 0
     except (GateRefused, launcher.Refused) as error:

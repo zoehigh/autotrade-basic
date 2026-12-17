@@ -22,7 +22,7 @@
 ## 아직 없는 것
 - LIVE 실행(`LIVE_ENABLED = False`), 중단·과거 state 복원 차단(hold·head 확인)
 - 보존 기간·주기 일정, systemd unit, 백업 복사본 전송 수단
-- 실행 디렉터리의 주문번호 원장(`odno-map-*.jsonl`)은 평문입니다. 백업 묶음 안에서는 복구용 키로 암호화됩니다.
+- 실행 디렉터리의 주문번호 원장(`odno-map-*.jsonl`)은 평문입니다. 백업에서는 검산 묶음(검산용 공개키)에만 들어갑니다.
 
 ## 실행 게이트 (gate.py)
 `ACCOUNT_DIR/control/` 의 `head-log`(추가 전용, 줄마다 이전 줄의 sha256), `in-progress`, `hold`.
@@ -35,10 +35,16 @@
 - LIVE 는 여전히 거부합니다.
 
 
-## 백업·복원·독립 대조 (backup.py)
-키 두 개를 **분리**합니다 (환경변수, 서로 다른 20자 이상): `BACKUP_RECOVERY_KEY`(복구용, 묶음 복호화)·`BACKUP_VERIFIER_KEY`(독립 검산용, manifest 만 복호화 — state 는 못 봅니다).
-- **`create --config`**: ACCOUNT_DIR 잠금 아래에서 state·head-log·계좌 표식과 가장 최근 실행의 `result.json`·`outputs`·정산 근거(`settlement-*`·`final-settlement-*`)·주문번호 원장을 `bundle-NNNNNN.tar.gpg` 로, generation·hash·seq 사슬을 `manifest-NNNNNN.json.gpg` 로 만들고 왕복 확인 뒤 `index.jsonl` 에 추가합니다 (추가 전용, 같은 generation 은 다시 만들지 않음). account.conf 에 `BACKUP_DIR` 이 있으면 런처가 확정(또는 hold) 직후 같은 잠금 아래에서 자동으로 합니다.
-- **안전한 차단**: `BACKUP_DIR` 이 설정되면 키가 없거나 같으면 시작하지 않고, **마지막 확정 generation 이 백업돼 있지 않으면(색인이 가리키는 bundle·manifest 가 없거나 hash 가 다른 경우 포함) 시작하지 않습니다**. `TRADE_MODE=LIVE` 는 `BACKUP_DIR` 이 없으면 거부합니다(백업 누락·실패·지연, `release` 직후 포함). 백업이 head 보다 앞서 있으면 롤백 의심으로 거부합니다. 백업 실패는 그 실행을 실패(종료코드 1)로 알리고 다음 시작을 막습니다. 첫 백업은 `gate.py init` 뒤 사람이 `create` 로 만듭니다.
-- **`verify --backup-dir <복사본> --witness <파일>`** (개발 VPS, 별도 호스트): 검산용 키로 manifest 를 풀어 witness(마지막으로 본 seq·generation·hash)와 대조합니다. 발견: `TAMPERED`·`FORK`(사슬·이미 본 manifest 변경)·`GAP`·`BACKUP_SET_ROLLBACK`(백업 수 감소)·`ROLLBACK`(head generation 감소)·`DIVERGED`(이미 본 head 가 새 head-log 에 없음·같은 generation 의 다른 state)·`BUNDLE_MISSING/MISMATCH`·`ACCOUNT_CHANGED`·`INCONSISTENT`·`HOLD`(마지막 백업의 상태, 이미 본 항목이어도 매번 보고)·`STALE`(기본 36시간)·`MISSING`. 변조·롤백 계열이 있으면 witness 를 갱신하지 않습니다. 종료코드 0 은 발견 없음.
-- **`restore --bundle … --target <빈 디렉터리> [--min-generation N]`**: 복구용 키로 풀어 파일 hash·state↔head-log 일치를 확인하고 **hold 를 건 채** 둡니다. 운영 ACCOUNT_DIR 을 덮어쓰지 않으며, 대사 뒤 `gate.py release` 가 필요합니다. witness 의 generation(`--min-generation`)보다 낮은 묶음은 거부합니다.
-- **한계**: 개발 VPS 의 `verify` 결과는 운영 런처를 직접 멈추지 않습니다(알림·조치는 사람이 합니다). 운영 디스크 전체(백업 디렉터리 포함)가 되돌려지면 운영 호스트만으로는 알 수 없고 개발 VPS 의 witness 와 대조해야 드러납니다. 운영 호스트가 장악돼 검산용 키까지 쓰이면 거짓 manifest 를 만들 수 있습니다. 개발 VPS 가 복사본을 받는 수단과 주기, 보존 기간, 월 1회 복원 리허설 일정은 이 도구 밖(PR-F 이후)입니다. 운영 VPS 에는 설치하지 않았습니다.
+## 백업·복원·독립 대조 (backup.py) — 확정 설계 v1.1 §5·§7
+**공개키 암호화**입니다. 운영 VPS 에는 암호화 **공개키 파일 두 개와 고정 지문**만 두고(account.conf: `BACKUP_RECOVERY_PUBKEY/FPR`, `BACKUP_VERIFIER_PUBKEY/FPR` — 비밀 아님), 복호화 개인키는 두지 않습니다. 개인키가 든 파일을 공개키로 설정하면 거부합니다. 복구용 개인키는 오프라인, 검산용 개인키는 개발 VPS 에만 있습니다.
+- **복구 백업** `recovery-NNNNNN.tar.gpg` (복구용 공개키): state, NHPlug 만료 기록(`state/.nhplug_expiry.json`), head-log, 계좌 표식, `account.conf`(허용 항목 검증을 통과한 것만), 확정된 마지막 실행과 그 뒤 모든 실행(미확정·hold 근거)의 `plans/`·`approvals/`·`result.json`·`outputs`. 정산 근거·주문번호 원장은 넣지 않습니다.
+- **검산 묶음** `evidence-NNNNNN.tar.gpg` (검산용 공개키): 같은 실행들의 `settlement-*`·`final-settlement-*`·주문번호 원장(`odno-map-*`)·`result.json`·`outputs`. state 는 들어 있지 않아 이것만으로는 복구할 수 없습니다.
+- **manifest** `manifest-NNNNNN.json`: **평문·비밀 없음** (계좌 표식 hash, generation, state hash, 이전 manifest hash, run_id, release, hold 파일 hash, 묶음 hash, 시각). 서명하지 않습니다.
+- **실제 비밀값은 백업에 넣지 않습니다**: 파일은 선별해서 넣고(account.conf 는 허용 항목 검증), 백업 직전에 환경의 비밀값(`NHPLUG_*`·`ACCOUNT_FINGERPRINT_SECRET`·텔레그램)이 묶음 안에 그대로 있으면 실패하는 스캔이 **보조 방어선**으로 돕니다.
+- **안전한 차단**: `BACKUP_DIR` 이 설정되면 공개키·지문이 없거나 맞지 않거나 같으면 시작하지 않고, **마지막 확정 generation 이 일관된 상태로 백업돼 있지 않으면(manifest·묶음이 없거나 hash 가 다른 경우 포함) 시작하지 않습니다**. LIVE 는 `BACKUP_DIR` 이 없으면 거부합니다. 백업이 head 보다 앞서 있으면 롤백 의심으로 거부합니다. 백업 실패는 그 실행을 실패(종료코드 1)로 알리고 다음 시작을 막습니다. **정기 실행마다 외부 ack 를 요구하지는 않습니다.**
+- **`verify`** (개발 VPS, 별도 호스트): manifest 를 witness(마지막으로 본 seq·generation·hash)와 대조합니다. 발견: `TAMPERED`·`FORK`·`GAP`·`BACKUP_SET_ROLLBACK`·`ROLLBACK`·`DIVERGED`·`BUNDLE_MISSING/MISMATCH`·`ACCOUNT_CHANGED`·`INCONSISTENT`·`HOLD`·`STALE`(36시간)·`MISSING`. `--expect-config`(개발 VPS 가 따로 가진 계좌 설정: BROKER·BROKER_MODE·TRADE_MODE·NHPLUG_STATE_EPOCH)·`--releases-dir`(`<release SHA>` 디렉터리)·`--gnupg-home`(검산용 개인키)을 주면 새 실행마다 검산 묶음을 풀어 **기존 `verify_run.verify_evidence_dir`(런처와 같은 `VERIFY_CODE`)** 로 정산 근거를 다시 검산합니다. 기대 계좌 가드(epoch)·모드·release 는 근거 파일이 아니라 개발 VPS 쪽 값입니다. 실패는 `RECHECK_FAILED`(witness 미갱신). 정상 SKIP 은 런처처럼 건너뜁니다.
+- **ack** (`--ack-dir DIR --verifier-fpr FPR`): 차단 발견이 없으면 마지막 manifest 에 대한 **서명된 ack** 를 만듭니다 (검산용 개인키로 서명). ack 는 계좌 표식·head generation·마지막 줄 hash·state hash·manifest hash·**현재 hold 파일 hash**·재검산 결과·확인 시각·nonce 에 묶입니다.
+- **hold 해제는 ack 가 있어야 합니다**: `BACKUP_DIR` 이 있는 계좌의 `gate.py release --ack FILE` 은 잠금 안에서 서명(고정 지문 확인)·계좌·head·state·manifest·hold hash·재검산 결과(PASS·SKIPPED·NOT_APPLICABLE)·시각(48시간)을 확인하고, 하나라도 어긋나면 해제하지 않습니다. 해제 항목에 ack hash 를 남겨 재사용을 막고, 해제로 head 가 늘면 같은 ack 는 맞지 않습니다. 해제 직후 자동으로 백업합니다. ack 는 **브로커 대사를 대신하지 않습니다**(해제 전 SETTLE 금지는 그대로).
+- **순환 없는 순서**: hold → `create`(manifest 에 hold hash) → 개발 VPS `verify --ack-dir` → ack 를 운영 호스트로 전달 → 브로커 대사 → `release --ack`. 복원도 같습니다: `restore`(항상 hold) → 복원본을 `create` → `verify --ack-dir` → `release --ack`. 더 낮은 generation 을 복원하면 개발 VPS 의 witness 가 `ROLLBACK` 으로 막아 ack 가 나오지 않습니다.
+- **`restore --bundle recovery-… --target <빈 디렉터리> --gnupg-home <복구용 개인키 홈> [--min-generation N]`**: 임시 디렉터리에 풀어 hash·state↔head-log 를 확인하고 hold 를 건 뒤 이름을 바꿉니다. 대상이 비어 있지 않거나 심볼릭 링크이면 거부합니다.
+- **한계**: manifest 는 서명하지 않으므로(설계 §5) 운영 호스트가 장악되면 거짓 manifest 를 쓸 수 있습니다 — 개발 VPS 가 이미 본 generation·hash 와 어긋나는 위조만 드러납니다. `verify` 결과는 운영 런처를 직접 멈추지 않습니다(조치는 사람이 합니다). 운영 디스크 전체(백업 디렉터리 포함)가 되돌려지면 운영 호스트만으로는 알 수 없고 개발 VPS 의 witness 와 대조해야 드러납니다. ack 의 전달(개발 VPS → 운영), 복사본 pull 용 제한 키, 보존 기간(운영 30일·개발 90일)·주 1회 오프라인 사본·월 1회 복원 리허설, systemd ExecStopPost 는 이 도구 밖(PR-F 이후)입니다. 운영 VPS 에는 설치하지 않았습니다.

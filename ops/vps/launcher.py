@@ -47,7 +47,8 @@ LIVE_REQUIRES_BACKUP = True
 SUPPORTED = ("nhplug", "demo")
 
 # account.conf 에서 받는 런처 설정
-LAUNCHER_KEYS = ("ACCOUNT_DIR", "LOCK_DIR", "RELEASE_REVISION", "TIMEOUT_MINUTES", "UV_BIN_DIR", "BACKUP_DIR")
+LAUNCHER_KEYS = ("ACCOUNT_DIR", "LOCK_DIR", "RELEASE_REVISION", "TIMEOUT_MINUTES", "UV_BIN_DIR", "BACKUP_DIR",
+                 "BACKUP_RECOVERY_PUBKEY", "BACKUP_RECOVERY_FPR", "BACKUP_VERIFIER_PUBKEY", "BACKUP_VERIFIER_FPR")
 # account.conf 에서 받아 봇에 그대로 넘기는 값 (trade_base.yml 의 vars 에 해당, 비밀 아님)
 BOT_KEYS = (
     "BROKER", "BROKER_MODE", "TRADE_MODE", "SYMBOLS", "NHPLUG_STATE_EPOCH",
@@ -167,6 +168,9 @@ def check_config(config):
     if "BACKUP_DIR" in config and (
             not os.path.isabs(config["BACKUP_DIR"]) or not os.path.isdir(config["BACKUP_DIR"])):
         raise Refused("BACKUP_DIR 는 존재하는 디렉터리의 절대경로여야 합니다")
+    pubkeys = [key for key in ("BACKUP_RECOVERY_PUBKEY", "BACKUP_VERIFIER_PUBKEY") if key in config]
+    if any(not os.path.isabs(config[key]) or not os.path.isfile(config[key]) for key in pubkeys):
+        raise Refused("백업 공개키 파일은 존재하는 파일의 절대경로여야 합니다")
     if not re.fullmatch(r"[0-9]{1,4}", config.get("TIMEOUT_MINUTES", str(DEFAULT_TIMEOUT_MINUTES))):
         raise Refused("TIMEOUT_MINUTES 형식 오류")
 
@@ -462,11 +466,10 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
     missing = [key for key in REQUIRED_SECRETS if key not in secrets]
     if missing:
         raise Refused(f"환경에 필요한 값이 없습니다: {', '.join(missing)}")
-    backup_keys = None
-    if config.get("BACKUP_DIR"):
-        backup_keys = (environ.get("BACKUP_RECOVERY_KEY", ""), environ.get("BACKUP_VERIFIER_KEY", ""))
+    recipients = None
+    if config.get("BACKUP_DIR"):  # 운영 호스트에는 공개키만 있습니다 (복호화 개인키 없음).
         try:
-            backup.check_keys(*backup_keys)
+            recipients = backup.recipients_from_config(config)
         except backup.BackupError as error:
             raise Refused(f"백업 키: {error}") from error
     revision = check_release(release, config.get("RELEASE_REVISION"))
@@ -489,8 +492,8 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
         try:
             control, state_before = gate.preflight(
                 account_dir, secrets, config["NHPLUG_STATE_EPOCH"], symbols)
-            if backup_keys:  # 마지막 확정 generation 이 백업돼 있지 않으면 시작하지 않습니다.
-                backup.check_fresh(account_dir, config["BACKUP_DIR"], backup_keys[1])
+            if recipients:  # 마지막 확정 generation 이 백업돼 있지 않으면 시작하지 않습니다.
+                backup.check_fresh(account_dir, config["BACKUP_DIR"])
         except gate.GateRefused as error:
             raise Refused(f"게이트: {error}") from error
 
@@ -560,10 +563,11 @@ def launch(config_path, environ=None, release=RELEASE_DIR, now=None):
             persist=lambda data: gate._write_atomic(
                 run_dir / "result.json", json.dumps(data, ensure_ascii=False, indent=2)),
         )
-        if backup_keys:
+        if recipients:
             # 확정(또는 hold) 직후 같은 잠금 아래에서 백업합니다. 실패하면 다음 시작이 막힙니다(check_fresh).
             try:
-                result["backup"] = backup.create(account_dir, config["BACKUP_DIR"], *backup_keys, locked=True)["status"]
+                result["backup"] = backup.create(account_dir, config["BACKUP_DIR"], recipients, config_path=config_path,
+                                                    secrets=secrets, locked=True)["status"]
             except (backup.BackupError, OSError) as error:
                 result["backup"] = "FAILED"
                 result["exit_code"] = 1
