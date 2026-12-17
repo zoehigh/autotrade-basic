@@ -791,7 +791,7 @@ def test_two_orphans_of_the_same_seq_are_both_preserved(site, box, monkeypatch):
     monkeypatch.setattr(backup.time, "time_ns", lambda: 1234)
     for payload in (b"first", b"second"):
         (box / "recovery-000002.tar.gpg").write_bytes(payload)
-        backup._recover_orphans(box, backup.read_index(box))
+        backup._recover_orphans(site.account, box, backup.read_index(box))
     kept = sorted(p.read_bytes() for p in box.glob("orphan-*"))
     assert kept == [b"first", b"second"]
 

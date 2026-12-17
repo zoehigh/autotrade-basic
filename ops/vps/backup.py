@@ -60,6 +60,8 @@ SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 FPR_RE = re.compile(r"[0-9A-F]{40}")
 OK_RECHECK = ("PASS", "SKIPPED", "NOT_APPLICABLE")
 ACK_MAX_AGE_HOURS = 48
+BACKUP_MAX_AGE_HOURS = 36
+ACCOUNT_ID_RE = re.compile(r"hmac-sha256:[0-9a-f]{64}")
 
 Recipients = namedtuple("Recipients", "recovery_pub recovery_fpr verifier_pub verifier_fpr")
 
@@ -298,6 +300,7 @@ def collect(account_dir, confirmed_run_id="", config_bytes=None):
     names, latest = _runs_to_include(account, confirmed_run_id)
     recovery.update(_run_files(account, names, RECOVERY_RUN_PATTERNS))
     evidence = _run_files(account, names, EVIDENCE_RUN_PATTERNS)
+    evidence["head-log"] = recovery["control/head-log"]  # 개발 VPS 가 head 항목의 종류·state 를 확인합니다
     _check_total(recovery, "복구")
     _check_total(evidence, "검산")
     return recovery, evidence, latest
@@ -396,7 +399,7 @@ def _numbered(backup_dir, pattern):
     return {int(m.group(1)): p for p in Path(backup_dir).iterdir() if (m := pattern.fullmatch(p.name))}
 
 
-def _recover_orphans(backup_dir, index):
+def _recover_orphans(account_dir, backup_dir, index):
     """게시 도중 중단된 흔적을 정리합니다: manifest 없는 묶음은 치워 두고(삭제하지 않음), manifest·묶음이 완전하면 색인만 잇습니다."""
     last = index[-1]["seq"] if index else 0
     recoveries = _numbered(backup_dir, RECOVERY_RE)
@@ -419,6 +422,7 @@ def _recover_orphans(backup_dir, index):
                     or manifest.get("prev_manifest_sha256") != (index[-1]["manifest_sha256"] if index else "")):
                 raise BackupError(f"중단된 게시 {seq} 의 manifest 와 묶음이 맞지 않습니다 — 사람이 확인해야 합니다")
             entry = _index_entry(manifest, _sha(raw))
+            _record_latest(account_dir, entry)  # 새 백업과 같은 순서: 최신 기록 → 색인
             _append_index(backup_dir, entry)
             index.append(entry)
             last = seq
@@ -527,7 +531,7 @@ def _create_locked(account, backup_dir, recipients, config_bytes, secrets, now, 
     except gate.GateRefused as error:
         raise BackupError(f"head-log 이상: {error}") from error
     _repair_index_tail(backup_dir)
-    index = _recover_orphans(backup_dir, read_index(backup_dir))
+    index = _recover_orphans(account, backup_dir, read_index(backup_dir))
     recovery, evidence, latest_run = collect(account, head["run_id"], config_bytes)
     if _sha(recovery["control/head-log"]) != head["log_sha"]:
         raise BackupError("읽는 도중 head-log 가 바뀌었습니다")
@@ -548,6 +552,9 @@ def _create_locked(account, backup_dir, recipients, config_bytes, secrets, now, 
         if problem:
             raise BackupError(f"기존 {problem}")
         if previous.get("consistent") is True:
+            recorded = _latest_record(account)
+            if recorded is None or recorded["seq"] < last["seq"]:  # 뒤로는 옮기지 않습니다
+                _record_latest(account, last)
             return {"status": "ALREADY_BACKED_UP", "seq": last["seq"], "head_generation": head["generation"]}
     state_sha = _sha(recovery["state/.state.json"])
     seq = (last["seq"] if last else 0) + 1
@@ -577,7 +584,9 @@ def _create_locked(account, backup_dir, recipients, config_bytes, secrets, now, 
     _write_new(backup_dir / f"recovery-{seq:06d}.tar.gpg", recovery_blob)
     _write_new(backup_dir / f"evidence-{seq:06d}.tar.gpg", evidence_blob)
     _write_new(backup_dir / f"manifest-{seq:06d}.json", raw)
-    _append_index(backup_dir, _index_entry(manifest, _sha(raw)))  # 색인 추가가 확정 시점입니다
+    entry = _index_entry(manifest, _sha(raw))
+    _record_latest(account, entry)  # 색인보다 먼저: 사이에 죽으면 해제는 거부되고 `create` 가 색인을 잇습니다
+    _append_index(backup_dir, entry)  # 색인 추가가 확정 시점입니다
     return {"status": "BACKED_UP", "seq": seq, "head_generation": head["generation"], "consistent": consistent}
 
 
@@ -601,6 +610,26 @@ def _checked_manifest(backup_dir, entry, generation, last_line):
     return manifest, ""
 
 
+def _loose_seqs(backup_dir, last_seq):
+    """색인에 없는 더 최신 순번의 파일 (색인 끝이 잘렸거나 게시 중단)."""
+    return sorted(seq for pattern in (RECOVERY_RE, EVIDENCE_RE, MANIFEST_RE)
+                  for seq in _numbered(backup_dir, pattern) if seq > last_seq)
+
+
+def _latest_record(account_dir):
+    """ACCOUNT_DIR 에 남긴 마지막 백업 (순번·manifest hash). 백업 디렉터리만 되돌린 경우를 드러냅니다."""
+    try:
+        value = json.loads((Path(account_dir) / "control" / "backup-latest").read_text(encoding="utf-8"))
+        return value if isinstance(value["seq"], int) and isinstance(value["manifest_sha256"], str) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _record_latest(account_dir, entry):
+    gate._write_atomic(Path(account_dir) / "control" / "backup-latest", json.dumps(
+        {"seq": entry["seq"], "manifest_sha256": entry["manifest_sha256"]}, sort_keys=True) + "\n")
+
+
 def check_fresh(account_dir, backup_dir):
     """운영 호스트의 시작 전 확인: 마지막 확정 generation 이 **일관된 상태로** 백업돼 있어야 합니다. 아니면 GateRefused.
 
@@ -614,8 +643,7 @@ def check_fresh(account_dir, backup_dir):
     if not index:
         raise gate.GateRefused("백업이 없습니다 — `backup.py create` 가 필요합니다")
     last = index[-1]
-    loose = sorted(seq for pattern in (RECOVERY_RE, EVIDENCE_RE, MANIFEST_RE)
-                   for seq in _numbered(backup_dir, pattern) if seq > last.get("seq", 0))
+    loose = _loose_seqs(backup_dir, last.get("seq", 0))
     if loose:  # 색인 끝이 잘렸거나 게시 중단 — 더 최신 백업이 있을 수 있으니 `create` 로 정리하기 전에는 시작하지 않습니다.
         raise gate.GateRefused(f"색인에 없는 백업 {loose[0]} 이 있습니다 — `backup.py create` 로 정리해야 합니다")
     if last.get("head_generation") == head["generation"] and last.get("head_last_line_sha256") == head["last_line"]:
@@ -674,23 +702,34 @@ def _check_release_ack(account_dir, backup_dir, recipients, ack_path, max_age_ho
     if ack.get("recheck") not in OK_RECHECK:
         raise BackupError(f"독립 재검산 결과가 통과가 아닙니다: {ack.get('recheck')}")
     index = read_index(backup_dir)
-    entries = [e for e in index if e.get("seq") == ack.get("manifest_seq")]
-    if not entries or entries[0].get("manifest_sha256") != ack.get("manifest_sha256"):
-        raise BackupError("ack 의 manifest 가 이 호스트의 백업에 없거나 hash 가 다릅니다")
-    problem = _entry_files_problem(backup_dir, entries[0])
+    if not index or _loose_seqs(backup_dir, index[-1]["seq"]):
+        raise BackupError("최신 백업을 확정할 수 없습니다 (`backup.py create` 로 정리해야 합니다)")
+    latest = index[-1]
+    if ack.get("manifest_seq") != latest["seq"] or ack.get("manifest_sha256") != latest.get("manifest_sha256"):
+        raise BackupError("ack 가 최신 manifest 에 대한 것이 아닙니다 (최신 백업을 다시 검산해야 합니다)")
+    if _latest_record(account_dir) != {"seq": latest["seq"], "manifest_sha256": latest.get("manifest_sha256")}:
+        raise BackupError("백업 디렉터리의 최신 백업이 이 계좌가 마지막으로 만든 백업과 다릅니다 "
+                          "(되돌림 의심 — `create --refresh` 후 다시 검산해야 합니다)")
+    problem = _entry_files_problem(backup_dir, latest)
     if problem:
         raise BackupError(problem)
-    manifest, problem = _checked_manifest(backup_dir, entries[0], head["generation"], head["last_line"])
+    manifest, problem = _checked_manifest(backup_dir, latest, head["generation"], head["last_line"])
     if problem:
         raise BackupError(problem)
     if manifest.get("hold_sha256") != hold_sha or manifest.get("state_sha256") != ack["state_sha256"]:
         raise BackupError("ack 가 가리키는 manifest 가 현재 hold·state 와 다릅니다")
+    if (manifest.get("run_id") != head["run_id"] or ack.get("run_id") != head["run_id"]
+            or manifest.get("release") != head["release"]
+            or (ack["recheck"] == "NOT_APPLICABLE") != (not head["run_id"])):
+        raise BackupError("ack·manifest 의 검산 대상 실행이 현재 head 의 마지막 실행과 다릅니다")
     try:
         at = datetime.strptime(ack["verified_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         made = datetime.strptime(manifest["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except (KeyError, ValueError) as error:
         raise BackupError("ack 시각을 알 수 없습니다") from error
     current = now or datetime.now(timezone.utc)
+    if made > current + timedelta(minutes=5) or current - made > timedelta(hours=BACKUP_MAX_AGE_HOURS):
+        raise BackupError(f"백업이 {BACKUP_MAX_AGE_HOURS}시간보다 오래됐습니다 (`create --refresh` 후 다시 검산해야 합니다)")
     if at < made or at > current + timedelta(minutes=5) or current - at > timedelta(hours=max_age_hours):
         raise BackupError("ack 의 확인 시각이 오래됐거나 올바르지 않습니다")
     ack_sha = _sha(raw)
@@ -725,11 +764,12 @@ NO_ACK = BLOCKING + ("STALE", "MISSING")
 class Expect:
     """개발 VPS 가 근거와 독립적으로 가진 기대값: 계좌 설정(account.conf 형식)과 release 디렉터리 묶음."""
 
-    def __init__(self, config, releases_dir, python=None):
+    def __init__(self, config, releases_dir, account_id, python=None):
         self.config, self.releases_dir, self.python = config, Path(releases_dir), python or sys.executable
+        self.account_id = account_id
 
 
-def load_expect(config_path, releases_dir, python=None):
+def load_expect(config_path, releases_dir, account_id, python=None):
     import launcher
 
     try:
@@ -739,7 +779,9 @@ def load_expect(config_path, releases_dir, python=None):
     for key in ("BROKER", "BROKER_MODE", "TRADE_MODE", "NHPLUG_STATE_EPOCH"):
         if not config.get(key):
             raise BackupError(f"기대값 설정에 {key} 가 필요합니다")
-    return Expect(config, releases_dir, python)
+    if not ACCOUNT_ID_RE.fullmatch(account_id or ""):
+        raise BackupError("기대 계좌 지문(--expect-account-id, hmac-sha256:<64자리 16진수>)이 필요합니다")
+    return Expect(config, releases_dir, account_id, python)
 
 
 def verify(backup_dir, witness_path, *, max_age_hours=36, now=None, expect=None, gnupg_home=None,
@@ -866,7 +908,8 @@ def _bundle_problem(backup_dir, manifest, seq):
 
 
 def _expect_id(expect):
-    return _sha(_canonical({key: expect.config.get(key, "") for key in RECHECK_ENV + ("RELEASE_REVISION",)}))
+    values = {key: expect.config.get(key, "") for key in RECHECK_ENV + ("RELEASE_REVISION",)}
+    return _sha(_canonical({**values, "account_id": expect.account_id}))
 
 
 def _recheck_new_runs(backup_dir, manifests, state, rechecked, expect, gnupg_home, passphrase, findings, seen_seq):
@@ -876,6 +919,12 @@ def _recheck_new_runs(backup_dir, manifests, state, rechecked, expect, gnupg_hom
     expect_id = _expect_id(expect)
     last = "NOT_RUN"
     final_seq = state["seq"]
+    # 근거 파일이 없는 경우(init 만 있음·복원한 SKIP)에도 기대 계좌가 아니면 통과시키지 않습니다.
+    # 계좌 표식은 launcher.account_key 와 같은 지문 앞 32자리입니다.
+    expected_key = _sha(f"nhplug-{expect.account_id.rsplit(':', 1)[-1][:32]}\n".encode("utf-8"))
+    if state.get("account_key_sha256") != expected_key:
+        findings.append("RECHECK_FAILED: 백업의 계좌가 개발 VPS 의 기대 계좌 지문과 다릅니다")
+        return "FAIL"
     for seq, path in manifests:
         if seq > final_seq:
             break
@@ -892,12 +941,12 @@ def _recheck_new_runs(backup_dir, manifests, state, rechecked, expect, gnupg_hom
             last = done.get("result", "NOT_RUN")
             continue
         if seq > seen_seq or seq == final_seq:
-            outcome, note, evidence_sha = recheck_run(backup_dir, seq, manifest, expect, gnupg_home, passphrase,
-                                                      rechecked.get(key))
+            outcome, note, record = recheck_run(backup_dir, seq, manifest, expect, gnupg_home, passphrase,
+                                                rechecked.get(key))
             if outcome == "FAIL":
                 findings.append(f"RECHECK_FAILED: 실행 {run_id} 의 정산 근거 재검산 실패 — {note}")
                 return "FAIL"
-            rechecked[key] = {"result": outcome, "evidence_sha256": evidence_sha}
+            rechecked[key] = record
         last = rechecked.get(key, {}).get("result", "NOT_RUN")
         if seq == final_seq:
             state["rechecked_manifest"] = {"seq": seq, "expect_id": expect_id, "result": last}
@@ -937,10 +986,90 @@ def _normal_skip(mine, manifest, expect):
             and result.get("trade_mode") == expect.config.get("TRADE_MODE"))
 
 
+def _guard_problem(mine, expect):
+    """정산 근거·최종 스냅샷의 계좌 가드가 개발 VPS 가 따로 가진 계좌 지문·epoch 와 같은지."""
+    src = str(Path(__file__).resolve().parents[2] / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import account_namespace
+
+    namespace = account_namespace.explicit_nhplug_demo_namespace(expect.config.get("NHPLUG_STATE_EPOCH"))
+    for name, data in sorted(mine.items()):
+        if not name.startswith(("settlement-", "final-settlement-")):
+            continue
+        document = json.loads(data)
+        if not isinstance(document, dict):
+            return f"{name} 형식 오류"
+        if name.startswith("settlement-"):
+            guards = [document.get(account_namespace.GUARD_FIELD)]
+        else:
+            states, symbols = document.get("states"), document.get("symbols")
+            if not (isinstance(states, dict) and isinstance(symbols, list) and symbols
+                    and all(isinstance(s, str) and s in states for s in symbols)
+                    and all(isinstance(record, dict) for record in states.values())):
+                return f"{name} 의 종목 상태를 확인할 수 없습니다"
+            guards = [record.get(account_namespace.GUARD_FIELD) for record in states.values()]
+        for guard in guards:
+            problems = account_namespace.guard_problems(
+                guard, broker=expect.config.get("BROKER"), broker_mode=expect.config.get("BROKER_MODE"),
+                expected_account_id=expect.account_id, expected_namespace=namespace)
+            if problems:
+                return f"{name}: {problems[0]}"
+    return ""
+
+
+def _verified_context(manifest):
+    """PASS 를 확인한 manifest 의 계좌·head·state. 일관된 manifest 만 (witness 가 head·state 를 확정하는 조건)."""
+    hashes = manifest.get("head_line_hashes")
+    if not manifest.get("consistent") or not isinstance(hashes, list) or not hashes:
+        return None
+    return {"account_key_sha256": manifest.get("account_key_sha256"), "head_generation": len(hashes),
+            "head_last_line_sha256": hashes[-1], "state_sha256": manifest.get("state_sha256")}
+
+
+def _head_entries(data, manifest):
+    """검산 묶음의 head-log. manifest 의 줄 hash 와 같고, run_id 가 마지막 실행 항목과 같아야 합니다. 아니면 None."""
+    try:
+        lines = data.decode("utf-8").split("\n")[:-1]
+        entries = [json.loads(line) for line in lines]
+        runs = [entry for entry in entries if entry.get("kind") == "run"]
+        if [_sha(line.encode("utf-8")) for line in lines] != manifest.get("head_line_hashes"):
+            return None
+        if (runs[-1].get("run_id", "") if runs else "") != manifest.get("run_id"):
+            return None
+    except (AttributeError, ValueError):
+        return None
+    return entries
+
+
+def _extends(base, current, manifest, entries):
+    """`current` 가 검산을 확인한 `base` 와 같은 계좌·state 이고, head 에 늘어난 항목이 (있다면) 같은 state 의 해제 기록뿐인지."""
+    if not base or not current or any(base[k] != current[k] for k in ("account_key_sha256", "state_sha256")):
+        return False
+    generation = base["head_generation"]
+    return (current["head_generation"] >= generation
+            and manifest["head_line_hashes"][generation - 1] == base["head_last_line_sha256"]
+            and all(entry.get("kind") == "release" and entry.get("state_sha256") == base["state_sha256"]
+                    for entry in entries[generation:]))
+
+
+def _may_inherit(record, manifest, entries):
+    """근거가 없는 묶음이 witness 에 남은 PASS 를 이어받을 수 있는지.
+
+    첫 승계: 복원 hold 의 manifest 이고 **그 PASS 를 확인한 것과 같은 계좌·head·state** 여야 합니다
+    (`restore_hold` 플래그만으로는 안 됩니다). 승계한 뒤에는 그 head 에 해제 기록만 이어진 경우를 인정합니다."""
+    base, current = record.get("verified"), _verified_context(manifest)
+    if not _extends(base, current, manifest, entries):
+        return False
+    if record.get("inherited"):
+        return True
+    return manifest.get("restore_hold") is True and current["head_generation"] == base["head_generation"]
+
+
 def recheck_run(backup_dir, seq, manifest, expect, gnupg_home, passphrase, cached=None):
-    """(결과, 설명, 그 실행의 근거 파일 hash). 근거 묶음의 hash·기대값(계좌 epoch·모드·release)을 근거와 독립적으로
-    대조한 뒤 verify_run 을 실행합니다. 이미 같은 근거를 검산했다면 그 결과를 씁니다. 근거가 새 묶음에 없으면
-    (복원된 호스트) 이전 검산 결과를 이어받습니다 — 근거가 있는데 달라졌다면 다시 검산합니다."""
+    """(결과, 설명, witness 에 남길 검산 기록). 근거 묶음의 hash·기대값(계좌 지문·epoch·모드·release)을 근거와
+    독립적으로 대조한 뒤 verify_run 을 실행합니다. 이미 같은 근거를 검산했다면 그 결과를 씁니다. 근거가 새 묶음에
+    없으면 `_may_inherit` 를 만족할 때만(복원된 호스트) 이전 검산 결과를 이어받습니다."""
     import launcher
 
     run_id, release = manifest["run_id"], manifest.get("release", "")
@@ -951,31 +1080,43 @@ def recheck_run(backup_dir, seq, manifest, expect, gnupg_home, passphrase, cache
         hashes = {name: _sha(data) for name, data in files.items()}
         if (hashes != meta.get("files") or _sha(_canonical(hashes)) != manifest.get("evidence_files_sha256")
                 or meta.get("seq") != seq):
-            return "FAIL", "검산 묶음이 meta·manifest 와 다릅니다", ""
+            return "FAIL", "검산 묶음이 meta·manifest 와 다릅니다", {}
+        entries = _head_entries(files.get("head-log", b""), manifest)
+        if entries is None:
+            return "FAIL", "검산 묶음의 head-log 가 manifest 의 head·run_id 와 다릅니다", {}
         prefix = f"runs/{run_id}/"
         mine = {n[len(prefix):]: d for n, d in files.items() if n.startswith(prefix)}
         picked = {n: _sha(d) for n, d in mine.items() if n.startswith(EVIDENCE_PREFIXES)}
         evidence_sha = _sha(_canonical(picked))
+
+        def record(result, inherited=False, verified=None):
+            return {"result": result, "evidence_sha256": evidence_sha,
+                    "verified": verified or _verified_context(manifest), "inherited": inherited}
         # PASS 만 캐시로 이어받습니다 (SKIPPED 는 outputs·result.json 이 바뀔 수 있어 매번 다시 판단).
-        # 근거가 사라진 묶음은 복원 호스트(복원 hold 의 manifest)이거나 이미 근거가 없던 경우에만 이어받습니다.
+        # 근거가 없는 묶음은 hash 가 같아도 그대로 쓰지 않고, 계좌·head·state 를 다시 대조합니다.
         if cached and cached.get("result") == "PASS":
-            if cached.get("evidence_sha256") == evidence_sha:
-                return "PASS", "이전 검산 결과를 이어받음", evidence_sha
-            if not picked and (manifest.get("restore_hold") is True
-                               or cached.get("evidence_sha256") == _sha(_canonical({}))):
-                return "PASS", "복원된 호스트 — 이전 검산 결과를 이어받음", evidence_sha
+            base = cached.get("verified")
+            if picked and base and cached.get("evidence_sha256") == evidence_sha:
+                # 확인한 계좌·head·state 는 해제 기록만 이어졌을 때에만 앞으로 옮깁니다.
+                moved = _extends(base, _verified_context(manifest), manifest, entries)
+                return "PASS", "이전 검산 결과를 이어받음", record("PASS", verified=None if moved else base)
+            if not picked and _may_inherit(cached, manifest, entries):
+                return "PASS", "복원된 호스트 — 이전 검산 결과를 이어받음", record("PASS", inherited=True)
         pins = [item.strip() for item in (expect.config.get("RELEASE_REVISION") or "").split(",") if item.strip()]
         if pins and release not in pins:
-            return "FAIL", "manifest 의 release 가 개발 VPS 가 기대하는 release 와 다릅니다", evidence_sha
+            return "FAIL", "manifest 의 release 가 개발 VPS 가 기대하는 release 와 다릅니다", {}
+        problem = _guard_problem(mine, expect)
+        if problem:
+            return "FAIL", f"계좌 가드 불일치 — {problem}", {}
         if _normal_skip(mine, manifest, expect):
-            return "SKIPPED", "정상 SKIP — 런처와 같이 건너뜁니다", evidence_sha
+            return "SKIPPED", "정상 SKIP — 런처와 같이 건너뜁니다", record("SKIPPED")
         release_dir = expect.releases_dir / release
         revision = (release_dir / "REVISION").read_text(encoding="utf-8").strip() \
             if re.fullmatch(r"[0-9a-f]{40}", release) and (release_dir / "REVISION").is_file() else ""
         if not revision or revision != release:
-            return "FAIL", "manifest 의 release 에 해당하는 검증 코드(release 디렉터리)가 개발 VPS 에 없습니다", evidence_sha
+            return "FAIL", "manifest 의 release 에 해당하는 검증 코드(release 디렉터리)가 개발 VPS 에 없습니다", {}
         if not all(expect.config.get(key) for key in RECHECK_ENV):
-            return "FAIL", "기대값 설정이 부족합니다", evidence_sha
+            return "FAIL", "기대값 설정이 부족합니다", {}
         with tempfile.TemporaryDirectory(prefix="atb-recheck-") as work:
             os.chmod(work, 0o700)
             for name, data in mine.items():
@@ -988,10 +1129,10 @@ def recheck_run(backup_dir, seq, manifest, expect, gnupg_home, passphrase, cache
                                   capture_output=True, text=True, timeout=600)
             if done.returncode != 0:
                 lines = (done.stdout + done.stderr).strip().splitlines()
-                return "FAIL", (lines[-1][:300] if lines else "verify_run 실패"), evidence_sha
-        return "PASS", "verify_run 통과", evidence_sha
+                return "FAIL", (lines[-1][:300] if lines else "verify_run 실패"), {}
+        return "PASS", "verify_run 통과", record("PASS")
     except (BackupError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        return "FAIL", f"재검산을 수행하지 못했습니다: {type(error).__name__}", ""
+        return "FAIL", f"재검산을 수행하지 못했습니다: {type(error).__name__}", {}
 
 
 def _write_ack(ack, manifest, manifest_sha, recheck, gnupg_home, passphrase, now):
@@ -1081,6 +1222,7 @@ def main(argv=None):
     item.add_argument("--gnupg-home", help="검산용 개인키가 있는 gnupg 홈 (재검산·ack 서명)")
     item.add_argument("--expect-config", help="개발 VPS 가 따로 가진 기대값(account.conf 형식)")
     item.add_argument("--releases-dir", help="<release SHA> 디렉터리들이 있는 위치 (verify_run 코드)")
+    item.add_argument("--expect-account-id", help="개발 VPS 가 따로 가진 계좌 지문 (hmac-sha256:...)")
     item.add_argument("--ack-dir", help="발견이 없으면 서명한 ack 를 이 디렉터리에 씁니다")
     item.add_argument("--verifier-fpr", help="ack 서명에 쓸 검산용 키 지문")
     item = sub.add_parser("restore")
@@ -1106,10 +1248,11 @@ def main(argv=None):
                             config_path=args.config, secrets=secrets, refresh=args.refresh)
         elif args.cmd == "verify":
             expect = None
-            if args.expect_config or args.releases_dir:
-                if not (args.expect_config and args.releases_dir and args.gnupg_home):
-                    raise BackupError("재검산에는 --expect-config, --releases-dir, --gnupg-home 이 모두 필요합니다")
-                expect = load_expect(args.expect_config, args.releases_dir)
+            if args.expect_config or args.releases_dir or args.expect_account_id:
+                if not (args.expect_config and args.releases_dir and args.expect_account_id and args.gnupg_home):
+                    raise BackupError("재검산에는 --expect-config, --releases-dir, --expect-account-id, --gnupg-home 이 "
+                                      "모두 필요합니다")
+                expect = load_expect(args.expect_config, args.releases_dir, args.expect_account_id)
             if args.ack_dir and not (expect and args.verifier_fpr):
                 raise BackupError("ack 에는 재검산 입력과 --verifier-fpr 가 필요합니다")
             findings, state = verify(args.backup_dir, args.witness, max_age_hours=args.max_age_hours,

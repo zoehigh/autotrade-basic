@@ -16,12 +16,14 @@ for _p in (_here, _here.parent, _here.parent / "src", _here.parent / "ops" / "vp
 import backup  # noqa: E402
 import gate  # noqa: E402
 import launcher  # noqa: E402
+import nhplug_manual_state  # noqa: E402
 from test_vps_backup import (  # noqa: E402,F401
     KEYS, RCP, REC, VER, _keys, box, conf, make, ok_run, witness,
 )
 from test_vps_launcher import REVISION, SECRETS, live, site  # noqa: E402,F401
 
 SYMBOLS = "TQQQ:NAS,SOXL:AMS"
+ACCOUNT_ID = nhplug_manual_state.expected_guard(SECRETS, "3")["account_id"]
 REASON = "브로커 잔고·체결 이력을 사람이 대조해 이상 없음을 확인함"
 
 
@@ -43,14 +45,15 @@ def expect_file(tmp_path, epoch="3", mode="DRY", pin=None):
     return path
 
 
-def dev_verify(site_, box_, tmp_path, *, name="dev", epoch="3", releases=True, ack=True, w=None, now=None, pin=None):
+def dev_verify(site_, box_, tmp_path, *, name="dev", epoch="3", releases=True, ack=True, w=None, now=None, pin=None,
+               account_id=ACCOUNT_ID):
     """개발 VPS: 백업 복사본을 받아 재검산·대조하고 ack 를 만듭니다."""
     target = tmp_path / name
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(box_, target)
     expect = backup.load_expect(expect_file(tmp_path, epoch, pin=pin), releases_dir(site_, tmp_path) if releases
-                                else tmp_path / "no-releases")
+                                else tmp_path / "no-releases", account_id)
     return backup.verify(target, w or witness(tmp_path), expect=expect, gnupg_home=VER(), now=now,
                          ack=(tmp_path / "acks", KEYS["recipients"].verifier_fpr) if ack else None)
 
@@ -485,6 +488,7 @@ def test_cli_verify_with_recheck_and_ack(site, box, tmp_path, monkeypatch, capsy
     make(site, box)
     args = ["verify", "--backup-dir", str(box), "--witness", str(witness(tmp_path)), "--gnupg-home", VER(),
             "--expect-config", str(expect_file(tmp_path)), "--releases-dir", str(releases_dir(site, tmp_path)),
+            "--expect-account-id", ACCOUNT_ID,
             "--ack-dir", str(tmp_path / "acks"), "--verifier-fpr", KEYS["recipients"].verifier_fpr]
     assert backup.main(args) == 1  # HOLD 발견은 있지만
     result = json.loads(capsys.readouterr().out.splitlines()[-1])
@@ -678,3 +682,201 @@ def test_a_malformed_requires_ack_value_is_not_restore_evidence_but_still_blocks
     assert control.hold_requires_ack() is False
     control.hold.write_text('{"reason": "복원", "requires_ack": true}')
     assert control.hold_requires_ack(strict=True) is True
+
+
+# ── 병합 전 최종 보완: 계좌 지문 · 최신 manifest · witness 기반 승계 ────────────
+
+
+OTHER_ID = "hmac-sha256:" + "0" * 64
+
+
+def drop_evidence(result):
+    for pattern in ("settlement-*", "final-settlement-*", "odno-map-*"):
+        for path in Path(result["run_dir"]).glob(pattern):
+            path.unlink()
+
+
+def test_recheck_rejects_another_accounts_fingerprint(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path, account_id=OTHER_ID)
+    assert any(f.startswith("RECHECK_FAILED") and "계좌" in f for f in findings) and "ack_file" not in state
+
+
+@pytest.mark.parametrize("target", ["settlement", "snapshot", "snapshot_missing"])
+def test_recheck_checks_the_account_guard_of_evidence_and_final_snapshot(site, box, tmp_path, target):
+    result = ok_run(site)
+    pattern = "settlement-TQQQ-*.json" if target == "settlement" else "final-settlement-*.json"
+    path = next(Path(result["run_dir"]).glob(pattern))
+    data = json.loads(path.read_text())
+    record = data if target == "settlement" else data["states"]["SOXL"]
+    if target == "snapshot_missing":
+        del record["account_guard"]
+    else:
+        record["account_guard"]["account_id"] = OTHER_ID
+    path.write_text(json.dumps(data))
+    make(site, box)
+    findings, state = dev_verify(site, box, tmp_path)
+    assert any(f.startswith("RECHECK_FAILED") and "계좌 가드" in f for f in findings) and "ack_file" not in state
+
+
+def test_the_expected_account_is_required(site, tmp_path):
+    for value in (None, "", "hmac-sha256:short"):
+        with pytest.raises(backup.BackupError, match="계좌 지문"):
+            backup.load_expect(expect_file(tmp_path), releases_dir(site, tmp_path), value)
+
+
+def test_an_ack_for_an_earlier_manifest_does_not_release(site, box, tmp_path):
+    ack = hold_backup_ack(site, box, tmp_path)
+    assert make(site, box, refresh=True)["seq"] == 2  # 같은 hold·state 의 더 최신 백업
+    with pytest.raises(gate.GateRefused, match="최신 manifest"):
+        release(site, box, ack)
+    assert release(site, box, dev_verify(site, box, tmp_path)[1]["ack_file"])["kind"] == "release"
+
+
+def test_an_unindexed_newer_backup_blocks_the_release(site, box, tmp_path):
+    ack = hold_backup_ack(site, box, tmp_path)
+    index = (box / "index.jsonl").read_text()
+    make(site, box, refresh=True)
+    (box / "index.jsonl").write_text(index)
+    with pytest.raises(gate.GateRefused, match="최신 백업"):
+        release(site, box, ack)
+
+
+def test_an_old_backup_does_not_release_even_with_a_recent_ack(site, box, tmp_path):
+    ok_run(site)
+    gate.Control(site.account).set_hold("테스트 hold")
+    make(site, box, now=datetime.now(timezone.utc) - timedelta(hours=37))
+    target = tmp_path / "d1"
+    shutil.copytree(box, target)
+    expect = backup.load_expect(expect_file(tmp_path), releases_dir(site, tmp_path), ACCOUNT_ID)
+    state = backup.verify(target, witness(tmp_path), expect=expect, gnupg_home=VER(), max_age_hours=100,
+                          ack=(tmp_path / "acks", KEYS["recipients"].verifier_fpr))[1]
+    with pytest.raises(gate.GateRefused, match="백업이 36시간"):
+        release(site, box, state["ack_file"])
+
+
+def restored_backup(site_, box_, tmp_path):
+    target = tmp_path / "restored"
+    backup.restore(box_ / "recovery-000001.tar.gpg", target, gnupg_home=REC())
+    box2 = tmp_path / "box2"
+    shutil.copytree(box_, box2)
+    backup.create(target, box2, RCP())
+    return target, box2
+
+
+def test_restore_hold_flag_alone_does_not_inherit_without_a_witnessed_pass(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    seen = tmp_path / "d1"
+    shutil.copytree(box, seen)
+    assert backup.verify(seen, witness(tmp_path))[1]["recheck"] == "NOT_RUN"  # 구조만 봄 — PASS 기록 없음
+    _, box2 = restored_backup(site, box, tmp_path)
+    assert json.loads((box2 / "manifest-000002.json").read_text())["restore_hold"] is True
+    findings, state = dev_verify(site, box2, tmp_path)
+    assert any(f.startswith("RECHECK_FAILED") for f in findings) and "ack_file" not in state
+
+
+@pytest.mark.parametrize("change", ["state_sha256", "head_line_hashes", "consistent"])
+def test_inheritance_needs_the_same_state_and_head_as_the_witnessed_pass(site, box, tmp_path, change):
+    ok_run(site)
+    make(site, box)
+    assert dev_verify(site, box, tmp_path, name="d1", ack=False)[1]["recheck"] == "PASS"
+    _, box2 = restored_backup(site, box, tmp_path)
+    manifest = json.loads((box2 / "manifest-000002.json").read_text())
+    key, record = next(iter(json.loads(witness(tmp_path).read_text())["rechecked"].items()))
+    log = (site.account / "control" / "head-log").read_bytes()
+    entries = backup._head_entries(log, manifest)
+    assert backup._may_inherit(record, manifest, entries)
+    if change == "head_line_hashes":
+        manifest[change] = manifest[change] + ["0" * 64]  # head 가 다름 (첫 승계는 정확히 같은 head 만)
+    else:
+        manifest[change] = False if change == "consistent" else "0" * 64
+    assert not backup._may_inherit(record, manifest, entries)
+    assert not backup._may_inherit({**record, "verified": None}, manifest, entries)
+
+
+def test_inherited_pass_follows_the_restored_host_through_release_and_refresh(site, box, tmp_path):
+    ok_run(site)
+    make(site, box)
+    assert dev_verify(site, box, tmp_path, name="d1", ack=False)[1]["recheck"] == "PASS"
+    target, box2 = restored_backup(site, box, tmp_path)
+    state = dev_verify(site, box2, tmp_path, name="d2")[1]
+    gate.release_hold(
+        target, REASON, gate.sha256_file(gate.Control(target).state), SECRETS, "3", SYMBOLS, site.locks,
+        before_release=lambda c: backup.check_release_ack(target, box2, RCP(), state["ack_file"]))
+    backup.create(target, box2, RCP())  # 해제 뒤 (head +1, restore_hold 아님, 근거 없음)
+    findings, state = dev_verify(site, box2, tmp_path, name="d3")
+    assert findings == [] and state["recheck"] == "PASS"
+    backup.create(target, box2, RCP(), refresh=True)
+    assert dev_verify(site, box2, tmp_path, name="d4")[1]["recheck"] == "PASS"
+
+
+@pytest.mark.parametrize("kind,state,ok", [("release", "a" * 64, True), ("run", "a" * 64, False),
+                                           ("release", "b" * 64, False)])
+def test_an_inherited_pass_only_follows_release_entries_of_the_same_state(kind, state, ok):
+    base = {"account_key_sha256": "k", "state_sha256": "a" * 64, "head_generation": 1, "head_last_line_sha256": "h1"}
+    manifest = {"consistent": True, "account_key_sha256": "k", "state_sha256": "a" * 64,
+                "head_line_hashes": ["h1", "h2"]}
+    entries = [{"kind": "run", "state_sha256": "a" * 64}, {"kind": kind, "state_sha256": state}]
+    record = {"result": "PASS", "verified": base, "inherited": True}
+    assert backup._may_inherit(record, manifest, entries) is ok
+
+
+def test_a_head_log_that_does_not_match_the_manifest_is_not_used(site, box):
+    ok_run(site)
+    make(site, box)
+    manifest = json.loads((box / "manifest-000001.json").read_text())
+    log = (site.account / "control" / "head-log").read_bytes()
+    assert backup._head_entries(log, manifest)
+    assert backup._head_entries(log, {**manifest, "run_id": ""}) is None
+    assert backup._head_entries(log + b'{"kind": "release"}\n', manifest) is None
+
+
+def test_a_manifest_that_omits_the_run_does_not_release(site, box, tmp_path):
+    ok_run(site)
+    gate.Control(site.account).set_hold("테스트 hold")
+    make(site, box)
+    path = box / "manifest-000001.json"  # 장악된 호스트가 run_id 를 비워 재검산을 건너뛰게 한 경우
+    raw = backup._canonical({**json.loads(path.read_text()), "run_id": ""}) + b"\n"
+    path.write_bytes(raw)
+    entry = {**backup.read_index(box)[0], "manifest_sha256": backup._sha(raw)}
+    (box / "index.jsonl").write_text(json.dumps(entry, sort_keys=True) + "\n")
+    backup._record_latest(site.account, entry)
+    state = dev_verify(site, box, tmp_path)[1]
+    assert state["recheck"] == "NOT_APPLICABLE"
+    with pytest.raises(gate.GateRefused, match="마지막 실행"):
+        release(site, box, state["ack_file"])
+
+
+def test_rolling_the_backup_directory_back_does_not_revive_an_old_ack(site, box, tmp_path):
+    ack = hold_backup_ack(site, box, tmp_path)
+    before = tmp_path / "box-before"
+    shutil.copytree(box, before)
+    make(site, box, refresh=True)
+    shutil.rmtree(box)
+    shutil.copytree(before, box)
+    with pytest.raises(gate.GateRefused, match="되돌림 의심"):
+        release(site, box, ack)
+
+
+def test_the_expected_account_is_checked_even_without_any_run(site, box, tmp_path):
+    make(site, box)  # init 만 있어 근거 파일이 없음
+    findings, state = dev_verify(site, box, tmp_path, account_id=OTHER_ID)
+    assert any(f.startswith("RECHECK_FAILED") and "계좌" in f for f in findings) and "ack_file" not in state
+
+
+def test_a_crash_before_the_index_row_does_not_leave_the_old_ack_usable(site, box, tmp_path, monkeypatch):
+    ack = hold_backup_ack(site, box, tmp_path)
+
+    def die(*args):
+        raise OSError("중단")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "_append_index", die)
+        with pytest.raises(OSError):
+            make(site, box, refresh=True)
+    for pattern in ("recovery-000002.tar.gpg", "evidence-000002.tar.gpg", "manifest-000002.json"):
+        (box / pattern).unlink()  # 백업 디렉터리만 되돌림
+    with pytest.raises(gate.GateRefused, match="되돌림 의심"):
+        release(site, box, ack)
