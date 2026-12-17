@@ -98,12 +98,13 @@ class Control:
         except (OSError, ValueError, AttributeError):
             return "hold 파일을 읽을 수 없음"
 
-    def hold_requires_ack(self):
-        """복원이 건 hold 는 `requires_ack` 가 있습니다 (읽을 수 없으면 요구하는 쪽으로 봅니다)."""
+    def hold_requires_ack(self, strict=False):
+        """복원이 건 hold 는 `requires_ack` 가 있습니다. 읽을 수 없으면 해제 쪽에서는 요구하는 것으로 보고(기본),
+        복원 증거로 쓸 때(strict)는 요구하지 않는 것으로 봅니다."""
         try:
             return bool(json.loads(self.hold.read_text(encoding="utf-8")).get("requires_ack"))
         except (OSError, ValueError, AttributeError):
-            return True
+            return not strict
 
     def set_hold(self, reason, **details):
         """이미 hold 가 있으면 덮어쓰지 않습니다 (최초 사유 보존)."""

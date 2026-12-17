@@ -534,7 +534,7 @@ def _create_locked(account, backup_dir, recipients, config_bytes, secrets, now, 
     scan_secrets({**recovery, **{f"(검산){n}": d for n, d in evidence.items()}}, secrets)
     holding = control.hold_reason() is not None
     hold_sha = _hold_sha(control)
-    restore_hold = control.hold_reason() is not None and control.hold_requires_ack()
+    restore_hold = control.hold_reason() is not None and control.hold_requires_ack(strict=True)
     marker = control.in_progress.exists() or control.in_progress.is_symlink()
     fingerprint = _sha(_canonical([latest_run, holding, hold_sha, marker, _sha(_canonical(
         {n: _sha(d) for n, d in sorted({**recovery, **evidence}.items())}))]))
@@ -885,9 +885,13 @@ def _recheck_new_runs(backup_dir, manifests, state, rechecked, expect, gnupg_hom
             last = "NOT_APPLICABLE"
             continue
         key = f"{run_id}@{manifest.get('release', '')}@{expect_id}"
-        # 새 항목은 모두, 이미 본 항목은 마지막 것만(이 기대값으로 아직 검산하지 않았을 때) 검산합니다.
+        # 새 항목은 모두, 이미 본 항목은 마지막 것만(이 manifest·기대값으로 아직 검산하지 않았을 때) 검산합니다.
         # 나머지 이미 본 항목은 묶음 hash 로만 다시 확인합니다 (_bundle_problem).
-        if seq > seen_seq or (seq == final_seq and key not in rechecked):
+        done = state.get("rechecked_manifest") or {}
+        if seq == final_seq and seq <= seen_seq and done.get("seq") == seq and done.get("expect_id") == expect_id:
+            last = done.get("result", "NOT_RUN")
+            continue
+        if seq > seen_seq or seq == final_seq:
             outcome, note, evidence_sha = recheck_run(backup_dir, seq, manifest, expect, gnupg_home, passphrase,
                                                       rechecked.get(key))
             if outcome == "FAIL":
@@ -895,6 +899,10 @@ def _recheck_new_runs(backup_dir, manifests, state, rechecked, expect, gnupg_hom
                 return "FAIL"
             rechecked[key] = {"result": outcome, "evidence_sha256": evidence_sha}
         last = rechecked.get(key, {}).get("result", "NOT_RUN")
+        if seq == final_seq:
+            state["rechecked_manifest"] = {"seq": seq, "expect_id": expect_id, "result": last}
+    if final_seq and not (state.get("rechecked_manifest") or {}).get("seq") == final_seq:
+        state["rechecked_manifest"] = {"seq": final_seq, "expect_id": expect_id, "result": last}
     return last
 
 

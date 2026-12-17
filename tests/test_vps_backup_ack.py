@@ -629,3 +629,40 @@ def test_release_api_callback_must_return_the_ack_hash_for_a_restore_hold(site, 
         gate.release_hold(target, REASON, gate.sha256_file(gate.Control(target).state), SECRETS, "3", SYMBOLS,
                           site.locks, before_release=lambda control: {})
     assert gate.Control(target).hold_reason() is not None
+
+
+# ── Codex 3차 리뷰 반영 ──────────────────────────────────────────
+
+
+def test_a_latest_manifest_first_seen_without_recheck_is_not_covered_by_an_older_pass(site, box, tmp_path):
+    result = ok_run(site)
+    make(site, box)
+    assert dev_verify(site, box, tmp_path, name="d1", ack=False)[1]["recheck"] == "PASS"
+    run = Path(result["run_dir"])
+    for pattern in ("settlement-*", "final-settlement-*", "odno-map-*"):
+        for path in run.glob(pattern):
+            path.unlink()
+    gate.Control(site.account).set_hold("테스트 hold")
+    make(site, box)
+    target = tmp_path / "d2"
+    shutil.copytree(box, target)
+    assert backup.verify(target, witness(tmp_path))[1]["recheck"] == "NOT_RUN"  # 구조 대조만 (witness 전진)
+    findings, state = dev_verify(site, box, tmp_path, name="d3")  # 이제 기대값과 ack
+    assert any(f.startswith("RECHECK_FAILED") for f in findings) and "ack_file" not in state
+
+
+def test_a_corrupted_ordinary_hold_is_not_taken_as_a_restore(site, box, tmp_path):
+    result = ok_run(site)
+    make(site, box)
+    assert dev_verify(site, box, tmp_path, name="d1", ack=False)[1]["recheck"] == "PASS"
+    run = Path(result["run_dir"])
+    for pattern in ("settlement-*", "final-settlement-*", "odno-map-*"):
+        for path in run.glob(pattern):
+            path.unlink()
+    control = gate.Control(site.account)
+    control.hold.write_text('{"reason": "잘린')  # 일반 hold 가 깨짐
+    make(site, box)
+    assert json.loads((box / "manifest-000002.json").read_text())["restore_hold"] is False
+    findings, state = dev_verify(site, box, tmp_path, name="d2")
+    assert any(f.startswith("RECHECK_FAILED") for f in findings) and "ack_file" not in state
+    assert control.hold_requires_ack() is True  # 해제 쪽에서는 읽을 수 없는 hold 를 ack 필요로 봅니다
