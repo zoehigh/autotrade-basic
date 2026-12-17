@@ -37,6 +37,8 @@ from zoneinfo import ZoneInfo
 import requests
 
 from broker.base import (
+    FenceEvidence,
+    history_open_rows,
     Broker,
     StockPrice,
     StockQuotation,
@@ -933,7 +935,18 @@ class MeritzBroker(Broker):
         rows.sort(key=lambda r: (r["ord_dt"], r["ord_tmd"], r["odno"]), reverse=True)
         return rows
 
-    def _fetch_today_rows(self, symbol: str) -> list[dict]:
+    @staticmethod
+    def _has_rows_list(body: dict) -> bool:
+        """`_extract_rows` 가 아는 형태인지 (모르는 형태의 빈 결과를 "주문 없음"으로 보지 않기 위해)."""
+        data = body.get("data")
+        if isinstance(data, dict):
+            data = next(
+                (data[k] for k in ("list", "rows", "items", "output") if isinstance(data.get(k), list)),
+                None,
+            )
+        return isinstance(data, list)
+
+    def _fetch_today_rows(self, symbol: str, gaps: list | None = None) -> list[dict]:
         """
         당일 주문 이력을 조회해 정규화합니다.
 
@@ -942,12 +955,30 @@ class MeritzBroker(Broker):
         """
         body = self._request("GET", PATH_ORDER_TODAY)
         self._check_rsp_cd(body, _TRADE_QUERY_SUCCESS_RSP_CDS, "당일 주문이력 조회")
+        no_data = str(body.get("rsp_cd", "") or "") == _NO_DATA_RSP_CD
+        if gaps is not None and not no_data:
+            if not self._has_rows_list(body):
+                gaps.append("당일 이력 응답 형태를 알 수 없음")
+            if self._next_page_key(body):
+                gaps.append("당일 이력에 다음 페이지가 있음")
         rows = []
         for row in self._extract_rows(body):
             normalized = self._normalize_order_row(row, "today")
             if self._symbol_matches(normalized.get("_iscd", ""), symbol):
                 rows.append(normalized)
         return rows
+
+    def get_fence_evidence(self, symbol, exchange, days=30, since="", verbose=False):
+        """페이지 상한·키 반복·당일 조회 실패·알 수 없는 응답 형태가 있으면 불완전입니다."""
+        gaps: list = []
+        rows = self.get_order_history(
+            symbol, exchange, days=days, verbose=verbose, gaps=gaps
+        )
+        return FenceEvidence(
+            rows=rows, open_rows=history_open_rows(rows),
+            history_complete=not gaps, open_verified=not gaps,
+            reason=", ".join(gaps),
+        )
 
     def get_order_history(
         self,
@@ -956,6 +987,7 @@ class MeritzBroker(Broker):
         days: int = 30,
         verbose: bool = False,
         limit: int = 100,
+        gaps: list | None = None,
     ) -> list[dict]:
         """
         주문 내역을 조회합니다 → list[dict] (state.py 표준 필드).
@@ -995,6 +1027,8 @@ class MeritzBroker(Broker):
                 if str(body.get("rsp_cd", "") or "") == _NO_DATA_RSP_CD:
                     break  # 5820 → 조회결과 없음
                 self._check_rsp_cd(body, _TRADE_QUERY_SUCCESS_RSP_CDS, "주문이력 조회")
+                if gaps is not None and not self._has_rows_list(body):
+                    gaps.append("기간 이력 응답 형태를 알 수 없음")
                 period_rows.extend(
                     self._normalize_order_row(row, "history")
                     for row in self._extract_rows(body)
@@ -1008,6 +1042,8 @@ class MeritzBroker(Broker):
                         f"[주문이력] 페이지 키 반복 감지 → 순회 중단 "
                         f"(page={page + 1}, key={next_key!r})"
                     )
+                    if gaps is not None:
+                        gaps.append("페이지 키 반복")
                     break
                 seen_keys.add(next_key)
                 # 공식 paginate와 동일: 다음 요청에 tr_cont="1" + 원문 tr_cont_key 동봉
@@ -1017,6 +1053,8 @@ class MeritzBroker(Broker):
                     f"[주문이력] 페이지 상한({_MAX_HISTORY_PAGES}) 도달 — "
                     "남은 페이지는 가져오지 않습니다"
                 )
+                if gaps is not None:
+                    gaps.append("페이지 상한 도달")
 
             # 종목 파라미터가 없으므로 클라이언트 필터링 (iscd prefix)
             period_rows = [
@@ -1027,8 +1065,10 @@ class MeritzBroker(Broker):
 
             # 당일 이력: ncnt_qty(잔량 신뢰값)의 유일한 출처
             try:
-                today_rows = self._fetch_today_rows(symbol)
+                today_rows = self._fetch_today_rows(symbol, gaps=gaps)
             except BrokerError as e:
+                if gaps is not None:
+                    gaps.append("당일 이력 조회 실패")
                 print(f"[메리츠] 당일 이력 조회 실패 → 기간 이력만 사용합니다: {str(e)[:80]}")
                 today_rows = []
         except BrokerError:

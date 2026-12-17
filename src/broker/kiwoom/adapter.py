@@ -25,6 +25,7 @@ from typing import Optional
 import requests
 
 from broker.base import (
+    FenceEvidence,
     Broker,
     StockPrice,
     StockQuotation,
@@ -672,6 +673,71 @@ class KiwoomBroker(Broker):
         if any(not isinstance(row, dict) for row in rows):
             raise BrokerError("키움 주문이력 응답 구조 오류: result_row_not_object")
         return rows
+
+    def get_fence_evidence(self, symbol, exchange, days=30, since="", verbose=False):
+        """이력(ust21150, 불완전하면 예외) + 원장 미체결(ust21050). 모의에서만 확인한 경로입니다."""
+        rows = self.get_order_history(symbol, exchange, days=days, verbose=verbose)
+        if self._mode != "demo" or not since:
+            return FenceEvidence(rows=rows, reason="키움 fence 근거는 모의투자만 확인됨")
+        try:
+            open_rows = self._fetch_unfilled_rows(since)
+        except (BrokerError, requests.exceptions.RequestException) as error:
+            kind = self._order_history_error_kind(error)
+            return FenceEvidence(
+                rows=rows, history_complete=True, reason=f"미체결 조회 실패: {kind}"
+            )
+        return FenceEvidence(
+            rows=rows, open_rows=open_rows, history_complete=True, open_verified=True
+        )
+
+    def _fetch_unfilled_rows(self, since: str) -> list[dict]:
+        """`since`(YYYY-MM-DD)부터 오늘까지 ust21050 의 잔량 있는 주문. 하나라도 불완전하면 예외.
+
+        종목 필터를 서버에 맡기지 않습니다 (형식이 다르면 빈 결과가 되어 미체결을 놓칩니다).
+        다른 종목의 미체결도 보류 사유가 됩니다.
+        """
+        token = self._get_token()
+        day = datetime.strptime(since, "%Y-%m-%d").date()
+        end = get_kst_now().date()
+        open_rows = []
+        while day <= end:
+            ymd = day.strftime("%Y%m%d")
+            body = {"ord_dt": ymd, "slby_tp": "0", "stex_tp": "", "stk_cd": ""}
+            cont_yn, next_key, seen = "N", "", set()
+            for page in range(1, 51):
+                try:
+                    data, headers = self._request_with_rate_retry(
+                        "ust21050", body, token,
+                        extra_headers={"cont-yn": cont_yn, "next-key": next_key},
+                        return_headers=True,
+                    )
+                except BrokerError as error:
+                    if page == 1 and self._is_confirmed_no_history_error(error):
+                        break
+                    raise
+                for row in self._require_history_rows(data, list_keys=("result_list",)):
+                    remaining = str(row.get("ord_remnq", "")).strip()
+                    if not re.fullmatch(r"\d+(?:\.0+)?", remaining):
+                        raise BrokerError("키움 미체결 응답 구조 오류: ord_remnq")
+                    if float(remaining) > 0:
+                        open_rows.append({
+                            "ord_dt": ymd,
+                            "ord_tmd": "",
+                            "nccs_qty": remaining,
+                            "odno": row.get("ord_no", ""),
+                        })
+                cont_yn = str(headers.get("cont-yn") or "").strip().upper()
+                next_key = str(headers.get("next-key") or "").strip()
+                if cont_yn == "N":
+                    break
+                if cont_yn != "Y" or not next_key or next_key in seen:
+                    raise BrokerError("키움 미체결 연속조회 실패")
+                seen.add(next_key)
+                time.sleep(self._rate_limit_wait)
+            else:
+                raise BrokerError("키움 미체결 연속조회 실패: 페이지 상한 초과")
+            day += timedelta(days=1)
+        return open_rows
 
     def get_order_history(
         self,

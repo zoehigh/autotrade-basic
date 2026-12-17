@@ -6,7 +6,7 @@ strategy.py와 trading_bot.py는 이 인터페이스만 의존하며,
 구체적인 증권사 구현체(KISBroker, KiwoomBroker 등)를 직접 import하지 않습니다.
 """
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 # 공개 로그용 주문번호 마스킹 (표시 전용 — 주문번호 값 자체는 바꾸지 않습니다)
@@ -122,6 +122,32 @@ class OrderNotAcceptedError(OrderError):
 # Broker 추상 클래스
 # ═══════════════════════════════════════════════════════════════════════
 
+@dataclass
+class FenceEvidence:
+    """주문 fence 해제 판정용 조회 결과.
+
+    `history_complete` / `open_verified` 는 어댑터가 확인한 경우에만 True 입니다 (기본 False = HOLD).
+    """
+    rows: list = field(default_factory=list)        # 주문 이력 (get_order_history 형식)
+    open_rows: list = field(default_factory=list)   # 미체결 잔량이 있는 주문
+    history_complete: bool = False
+    open_verified: bool = False
+    reason: str = ""                                # 확인하지 못한 이유 (주문번호를 넣지 않습니다)
+
+
+def history_open_rows(rows):
+    """이력에서 미체결 잔량이 0 으로 확인되지 않는 행을 돌려줍니다 (읽을 수 없으면 포함)."""
+    open_rows = []
+    for row in rows:
+        try:
+            remaining = float(str(row.get("nccs_qty")).replace(",", ""))
+        except ValueError:
+            remaining = None
+        if remaining != 0:
+            open_rows.append(row)
+    return open_rows
+
+
 class Broker(ABC):
     """
     증권사 공통 인터페이스.
@@ -194,6 +220,22 @@ class Broker(ABC):
         필드가 있으면 값이 "0"이어도 그대로 전달합니다.
         """
         pass
+
+    def get_fence_evidence(
+        self,
+        symbol: str,
+        exchange: str,
+        days: int = 30,
+        since: str = "",
+        verbose: bool = False,
+    ) -> FenceEvidence:
+        """주문 fence 해제 판정용 근거. `since` 는 fence 의 첫 세션 "YYYY-MM-DD" 입니다.
+
+        기본 구현은 "확인 불가"입니다 — 완전성과 미체결 확인을 검증한 어댑터만 재정의합니다.
+        `get_open_orders` 와 별개입니다 (그쪽을 재정의하면 잔여 주문 취소 동작이 켜집니다).
+        """
+        rows = self.get_order_history(symbol, exchange, days=days, verbose=verbose)
+        return FenceEvidence(rows=rows, reason="이 브로커는 fence 근거 확인을 지원하지 않음")
 
     # 열린 주문 조회 지원 여부 — 기본 False. 지원 브로커(TOSS)만 True 로 재정의합니다.
     supports_open_orders_query = False
@@ -349,6 +391,14 @@ class DryBroker(Broker):
     ) -> list[dict]:
         return self._real.get_order_history(symbol, exchange, days, verbose, limit)
 
+    def get_fence_evidence(
+        self, symbol: str, exchange: str,
+        days: int = 30, since: str = "", verbose: bool = False,
+    ) -> FenceEvidence:
+        return self._real.get_fence_evidence(
+            symbol, exchange, days=days, since=since, verbose=verbose
+        )
+
     def get_open_orders(
         self, symbol: str, exchange: str, days: int = 30, limit: int = 100,
     ) -> list[dict]:
@@ -450,6 +500,14 @@ class ReadOnlyBroker(Broker):
         days: int = 30, verbose: bool = False, limit: int = 100,
     ) -> list[dict]:
         return self.__real.get_order_history(symbol, exchange, days, verbose, limit)
+
+    def get_fence_evidence(
+        self, symbol: str, exchange: str,
+        days: int = 30, since: str = "", verbose: bool = False,
+    ) -> FenceEvidence:
+        return self.__real.get_fence_evidence(
+            symbol, exchange, days=days, since=since, verbose=verbose
+        )
 
     def get_open_orders(
         self, symbol: str, exchange: str, days: int = 30, limit: int = 100,

@@ -1,0 +1,156 @@
+"""주문 fence 해제 판정.
+
+fence(`pending_order_intent` / `pending_order_batch`)는 "접수됐는지 모르는 주문이 있을 수 있다"는 표식입니다.
+자동 해제는 아래를 **전부** 확인한 경우에만 허용하고, 하나라도 확인할 수 없으면 HOLD 합니다.
+  1. 주문 대상 세션이 확정되고, 정산 대상에 포함되며, 애프터아워까지 끝남
+  2. 주문 이력 조회가 완전함 (브로커 어댑터가 명시)
+  3. fence 이후의 미체결 주문이 없음이 확인됨
+  4. fence 이후의 체결 중 봇이 등록하지 않은 주문이 없음
+  5. 이력 순수량 == 실잔고
+판정만 합니다 (브로커 호출·state 변경 없음).
+"""
+import math
+from datetime import date
+from zoneinfo import ZoneInfo
+
+from broker.base import FenceEvidence
+from broker.market_utils import us_session_after_hours_end, us_session_on_or_after
+from state import _order_us_session_date, compute_position_from_history
+
+# (state 키, 기록 안의 접수 세션 키)
+_FENCE_RECORDS = (
+    ("pending_order_intent", "submitted_session"),
+    ("pending_order_batch", "session"),
+)
+
+
+def has_fence(state):
+    return any(state.get(key) for key, _ in _FENCE_RECORDS)
+
+
+def _parse_session(value):
+    """"YYYY-MM-DD" 면 그대로, 아니면 None."""
+    try:
+        text = str(value)
+        return text if date.fromisoformat(text).isoformat() == text else None
+    except ValueError:
+        return None
+
+
+def fence_sessions(state):
+    """(가장 이른 접수/대상 세션, 가장 늦은 대상 세션) — 확정할 수 없으면 None.
+
+    `target_session` 이 없는 기존 fence 는 접수 세션 이상의 첫 XNYS 세션을 대상으로 봅니다.
+    """
+    starts, targets = [], []
+    for key, session_key in _FENCE_RECORDS:
+        record = state.get(key)
+        if not record:
+            continue
+        if not isinstance(record, dict):
+            return None
+        submitted = _parse_session(record.get(session_key))
+        if submitted is None:
+            return None
+        if "target_session" in record:
+            target = _parse_session(record["target_session"])
+            if target is None or us_session_on_or_after(target) != target:
+                return None
+        else:
+            target = us_session_on_or_after(submitted)
+            if target is None:
+                return None
+        starts.append(min(submitted, target))
+        targets.append(target)
+    if not starts:
+        return None
+    return min(starts), max(targets)
+
+
+def history_days_for_fence(state, history_days, today):
+    """fence 세션까지 덮도록 이력 조회 일수를 늘립니다."""
+    sessions = fence_sessions(state)
+    if not sessions:
+        return history_days
+    return max(history_days, (today - date.fromisoformat(sessions[0])).days + 5)
+
+
+def collect_fence_evidence(broker, symbol, exchange, days, since, verbose=False):
+    """브로커의 fence 근거를 가져옵니다. 지원하지 않는 객체는 "확인 불가" 근거가 됩니다."""
+    fetch = getattr(broker, "get_fence_evidence", None)
+    if callable(fetch):
+        return fetch(symbol, exchange, days=days, since=since, verbose=verbose)
+    rows = broker.get_order_history(symbol, exchange, days=days, verbose=verbose)
+    return FenceEvidence(rows=rows, reason="브로커가 fence 근거 조회를 지원하지 않음")
+
+
+def _filled_qty(row):
+    """누적 체결수량. 읽을 수 없으면 None (0 으로 대체하지 않습니다)."""
+    try:
+        qty = float(str(row["ft_ccld_qty"]).replace(",", ""))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return qty if math.isfinite(qty) and qty >= 0 else None
+
+
+def _row_session(row):
+    ymd = _order_us_session_date(row)
+    return f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}" if ymd else None
+
+
+def evaluate_fence(state, evidence, live_qty, settled_session, now):
+    """fence 를 해제해도 되는지 판정합니다.
+
+    Parameters:
+        state: fence 가 남아 있는 종목 state.
+        evidence: `FenceEvidence` — 실행 세션 체결을 잘라내기 **전**의 이력.
+        live_qty: 실잔고 수량 (조회 실패면 None).
+        settled_session: 이번 정산 대상 세션 "YYYY-MM-DD".
+        now: 기준 시각 (timezone 있는 datetime).
+
+    Returns:
+        str: 해제 가능하면 "", 아니면 HOLD 사유 코드.
+    """
+    sessions = fence_sessions(state)
+    if not sessions:
+        return "target_session_unknown"
+    start, target = sessions
+    today = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    if start >= today or target > settled_session or not us_session_after_hours_end(target, now):
+        return "target_session_open"
+    if live_qty is None:
+        return "balance_unknown"
+    if not evidence.history_complete:
+        return "history_incomplete"
+    if not evidence.open_verified:
+        return "open_unverifiable"
+
+    # 대상 세션 이전의 당일 주문은 이미 만료됐으므로 fence 이후 것만 봅니다.
+    for row in evidence.open_rows:
+        session = _row_session(row)
+        if session is None or session >= start:
+            return "open_order"
+
+    registered = {str(odno) for odno in (state.get("orders_meta") or {})}
+    registered |= {str(odno) for odno in (state.get("additional_loc_odno") or [])}
+    for row in evidence.rows:
+        qty = _filled_qty(row)
+        if qty is None:
+            return "fill_unreadable"
+        if qty == 0:
+            continue
+        session = _row_session(row)
+        if session is None:
+            return "fill_unreadable"
+        if session >= start and str(row.get("odno") or "") not in registered:
+            return "unregistered_fill"
+
+    try:
+        computed = compute_position_from_history(
+            evidence.rows, cycle_start_date=state.get("cycle_start_date", "")
+        )
+    except (TypeError, ValueError):
+        return "qty_mismatch"
+    if int(computed["net_qty"]) != int(live_qty):
+        return "qty_mismatch"
+    return ""
