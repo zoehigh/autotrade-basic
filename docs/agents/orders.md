@@ -13,8 +13,12 @@
   (조회 누락을 확정으로 보면 중복 주문이 됩니다).
   취소 도중 체결이 발생하면 포지션이 바뀌므로 **재계획 후** 주문해야 합니다.
   - **미접수 확정(`OrderNotAcceptedError`)**: 브로커가 명시적으로 거부(사전검증 실패 또는 거부 응답)해 주문이 접수되지 않았음이 보장되면 fence를 해제하고 해당 종목의 남은 주문만 중단 → 다음 종목 계속 진행
-  - **불확실(네트워크 타임아웃/연결 오류, 주문번호 누락)**: fence 유지 → 해당 종목만 중단, 다음 종목은 계속 진행 (`SymbolScopedError`). **다음 RUN에서 자동 복구**를 시도합니다. state 저장 실패(intent/checkpoint)는 공통 장애로 전체 중단 (`GlobalScopedError`, 단일 `.state.json` 공유 때문)
-  - **이전 세션 자동 복구** (`_recover_order_fence`, `trading_bot.py`): 주문이력/잔고 reconciliation(Step 1~3)을 정상 통과한 뒤, fence의 `submitted_session`(intent)/`session`(batch)이 오늘 미국(ET) 세션보다 과거면 이력이 정착된 것으로 보고 fence를 해제하고 정상 진행. 잔고 조회 실패(None) 또는 같은 세션/세션 정보 없음이면 보수적으로 fence 유지 + 해당 종목만 중단
-  - fence 복구는 1일 1회 실행 + 당일 유효 주문(LOC/MOC/LIMIT) 특성상 전일 미확정 주문이 하루 뒤 이력으로 판별 가능하므로 안전합니다
+  - **불확실(네트워크 타임아웃/연결 오류, 주문번호 누락)**: fence 유지 → 해당 종목만 중단, 다음 종목은 계속 진행 (`SymbolScopedError`). **다음 RUN에서 아래 조건을 확인해** 자동 복구를 시도합니다. state 저장 실패(intent/checkpoint)는 공통 장애로 전체 중단 (`GlobalScopedError`, 단일 `.state.json` 공유 때문)
+  - **이전 세션 자동 복구** (`src/order_fence.py` `evaluate_fence` → `trading_bot.py` `_recover_order_fence`): SETTLE 은 fence 가 있으면 T/순투입 계산과 저장 **전**에 아래를 모두 확인합니다. 하나라도 확인할 수 없으면 LIVE 는 `order_fence_unverified` 로 저장 없이 보류합니다(DRY 는 경고만).
+    1. 대상 세션(`target_session`, 없으면 접수일 이후 첫 XNYS 세션)이 정산 대상에 포함되고 애프터아워까지 끝났으며, 접수일이 오늘(ET)보다 과거
+    2. 주문 이력이 완전함, 3. fence 이후 미체결 잔량 없음, 4. fence 이후 `orders_meta` 에 없는 체결 없음(주문번호는 재사용될 수 있어 **주문번호와 세션이 모두** 맞아야 등록 주문), 5. 이력 순수량 == 실잔고
+  - 2·3 은 어댑터의 `Broker.get_fence_evidence()` 가 명시합니다. **기본값은 확인 불가(HOLD)** 이며 현재 Kiwoom 모의·Toss 만 재정의합니다 (Meritz 는 부분 이력·날짜 전용 시각·종목 누락 행, NHPlug 는 `Output_0` 없는 하루 응답을 실서버로 검증하지 못해 HOLD). `get_open_orders()` 를 재정의하면 잔여 주문 취소 동작이 켜지므로 별개로 둡니다
+  - 보류는 SETTLE 실패로 집계되어 LIFECYCLE 의 **모든 종목** 주문 단계가 실행되지 않습니다
+  - 수동 확인·보정 절차: `docs/order-fence-manual-correction.md`
   - `STATE_CLEAR_FENCE_ONLY`로 수동 해소 가능 (자동 복구가 안 되는 경우)
   - **collar 경계 probe** (`tests/test_broker_preflight.py`, `COLLAR_PROBES`): 시장성 probe(매수 상단 ×1.19/×1.21, 매도 하단 ×0.80)는 실전에서 실제 체결이 발생하므로 `COLLAR_PROBE_LIVE_FILL=true`일 때만 실행(기본 skip). 비시장성(매수 하단 ×0.90, 매도 상단 ×1.50)만 접수→이력 매칭→취소→0체결 확인. 매도 probe는 보유 수량 있을 때만 시도. KIS 운용 기준: 매수 현재가 −97%~+20%, 매도 −20%~+200% (현지 브로커별 변동, LS FAQ는 브로커별 10~20% 명시)

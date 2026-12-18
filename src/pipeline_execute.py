@@ -837,6 +837,22 @@ def _execute_approved_plan(
                 #  기다리면 검증과 주문 사이에 다시 시차가 생깁니다.)
                 order_exchange_code = broker.exchange_code(exchange)
 
+                # fence 기록용 대상 세션. 비어 있으면 기록하지 않습니다 (판정은 접수 세션에서 유도).
+                target = str(plan.session or "").strip()
+                fence_target = {"target_session": target} if target else {}
+
+                def _fence_order_fields(index, item):
+                    """사람이 불명 주문을 대조할 때 쓰는 계획 정보 (자동 복원에는 쓰지 않음)."""
+                    is_additional = "[추가매수]" in item.get("comment", "")
+                    t_target = item.get("t_target")
+                    if t_target is None:
+                        t_target = 0.0 if is_additional else 1.0
+                    return {
+                        "t_target": float(t_target),
+                        "is_additional": is_additional,
+                        "plan_order_index": index,
+                    }
+
                 # ── 잔여 주문 정리 ────────────────────────────────────────────
                 # 매 세션마다 새 주문 전체를 새로 냅니다. 이전에 낸 주문이 아직 살아 있으면
                 # (특히 목표매도 LIMIT) 새 주문과 중복되어 매도 수량이 보유량을 넘을 수 있습니다.
@@ -844,15 +860,18 @@ def _execute_approved_plan(
                 if tb.TRADE_MODE == "LIVE":
                     state["pending_order_batch"] = {
                         "session": tb.datetime.now(ZoneInfo("America/New_York")).date().isoformat(),
+                        "plan_id": str(plan.plan_id or ""),
+                        **fence_target,
                         "orders": [
                             {
+                                **_fence_order_fields(index, item),
                                 "side": item["side"],
                                 "quantity": int(item["quantity"]),
                                 "price": item["price"],
                                 "order_type": item["order_type"],
                                 "comment": item["comment"],
                             }
-                            for item in orders
+                            for index, item in enumerate(orders, 1)
                         ],
                     }
                     tb.save_state(symbol, state)
@@ -879,6 +898,9 @@ def _execute_approved_plan(
                                 "submitted_session": tb.datetime.now(
                                     ZoneInfo("America/New_York")
                                 ).date().isoformat(),
+                                "plan_id": str(plan.plan_id or ""),
+                                **fence_target,
+                                **_fence_order_fields(i, order),
                             }
                             try:
                                 tb.save_state(symbol, state)
@@ -914,6 +936,7 @@ def _execute_approved_plan(
                                 t_target = 0.0 if is_additional else 1.0
 
                             order_meta = {
+                                **fence_target,  # fence 판정이 체결과 주문을 세션까지 대조합니다
                                 "side": order["side"],
                                 "total_qty": int(order["quantity"]),
                                 "t_target": float(t_target),

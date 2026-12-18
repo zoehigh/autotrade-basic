@@ -936,6 +936,8 @@ def _reinference_hold_reasons(symbol, state):
     따라서 보류 표식이 하나라도 있으면 어떤 종목도 저장하지 않습니다. 주문번호는 마스킹해 출력합니다.
     """
     reasons = []
+    if state.get("pending_order_intent") or state.get("pending_order_batch"):
+        reasons.append("미해결 주문 fence")
     if state.get("_settlement_hold"):
         reasons.append(f"정산 보류({state.get('_settlement_hold_reason') or '사유 없음'})")
     if state.get("_pending_amount_odnos"):
@@ -1922,6 +1924,10 @@ def _reverse_reconcile_only():
             exchange = symbol_config["exchange"]
             print(f"\n[reconcile-only] {symbol} 리버스 체결 상태 조정 (주문 없음)")
             state = load_state(symbol)
+            if state.get("pending_order_intent") or state.get("pending_order_batch"):
+                print(f"[reconcile-only] {symbol} 주문 fence 가 남아 있습니다 — 저장하지 않습니다.")
+                unconfirmed.append(symbol)
+                continue
             order_history = broker.get_order_history(symbol, exchange, days=90, verbose=True)
             try:
                 live_balance = broker.get_balance(symbol, exchange)
@@ -2173,7 +2179,8 @@ def _clear_fence_only():
 
     symbol = _required("STATE_CLEAR_FENCE_SYMBOL").upper()
     expected_t = _required("STATE_CLEAR_FENCE_EXPECT_T")
-    expected_updated = _required("STATE_CLEAR_FENCE_EXPECT_LAST_UPDATED")
+    # 첫 정산 전 state 는 last_updated 가 빈 값이므로 빈 값을 허용합니다 (env var 존재는 필수)
+    expected_updated = _required("STATE_CLEAR_FENCE_EXPECT_LAST_UPDATED", allow_empty=True)
     # intent/batch는 "fence 없음"을 의미하는 빈 값이 허용됩니다 (env var 존재만 필수)
     expected_intent = _required("STATE_CLEAR_FENCE_EXPECT_INTENT", allow_empty=True)
     expected_batch = _required("STATE_CLEAR_FENCE_EXPECT_BATCH", allow_empty=True)
