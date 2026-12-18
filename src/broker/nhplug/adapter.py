@@ -28,10 +28,6 @@ from typing import Optional
 import requests
 
 from broker.base import (
-    FenceEvidence,
-    history_open_rows,
-    is_qty_text,
-    QTY_UNVERIFIED,
     Broker,
     StockPrice,
     StockQuotation,
@@ -971,11 +967,6 @@ class NHPlugBroker(Broker):
             "odno": odno,
             "ovrs_excg_cd": raw.get("ovrs_excg_cd", ""),
         }
-        if not (
-            is_qty_text(raw.get("cns_qty", raw.get("ft_ccld_qty")))
-            and is_qty_text(raw.get("ny_cns_orr_qty", raw.get("nccs_qty")))
-        ):
-            row[QTY_UNVERIFIED] = True
         # 원주문 수량 필드가 없으면 "0"을 합성하지 않고 키를 생략합니다.
         if "orr_qty" in raw or "ft_ord_qty" in raw:
             row["ft_ord_qty"] = str(ft_ord_qty)
@@ -1406,14 +1397,6 @@ class NHPlugBroker(Broker):
                 return union, "모순(오름·내림의 겹침 구간이 일치하지 않음)", False
             return union, "완전(상한 도달·오름내림 겹침으로 전체를 덮음)", True
         return union, f"불완전(상한 도달·오름내림 겹침 없음 — {cap * 2}건 이상일 수 있음)", False
-
-    def get_fence_evidence(self, symbol, exchange, days=30, since="", verbose=False):
-        """이력은 완전성을 증명하지 못하면 `NHPlugPagingError` 이고, 미체결은 이력의 미체결수량으로 봅니다."""
-        rows = self.get_order_history(symbol, exchange, days=days, verbose=verbose)
-        return FenceEvidence(
-            rows=rows, open_rows=history_open_rows(rows),
-            history_complete=True, open_verified=True,
-        )
 
     def get_order_history(
         self,

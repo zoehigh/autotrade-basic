@@ -27,8 +27,8 @@ SETTLE 이 `order_fence_unverified` 로 보류했거나 fence 가 남아 주문�
 
 | 브로커 | 자동 해제 |
 |---|---|
-| Kiwoom 모의, NHPlug, Toss | 근거가 모두 확인될 때 |
-| Kiwoom 실전, KIS(실전·모의), LS, Meritz | 하지 않음 (`open_unverifiable` 또는 `history_incomplete`) |
+| Kiwoom 모의, Toss | 근거가 모두 확인될 때 |
+| Kiwoom 실전, KIS(실전·모의), LS, Meritz, NHPlug | 하지 않음 (`open_unverifiable` 또는 `history_incomplete`) |
 
 ## 3. 불명 주문이 **접수·체결되지 않은** 것을 확인한 경우
 

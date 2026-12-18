@@ -25,7 +25,6 @@ from broker.base import (
     FenceEvidence,
     OrderResult,
     ReadOnlyBroker,
-    history_open_rows,
 )
 from order_fence import collect_fence_evidence, evaluate_fence, fence_sessions
 from test_pipeline_phases import (  # noqa: F401
@@ -186,7 +185,6 @@ def test_주문번호가_같아도_세션이_다르면_등록된_주문이_아�
         ([_row("1001", "5", "20261020", side="매도"), _row("1001", "10")], 10),
         ([_row("1001", "5", "20261020", side="매도")], 0),
         ([{**_row(), "sll_buy_dvsn_cd_name": ""}], 10),
-        ([{**_row(), "ord_datetime_utc": None}], 10),
     ],
 )
 def test_이력만으로_설명되지_않는_수량은_HOLD(rows, live):
@@ -198,6 +196,14 @@ def test_이력만으로_설명되지_않는_수량은_HOLD(rows, live):
 def test_매수_뒤_매도는_순수량으로_대조한다():
     rows = [_row("old", "10", "20261020"), _row("old2", "4", "20261021", side="매도")]
     assert _judge(evidence=_evidence(rows), live_qty=6) == ""
+
+
+def test_KST_자정을_넘긴_매수_매도는_실제_순서로_더한다():
+    """ord_dt=미국 영업일, ord_tmd=KST: 23:00 매수 뒤 01:00 매도는 문자열로는 뒤집혀 보입니다."""
+    buy = {**_row("old", "10", "20261020"), "ord_tmd": "230000", "ord_datetime_utc": "2026-10-20T14:00:00+00:00"}
+    sell = {**_row("old2", "4", "20261020", side="매도"), "ord_tmd": "010000",
+            "ord_datetime_utc": "2026-10-19T16:00:00+00:00"}
+    assert _judge(evidence=_evidence([sell, buy]), live_qty=6) == ""
 
 
 # ── 기본값·래퍼 ───────────────────────────────────────────────────
@@ -225,13 +231,6 @@ def test_래퍼는_근거를_그대로_전달(wrapper):
     real.get_fence_evidence.assert_called_once_with(
         "TQQQ", "NAS", days=40, since="2026-10-23", verbose=False
     )
-
-
-def test_읽을_수_없는_잔량은_미체결로_본다():
-    rows = [_row(nccs="0"), _row(nccs="0.0"), _row(nccs=""), {"odno": "1"}, _row(nccs="2")]
-    assert history_open_rows(rows) == rows[2:]
-    flagged = [_row(nccs="0") | {"_qty_unverified": True}]
-    assert history_open_rows(flagged) == flagged
 
 
 # ── SETTLE 연결: 저장 전 차단 ─────────────────────────────────────

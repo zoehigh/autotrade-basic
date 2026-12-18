@@ -148,19 +148,6 @@ def is_qty_text(value):
     return 0 <= qty < float("inf")
 
 
-def history_open_rows(rows):
-    """이력에서 미체결 잔량이 0 으로 확인되지 않는 행을 돌려줍니다 (읽을 수 없으면 포함)."""
-    open_rows = []
-    for row in rows:
-        try:
-            remaining = float(str(row.get("nccs_qty")).replace(",", ""))
-        except ValueError:
-            remaining = None
-        if remaining != 0 or row.get(QTY_UNVERIFIED):
-            open_rows.append(row)
-    return open_rows
-
-
 class Broker(ABC):
     """
     증권사 공통 인터페이스.

@@ -17,7 +17,7 @@ from broker.kiwoom.adapter import KiwoomBroker
 from broker.ls.adapter import LSBroker
 from broker.market_utils import get_kst_now
 from broker.meritz.adapter import MeritzBroker
-from broker.nhplug.adapter import NHPlugBroker, NHPlugPagingError
+from broker.nhplug.adapter import NHPlugBroker
 from broker.toss.adapter import TossBroker
 
 
@@ -27,7 +27,7 @@ def _bare(cls, **attrs):
     return broker
 
 
-@pytest.mark.parametrize("cls", [KISBroker, LSBroker, MeritzBroker])
+@pytest.mark.parametrize("cls", [KISBroker, LSBroker, MeritzBroker, NHPlugBroker])
 def test_검증하지_않은_어댑터는_기본값_HOLD(cls):
     assert cls.get_fence_evidence is Broker.get_fence_evidence
 
@@ -109,24 +109,6 @@ def test_키움_실전_또는_시작세션_없음은_HOLD(mode, since):
     broker._request_with_rate_retry.assert_not_called()
 
 
-# ── NHPlug ──
-
-
-def test_NHPlug_이력의_미체결수량을_쓴다():
-    broker = _bare(NHPlugBroker)
-    broker.get_order_history = MagicMock(return_value=[{"nccs_qty": "0"}, {"nccs_qty": "2"}])
-    evidence = broker.get_fence_evidence("TQQQ", "NAS")
-    assert (evidence.history_complete, evidence.open_verified) == (True, True)
-    assert evidence.open_rows == [{"nccs_qty": "2"}]
-
-
-def test_NHPlug_불완전_이력은_예외():
-    broker = _bare(NHPlugBroker)
-    broker.get_order_history = MagicMock(side_effect=NHPlugPagingError("불완전"))
-    with pytest.raises(NHPlugPagingError):
-        broker.get_fence_evidence("TQQQ", "NAS")
-
-
 # ── 토스 ──
 
 
@@ -173,19 +155,6 @@ def test_토스_확인_실패(closed, opened, complete, verified):
 
 
 # ── 수량 필드 누락을 0 으로 확정하지 않는다 ──
-
-
-@pytest.mark.parametrize(
-    "raw, flagged",
-    [
-        ({"cns_qty": "0", "ny_cns_orr_qty": "0"}, False),
-        ({"cns_qty": "0"}, True),                      # 미체결수량 없음
-        ({"ny_cns_orr_qty": "0"}, True),               # 체결수량 없음
-    ],
-)
-def test_NHPlug_수량_누락_표시(raw, flagged):
-    row = _bare(NHPlugBroker)._normalize_unexecuted_item({"orr_dt": "20261023", "orr_no": "1", **raw})
-    assert row.get("_qty_unverified", False) is flagged
 
 
 @pytest.mark.parametrize("execution, flagged", [({"filledQuantity": "0"}, False), ({}, True)])

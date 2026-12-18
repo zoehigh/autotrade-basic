@@ -14,7 +14,7 @@ from datetime import date
 from zoneinfo import ZoneInfo
 
 from broker.base import QTY_UNVERIFIED, FenceEvidence
-from broker.market_utils import us_session_after_hours_end, us_session_on_or_after
+from broker.market_utils import _history_sort_key, us_session_after_hours_end, us_session_on_or_after
 from state import _order_us_session_date
 
 # (state 키, 기록 안의 접수 세션 키)
@@ -121,10 +121,12 @@ def _history_net_qty(rows, cycle_start_date):
         row for row in rows
         if _filled_qty(row) and (not ymd or str(row.get("ord_dt", "")) >= ymd)
     ]
-    if any(not row.get("ord_datetime_utc") for row in fills):
+    # `ord_datetime_utc` 는 KIS/키움 계열에서 KST 자정을 넘기면 순서가 뒤집히므로 복원한 시각으로 정렬합니다.
+    keys = [_history_sort_key(row) for row in fills]
+    if not all(keys):
         return None
     net = 0.0
-    for row in sorted(fills, key=lambda r: (str(r["ord_datetime_utc"]), str(r.get("odno", "")))):
+    for _, row in sorted(zip(keys, fills), key=lambda pair: (pair[0], str(pair[1].get("odno", "")))):
         sign = {"매수": 1, "매도": -1}.get(row.get("sll_buy_dvsn_cd_name"))
         if sign is None:
             return None
