@@ -206,6 +206,35 @@ def test_KST_자정을_넘긴_매수_매도는_실제_순서로_더한다():
     assert _judge(evidence=_evidence([sell, buy]), live_qty=6) == ""
 
 
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"ord_tmd": "", "ord_datetime_utc": None},          # 체결 시각 없음
+        {"ord_tmd": ""},
+        {"ord_tmd": "256100"},                              # 존재하지 않는 시각
+        {"ord_tmd": "93000"},
+        {"ord_datetime_utc": None},
+        {"ord_datetime_utc": "not-a-time"},
+        {"ord_datetime_utc": "2026-10-23T14:00:00"},        # 시간대 없음
+        {"_ord_dt_is_kst_date": True, "ord_datetime_utc": None},
+    ],
+)
+def test_체결_시각이_없거나_유효하지_않으면_HOLD(broken):
+    state = _fenced(orders_meta={"1001": {"submitted_session": "2026-10-23"}})
+    assert _judge(state, _evidence([_row()]), live_qty=10) == ""
+    assert _judge(state, _evidence([{**_row(), **broken}]), live_qty=10) == "fill_unreadable"
+
+
+def test_KST_일자_이력은_소수_초까지_순서를_구분한다():
+    """Toss: 같은 초의 매수 뒤 매도. 주문번호 순으로는 매도가 앞섭니다."""
+    def toss(odno, qty, fraction, side):
+        return {**_row(odno, qty, "20261020", side=side), "_ord_dt_is_kst_date": True,
+                "ord_datetime_utc": f"2026-10-20T14:00:00.{fraction}+00:00"}
+
+    rows = [toss("a-sell", "4", "900000", "매도"), toss("b-buy", "10", "100000", "매수")]
+    assert _judge(evidence=_evidence(rows), live_qty=6) == ""
+
+
 # ── 기본값·래퍼 ───────────────────────────────────────────────────
 
 

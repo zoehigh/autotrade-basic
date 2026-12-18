@@ -10,11 +10,16 @@ fence(`pending_order_intent` / `pending_order_batch`)는 "접수됐는지 모르
 판정만 합니다 (브로커 호출·state 변경 없음).
 """
 import math
-from datetime import date
+import re
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from broker.base import QTY_UNVERIFIED, FenceEvidence
-from broker.market_utils import _history_sort_key, us_session_after_hours_end, us_session_on_or_after
+from broker.market_utils import (
+    resolve_real_kst_from_ord,
+    us_session_after_hours_end,
+    us_session_on_or_after,
+)
 from state import _order_us_session_date
 
 # (state 키, 기록 안의 접수 세션 키)
@@ -93,6 +98,26 @@ def _filled_qty(row):
     return qty if math.isfinite(qty) and qty >= 0 else None
 
 
+def _fill_time(row):
+    """체결 행의 시각(timezone 있음). 없거나 유효하지 않으면 None (00:00 으로 채우지 않습니다).
+
+    Toss 처럼 `ord_dt` 가 KST 일자인 행은 `ord_datetime_utc` 를 그대로 써 소수 초를 보존합니다.
+    KIS/키움 계열은 `ord_datetime_utc` 가 KST 자정을 넘기면 순서가 뒤집히므로 실제 시각을 복원합니다.
+    """
+    try:
+        stamp = datetime.fromisoformat(str(row.get("ord_datetime_utc")))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    if row.get("_ord_dt_is_kst_date"):
+        return stamp
+    ord_tmd = str(row.get("ord_tmd", ""))
+    if not re.fullmatch(r"\d{6}", ord_tmd):
+        return None
+    return resolve_real_kst_from_ord(str(row.get("ord_dt", "")), ord_tmd)
+
+
 def _row_session(row):
     ymd = _order_us_session_date(row)
     return f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}" if ymd else None
@@ -121,9 +146,8 @@ def _history_net_qty(rows, cycle_start_date):
         row for row in rows
         if _filled_qty(row) and (not ymd or str(row.get("ord_dt", "")) >= ymd)
     ]
-    # `ord_datetime_utc` 는 KIS/키움 계열에서 KST 자정을 넘기면 순서가 뒤집히므로 복원한 시각으로 정렬합니다.
-    keys = [_history_sort_key(row) for row in fills]
-    if not all(keys):
+    keys = [_fill_time(row) for row in fills]
+    if None in keys:
         return None
     net = 0.0
     for _, row in sorted(zip(keys, fills), key=lambda pair: (pair[0], str(pair[1].get("odno", "")))):
@@ -180,7 +204,7 @@ def evaluate_fence(state, evidence, live_qty, settled_session, now):
         if qty == 0:
             continue
         session = _row_session(row)
-        if session is None:
+        if session is None or _fill_time(row) is None:
             return "fill_unreadable"
         if session >= start and not _is_registered_fill(state, str(row.get("odno") or ""), session):
             return "unregistered_fill"
