@@ -183,6 +183,18 @@ def test_confirmed_no_holding_records_zero(before):
     assert result["position_qty"] == 0
 
 
+def test_unusable_fill_price_does_not_break_quantity_check():
+    record = _manual_record(orders_meta={"1001": _meta(7), "1002": _meta(2)})
+    sell = _row("1002", 2, side="매도", utc="2026-10-22T19:20:00+00:00")
+    sell["ft_ccld_unpr3"] = "N/A"
+
+    result = state_module.update_T_from_history(
+        "TQQQ", record, [_row("1001", 7), sell], balance_qty=5
+    )
+
+    assert result["position_qty"] == 5
+
+
 def test_mismatched_balance_still_blocks_settle():
     _install(_manual_record(orders_meta={"1001": _meta(7)}))
     broker = _make_broker(balance_qty=10, history=[_row("1001", 7)])

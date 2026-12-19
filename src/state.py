@@ -1949,8 +1949,10 @@ def _record_initial_position_qty(state, order_history, balance_qty):
         return
     if state.get("_settlement_hold") or state.get("_position_basis_unknown"):
         return
+    # 수량만 필요합니다 — 평단용 단가가 비정상이어도 확정 수량 대조가 깨지지 않게 제거합니다.
     history_qty = compute_position_from_history(
-        order_history, cycle_start_date=state.get("cycle_start_date", "")
+        [{**row, "ft_ccld_unpr3": "0"} for row in order_history],
+        cycle_start_date=state.get("cycle_start_date", ""),
     )["net_qty"]
     if int(balance_qty) == history_qty:
         state["position_qty"] = history_qty
