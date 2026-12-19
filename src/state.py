@@ -1776,7 +1776,8 @@ def _update_T_from_history_impl(symbol, state, order_history, balance_qty=None):
         balance_qty (int|None): 브로커 get_balance()의 보유 수량.
             None(조회 실패/미확인)이면 보수적으로 리셋을 보류하고, 0이면 잔고 없음으로
             리셋 fallback을 허용하며, 0 초과면 보유 중으로 보아 리셋을 보류합니다.
-            초기 모드(경로 1)에는 적용되지 않습니다.
+            초기 모드(경로 1)에서는 T 추정에 쓰지 않고, 이력의 보유수량과 일치할 때
+            `position_qty` 기록에만 씁니다.
 
     Returns:
         dict: 업데이트된 state (입력과 동일한 객체)
@@ -1859,6 +1860,7 @@ def _update_T_from_history_impl(symbol, state, order_history, balance_qty=None):
         state["_settlement_deltas"].extend(
             state.pop("_reverse_settlement_deltas", [])
         )
+        _record_initial_position_qty(state, order_history, balance_qty)
         return state
 
     # Safety net: T 오추정 상태에서 orders_meta가 있으면 full 재추정
@@ -1931,6 +1933,29 @@ def _update_T_from_history_impl(symbol, state, order_history, balance_qty=None):
     if pending_amount_odnos:
         updated_state["_pending_amount_odnos"] = pending_amount_odnos
     return updated_state
+
+
+def _record_initial_position_qty(state, order_history, balance_qty):
+    """최초 정산(전체 재추정) 워터마크 시점의 보유수량을 기록합니다.
+
+    수동 설치 state 의 `position_qty=0` 이 첫 체결 정산 뒤에도 남으면 APPROVE
+    재정산이 차단됩니다. `balance_qty` 는 호출부가 `order_history` 범위에 맞춘
+    수량입니다 (SETTLE 은 미룬 실행 세션 체결을 되감아 넘깁니다).
+
+    미확인(None)이거나, 정산 보류이거나, 같은 이력에서 계산한 보유수량과 다르면
+    기존 값을 그대로 둡니다 — 이후 재정산 비교가 차단하도록 (fail-closed).
+    """
+    if balance_qty is None:
+        return
+    if state.get("_settlement_hold") or state.get("_position_basis_unknown"):
+        return
+    # 수량만 필요합니다 — 평단용 단가가 비정상이어도 확정 수량 대조가 깨지지 않게 제거합니다.
+    history_qty = compute_position_from_history(
+        [{**row, "ft_ccld_unpr3": "0"} for row in order_history],
+        cycle_start_date=state.get("cycle_start_date", ""),
+    )["net_qty"]
+    if int(balance_qty) == history_qty:
+        state["position_qty"] = history_qty
 
 
 def update_T_from_history(symbol, state, order_history, balance_qty=None):
