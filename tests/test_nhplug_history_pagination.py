@@ -112,7 +112,7 @@ def test_response_headers_are_returned_lowercased():
 
 def test_probe_page1_reads_only_the_first_page_and_never_sends_cts():
     broker = _broker([_page([_row("1"), _row("2")], cts="K1", flag="Y", code="XA109")])
-    page = broker._probe_page1("TQQQ", "20261117", "t", {"sot_dit": "1"})
+    page = broker._probe_page1("TQQQ", "20261117", {"sot_dit": "1"})
     assert page["ids"] == ["1", "2"] and page["signal"] is True and page["flag"] == "Y" and page["cts"] is True
     assert len(broker._session.calls) == 1 and broker._session.calls[0][2] is None
     assert broker._session.calls[0][1]["Input_0"]["sot_dit"] == "1"
@@ -262,7 +262,7 @@ def test_21_orders_all_restored_in_history_path_including_the_six_missing(monkey
     rows = _dataset(buy_open=15, buy_filled=3, sell_open=3)
     assert len(rows) == 21
     newest_six = sorted(_ids(rows), key=int)[-6:]
-    first_page = _server_broker(_FakeServer(rows))._probe_page1("SOXL", "20261117", "t", {"sot_dit": "0"})
+    first_page = _server_broker(_FakeServer(rows))._probe_page1("SOXL", "20261117", {"sot_dit": "0"})
     assert not (set(newest_six) & set(first_page["ids"]))                       # 오름 첫 페이지에는 6건이 없다
     history = _history_via_server(_FakeServer(rows), monkeypatch)
     assert _history_ids(history) == _ids(rows) and len(history) == 21
@@ -485,7 +485,7 @@ def test_soxl_reverse_orders_still_hold_when_history_is_truncated(monkeypatch):
     monkeypatch.setattr(config, "BROKER_MODE", "real")                             # 만료 가정 경로를 타지 않게
     rows = _history_with_open_tail()
     newest_six = sorted(_ids(rows), key=int)[-6:]
-    first_page = _server_broker(_FakeServer(rows))._probe_page1("SOXL", "20261117", "t", {"sot_dit": "0"})
+    first_page = _server_broker(_FakeServer(rows))._probe_page1("SOXL", "20261117", {"sot_dit": "0"})
     broker = _broker([])
     truncated = [broker._normalize_unexecuted_item(r) for r in first_page["rows"]]
     state = _soxl_reverse_state(newest_six)

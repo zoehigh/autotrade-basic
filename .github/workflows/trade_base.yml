@@ -209,8 +209,12 @@ jobs:
     #    넘으면 자동으로 job-10 으로 조정하고 ::warning:: 을 남깁니다).
     timeout-minutes: ${{ ((inputs.broker == 'kiwoom' || inputs.broker == 'toss') && inputs.broker_mode == 'real') && fromJSON(vars.SELF_HOSTED_JOB_TIMEOUT_MINUTES || '720') || fromJSON(vars.JOB_TIMEOUT_MINUTES || '350') }}
     # 동일 broker-mode 조합의 동시 실행 방지 — .state.json 동시 쓰기 충돌 방지
+    # NHPlug 는 Demo/Real 모두 운영 도메인에서 토큰을 발급하고 두 Environment 의 자격증명이
+    # 같은지 확인할 수 없으므로, 모드와 무관하게 NH 전용 그룹 하나(trade-nhplug-auth)로
+    # 직렬화합니다 (NH 수동 설치·복구 워크플로도 같은 그룹). 다른 브로커 그룹은 그대로입니다.
+    # 같은 저장소 안에서만 유효 — 다른 저장소/VPS 실행과는 직렬화되지 않습니다.
     concurrency:
-      group: trade-${{ inputs.broker }}-${{ inputs.broker_mode }}
+      group: ${{ inputs.broker == 'nhplug' && 'trade-nhplug-auth' || format('trade-{0}-{1}', inputs.broker, inputs.broker_mode) }}
       cancel-in-progress: false
     outputs:
       # 검증 호출부가 **실제 실행 job 과 동일한** TRADE_MODE 를 쓰도록 전달합니다.

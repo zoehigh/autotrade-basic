@@ -55,7 +55,7 @@ from broker.market_utils import (
 # 공개 로그용 주문번호 마스킹 (표시 전용 — 주문번호 값 자체는 절대 바꾸지 않습니다)
 from log_mask import mask_odno
 from broker.nhplug.session import NHPlugSession
-from broker.nhplug.auth import LIVE_DOMAIN, get_access_token
+from broker.nhplug.auth import LIVE_DOMAIN, NHPlugAuthLifecycleError, NHPlugTokenLifecycle
 from broker.nhplug.exchange import convert_exchange_code, get_api_exchange_code
 from broker.nhplug.order_types import (
     get_ord_dvsn,
@@ -161,6 +161,23 @@ _ACCOUNT_VALIDATION_OK: set[tuple] = set()
 _ACCOUNT_FINGERPRINT_KEY = secrets.token_bytes(32)
 _ACCOUNT_INFO_PATH = "/n2/acctinfo"
 _AUTH_TOKEN_PATH = "/oauth2/token"
+
+# 토큰 거부(만료·무효) 오류 코드. 이 코드만 조회 전용 토큰 복구 대상입니다.
+# HTTP 오류/200 message 봉투/rsp_cd 봉투 어디에 실려 와도 같은 코드로 인식합니다.
+_TOKEN_REJECTED_CODES = {"IGW40043"}
+
+# IGW40043 복구(토큰 재발급 1회 + 같은 조회 재전송 1회)를 허용하는 **읽기 전용** 경로.
+# 이 어댑터의 실제 호출 경로만 나열합니다 (docs/agents/brokers.md 'NHPLUG 인증 복구').
+# 주문(buy/sell) 경로는 절대 넣지 않습니다 — 인증 오류여도 1회 전송으로 끝나고 재전송 없음.
+# (NHPLUG 어댑터에는 정정·취소 API 호출이 없습니다.)
+_READ_QUERY_PATHS = frozenset({
+    _ACCOUNT_INFO_PATH,                     # 계좌 목록 (Demo 사전검증)
+    "/gbstock/quote/v1/current",            # GSS10030 현재가
+    "/gbstock/quote/v1/period",             # GSC10060 기간별시세(일봉)
+    "/gbstock/inquiry/v1/balance",          # GSB10010 잔고
+    "/gbstock/inquiry/v1/buyableAmount",    # GSB10020 매수가능금액
+    "/gbstock/inquiry/v1/unexecuted",       # GSB10030 주문체결내역
+})
 
 
 def _reset_account_validation_cache_for_tests():
@@ -379,6 +396,30 @@ class NHPlugHTTPError(BrokerError):
         self.source = source
 
 
+class NHPlugTokenRejectedError(AuthError):
+    """서버가 요청 토큰을 거부했습니다 (IGW40043). 원문 토큰/URL/body 는 담지 않습니다."""
+
+    def __init__(self, message, *, status=None, code: str = "", source: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.code = _sanitize_error_text(code, limit=64)
+        self.source = source
+
+
+def _raise_if_token_rejected(code, status, source):
+    """오류 코드가 토큰 거부(IGW40043)이면 정제된 NHPlugTokenRejectedError 를 올립니다."""
+    normalized = str(code or "").strip().upper()
+    if normalized not in _TOKEN_REJECTED_CODES:
+        return
+    safe_status = str(status) if status is not None else "unknown"
+    raise NHPlugTokenRejectedError(
+        f"NHPLUG 토큰 거부 (status={safe_status}, source={source}) [{normalized}]",
+        status=status,
+        code=normalized,
+        source=source,
+    ) from None
+
+
 class NHPlugPagingError(BrokerError):
     """하루치 주문이력을 완전하게 모았다고 증명하지 못했습니다 (필터·정렬·건수 모순, 조회 오류 등). 일부 이력으로 정산하면 안 됩니다."""
 
@@ -414,6 +455,15 @@ class NHPlugBroker(Broker):
             app_secret=self._app_secret,
             timeout=HTTP_TIMEOUT,
         )
+        # 인증 lifecycle — 이 인스턴스 전체에서 토큰 발급 POST 최대 2회(최초 1 + 조회 복구 1).
+        # 토큰 발급은 항상 운영 도메인(self._live_domain)에서 수행합니다.
+        self._auth = NHPlugTokenLifecycle(
+            domain=self._live_domain,
+            app_key=self._app_key,
+            app_secret=self._app_secret,
+            timeout=self._session.timeout,
+            session=self._session,
+        )
 
         # rate-limit: 실전/모의 공통으로 보수적 대기 (모의 1회/초 기준)
         self._rate_limit_wait = 0.05 if self._mode == "real" else 1.0
@@ -428,23 +478,73 @@ class NHPlugBroker(Broker):
     # ═══════════════════════════════════════════════════════════════════
 
     def _get_token(self) -> str:
-        """접근 토큰을 획득합니다 (auth.get_access_token 캐싱 포함).
+        """접근 토큰을 획득합니다 (identity 별 캐시 + lifecycle 발급 예산).
 
         토큰 발급은 항상 운영 도메인(self._live_domain)에서 수행합니다.
         모의투자 서버(moapi)는 토큰 발급을 지원하지 않아 403을 반환합니다.
+        lifecycle 이 실패로 닫혔으면 캐시 토큰도 돌려주지 않고 AuthError 로 중단합니다.
         """
         try:
-            return get_access_token(
-                domain=self._live_domain,
-                app_key=self._app_key,
-                app_secret=self._app_secret,
-                timeout=self._session.timeout,
-                session=self._session,
-            )
+            return self._auth.current().token
         except AuthError:
             raise
         except Exception as e:
-            raise BrokerError(f"NHPLUG 토큰 획득 실패: {str(e)}")
+            raise BrokerError(f"NHPLUG 토큰 획득 실패 ({type(e).__name__})") from None
+
+    def _token_and_ref(self):
+        """(토큰, 캐시 세대 참조) — 참조가 없으면(None) 토큰 복구를 하지 않습니다."""
+        token = self._get_token()
+        auth = getattr(self, "_auth", None)
+        return token, (auth.ref_for(token) if auth is not None else None)
+
+    def _fail_auth_lifecycle(self, reason: str, rejected=None):
+        auth = getattr(self, "_auth", None)
+        if auth is not None:
+            auth.fail(reason, rejected)
+
+    def _read_query(
+        self,
+        path: str,
+        body: dict,
+        domain: str | None = None,
+        meta: dict | None = None,
+    ) -> dict:
+        """읽기 전용 조회 래퍼 — IGW40043 이면 토큰 복구 1회 + 같은 조회 재전송 1회.
+
+        - 허용 경로(_READ_QUERY_PATHS)만 받습니다. 주문 경로는 이 래퍼를 쓰지 않습니다.
+        - 토큰은 호출마다 새로 읽습니다 (다음 종목/페이지가 오래된 토큰을 재사용하지 않음).
+        - 복구 발급 실패나 재조회의 재거부는 lifecycle 을 닫고 NHPlugAuthLifecycleError.
+        - 인증 외 오류(rate-limit·네트워크 재시도 등)는 기존 `_request_with_rate_retry` 동작 그대로입니다.
+        """
+        if path not in _READ_QUERY_PATHS:
+            raise BrokerError("NHPLUG 조회 래퍼에 허용되지 않은 경로입니다 — 읽기 전용 조회만 허용")
+        kwargs = {}
+        if domain is not None:
+            kwargs["domain"] = domain
+        if meta is not None:
+            kwargs["meta"] = meta
+        token, ref = self._token_and_ref()
+        try:
+            return self._request_with_rate_retry(path, body, token, **kwargs)
+        except NHPlugTokenRejectedError as rejected:
+            auth = getattr(self, "_auth", None)
+            if auth is None or ref is None:
+                self._fail_auth_lifecycle("토큰 거부 — 복구할 캐시 세대 없음", ref)
+                raise NHPlugAuthLifecycleError(
+                    f"{rejected} — 복구 가능한 토큰 세대가 없어 인증 lifecycle 을 닫습니다."
+                ) from None
+            print(f"[NHPLUG 인증] {rejected.code} 토큰 거부 — 조회 전용 복구 1회 시도")
+        new_ref = auth.recover(ref)
+        if meta is not None:
+            meta.clear()
+        try:
+            return self._request_with_rate_retry(path, body, new_ref.token, **kwargs)
+        except NHPlugTokenRejectedError as rejected_again:
+            auth.fail("복구 토큰으로 재조회했지만 다시 토큰 거부", new_ref)
+            raise NHPlugAuthLifecycleError(
+                f"{rejected_again} — 복구 토큰도 거부되어 인증 lifecycle 을 닫습니다 "
+                "(추가 발급·재시도 없음)."
+            ) from None
 
     def _get_account_no(self) -> str:
         """
@@ -469,11 +569,10 @@ class NHPlugBroker(Broker):
     def _fetch_account_rows(self) -> list | None:
         """공식 계좌 목록(/n2/acctinfo)을 조회해 dict 행 목록으로 돌려줍니다.
 
-        토큰은 기존 경로(`_get_token`, 캐시 포함)를 그대로 재사용합니다.
+        토큰은 기존 경로(`_get_token`, 캐시 포함)를 그대로 재사용합니다 (조회 전용 복구 대상).
         Output_0 은 객체/배열 어느 쪽도 허용합니다(공식 응답은 배열).
         """
-        token = self._get_token()
-        data = self._request_with_rate_retry("/n2/acctinfo", {"Input_0": {}}, token)
+        data = self._read_query(_ACCOUNT_INFO_PATH, {"Input_0": {}})
         output = self._extract_output(data, "Output_0")
         if isinstance(output, dict):
             return [output] if output else []
@@ -775,11 +874,15 @@ class NHPlugBroker(Broker):
                             data = None
                             code = ""
                             message = ""
+                        # 원문 body/URL/헤더 대신 상태·오류코드·정제된 메시지만 보존합니다.
+                        source, detail_code, fields = _http_error_allowlist(data)
+                        # 토큰 거부는 rate-limit 재전송보다 먼저 판정합니다 (주문 재전송 방지).
+                        _raise_if_token_rejected(
+                            detail_code, getattr(resp, "status_code", None), source
+                        )
                         if self._is_rate_limit_error(code, message):
                             time.sleep(self._rate_limit_wait)
                             continue
-                        # 원문 body/URL/헤더 대신 상태·오류코드·정제된 메시지만 보존합니다.
-                        source, detail_code, fields = _http_error_allowlist(data)
                         _raise_account_fault(
                             detail_code,
                             getattr(resp, "status_code", None),
@@ -818,6 +921,9 @@ class NHPlugBroker(Broker):
                         meta["continue_code"] = cont_code
                     if msg_code and msg_code != "00000" and "완료" not in usr_msg and msg_code != cont_code:
                         dvlp_msg = str(message_block.get("dvlp_msg", ""))
+                        _raise_if_token_rejected(
+                            msg_code, getattr(resp, "status_code", None), "message"
+                        )
                         if self._is_rate_limit_error(msg_code, usr_msg):
                             print("⏳ NHPLUG rate-limit 감지, 재시도...")
                             time.sleep(self._rate_limit_wait)
@@ -845,6 +951,9 @@ class NHPlugBroker(Broker):
                     rsp_cd = str(data.get("rsp_cd", "") or "")
                     rsp_msg = str(data.get("rsp_msg", "알 수 없는 오류"))
                     if rsp_cd and rsp_cd not in _SUCCESS_RSP_CODES and "완료" not in rsp_msg and rsp_cd != cont_code:
+                        _raise_if_token_rejected(
+                            rsp_cd, getattr(resp, "status_code", None), "rsp_cd"
+                        )
                         if self._is_rate_limit_error(rsp_cd, rsp_msg):
                             print("⏳ NHPLUG rate-limit 감지, 재시도...")
                             time.sleep(self._rate_limit_wait)
@@ -1055,15 +1164,13 @@ class NHPlugBroker(Broker):
         ⚠️ 시세 API는 모의투자 서버(moapi)가 지원하지 않으므로(IGW40019)
         항상 운영 도메인(self._live_domain)으로 라우팅합니다.
         """
-        token = self._get_token()
-
         body = self._build_body(TR_ID_PRICE, symbol, {
             "iem_cd": symbol.upper(),
         })
 
         try:
-            data = self._request_with_rate_retry(
-                "/gbstock/quote/v1/current", body, token,
+            data = self._read_query(
+                "/gbstock/quote/v1/current", body,
                 domain=self._live_domain,
             )
             output = self._extract_output(data, "Output_0") or {}
@@ -1085,15 +1192,13 @@ class NHPlugBroker(Broker):
         ⚠️ 시세 API는 모의투자 서버(moapi)가 지원하지 않으므로(IGW40019)
         항상 운영 도메인(self._live_domain)으로 라우팅합니다.
         """
-        token = self._get_token()
-
         body = self._build_body(TR_ID_PRICE, symbol, {
             "iem_cd": symbol.upper(),
         })
 
         try:
-            data = self._request_with_rate_retry(
-                "/gbstock/quote/v1/current", body, token,
+            data = self._read_query(
+                "/gbstock/quote/v1/current", body,
                 domain=self._live_domain,
             )
             output = self._extract_output(data, "Output_0") or {}
@@ -1115,7 +1220,6 @@ class NHPlugBroker(Broker):
              cns_bse_bnc_qty, fc_phs_uit_pr 등)
         해당 종목의 잔고가 없으면 None을 반환합니다.
         """
-        token = self._get_token()
         api_exch, currency = convert_exchange_code(exchange)
 
         body = self._build_body(TR_ID_BALANCE, symbol, self._input_block(
@@ -1126,8 +1230,8 @@ class NHPlugBroker(Broker):
 
         try:
             meta: dict = {}
-            data = self._request_with_rate_retry(
-                "/gbstock/inquiry/v1/balance", body, token, meta=meta
+            data = self._read_query(
+                "/gbstock/inquiry/v1/balance", body, meta=meta
             )
             # cts_flag=N(실측) 명시만 종료입니다. 계속 응답코드·누락·빈 값·미확정 값은 확인 불가.
             if meta.get("continue_code"):
@@ -1166,7 +1270,6 @@ class NHPlugBroker(Broker):
                  ahi_nmn_pr_tp_cd("00")
         응답 Output_0: orr_pbl_amt(주문가능금액)
         """
-        token = self._get_token()
         api_exch, currency = convert_exchange_code(exchange)
 
         body = self._build_body(TR_ID_BUYABLE_AMOUNT, symbol, self._input_block(
@@ -1179,8 +1282,8 @@ class NHPlugBroker(Broker):
         ))
 
         try:
-            data = self._request_with_rate_retry(
-                "/gbstock/inquiry/v1/buyableAmount", body, token
+            data = self._read_query(
+                "/gbstock/inquiry/v1/buyableAmount", body
             )
             output = self._extract_output(data, "Output_0") or {}
             if not output:
@@ -1221,11 +1324,11 @@ class NHPlugBroker(Broker):
     # 취소·거부 주문(0체결 종결 주문)이 어느 분할에도 들지 않아 조용히 빠집니다 (Codex P1).
     _EXHAUSTIVE_PARTITIONS = (("2", "0", "매수"), ("1", "0", "매도"))
 
-    def _probe_page1(self, symbol, dt, token, overrides) -> dict:
+    def _probe_page1(self, symbol, dt, overrides) -> dict:
         """연속조회를 따라가지 않고 **첫 페이지만** 조회합니다 (관측: 연속조회는 비어 오거나 키가 반복되어 신뢰할 수 없음)."""
         body = self._build_body(TR_ID_UNEXECUTED, symbol, self._history_input(symbol, dt, **overrides))
         meta: dict = {}
-        data = self._request_with_rate_retry("/gbstock/inquiry/v1/unexecuted", body, token, meta=meta)
+        data = self._read_query("/gbstock/inquiry/v1/unexecuted", body, meta=meta)
         rows = self._extract_output(data, "Output_0") or []
         if isinstance(rows, dict):
             rows = [rows]
@@ -1283,10 +1386,13 @@ class NHPlugBroker(Broker):
             return f"한 응답이 {self._PAGE_CAP}건을 넘음 — 상한 가정이 깨짐"
         return ""
 
-    def _page1_or_fail(self, symbol, dt, token, overrides) -> dict:
+    def _page1_or_fail(self, symbol, dt, overrides) -> dict:
         try:
-            return self._probe_page1(symbol, dt, token, overrides)
+            return self._probe_page1(symbol, dt, overrides)
         except NHPlugPagingError:
+            raise
+        except AuthError:
+            # 인증 lifecycle 실패는 이력 완전성 오류로 감싸지 않고 그대로 올립니다.
             raise
         except AccountFaultError:
             # 계좌 오류는 이력 완전성 오류(NHPlugPagingError)로 감싸지 않습니다.
@@ -1294,10 +1400,10 @@ class NHPlugBroker(Broker):
         except BrokerError as error:
             raise NHPlugPagingError(f"{symbol} {dt} 주문이력 조회 오류: {error} — 일부 이력만으로 진행하지 않습니다") from error
 
-    def _collect_day_rows(self, symbol: str, dt: str, token: str) -> list:
+    def _collect_day_rows(self, symbol: str, dt: str) -> list:
         """하루치(orr_dt) 주문체결내역을 **완전성을 확인하며** 모아 실제 이력 행 목록으로 돌려줍니다 (완전성을 못 증명하면 NHPlugPagingError)."""
         cap = self._PAGE_CAP
-        asc = self._page1_or_fail(symbol, dt, token, {"sot_dit": "0"})
+        asc = self._page1_or_fail(symbol, dt, {"sot_dit": "0"})
         problem = self._validate_single_response(asc)
         if problem:
             raise NHPlugPagingError(f"{symbol} {dt} 이력 응답 모순: {problem} — 일부 이력만으로 진행하지 않습니다")
@@ -1305,7 +1411,7 @@ class NHPlugBroker(Broker):
             return self._merge_rows_by_id([asc["rows"]])     # 상한 미만이고 계속 신호도 없으면 하루치 전체 (이전 동작과 같음)
 
         # 상한(15건)에 닿았거나 계속 신호가 있음 → 내림 첫 페이지와 조합해 전체를 덮는지 증명합니다.
-        desc = self._page1_or_fail(symbol, dt, token, {"sot_dit": "1"})
+        desc = self._page1_or_fail(symbol, dt, {"sot_dit": "1"})
         _union, verdict, complete = self._judge_partition(asc, desc, "0", "0")
         if complete:
             rows = self._merge_rows_by_id([asc["rows"], desc["rows"]])
@@ -1318,8 +1424,8 @@ class NHPlugBroker(Broker):
         responses = []
         for side, fill, name in self._EXHAUSTIVE_PARTITIONS:
             base = {"oss_sby_dit_cd": side, "ost_cns_dit": fill}
-            p_asc = self._page1_or_fail(symbol, dt, token, {**base, "sot_dit": "0"})
-            p_desc = self._page1_or_fail(symbol, dt, token, {**base, "sot_dit": "1"})
+            p_asc = self._page1_or_fail(symbol, dt, {**base, "sot_dit": "0"})
+            p_desc = self._page1_or_fail(symbol, dt, {**base, "sot_dit": "1"})
             _ids, part_verdict, part_complete = self._judge_partition(p_asc, p_desc, side, fill)
             if not part_complete:
                 raise NHPlugPagingError(
@@ -1420,9 +1526,8 @@ class NHPlugBroker(Broker):
             ft_ccld_unpr3, ft_ccld_amt3, nccs_qty, prcs_stat_name,
             tr_mket_name, tr_crcy_cd, odno, ovrs_excg_cd
         """
-        token = self._get_token()
-
         # 날짜 계산 (KST 기준) — GSB10030은 단일일(orr_dt) 조회라 루프
+        # 토큰은 페이지마다 _read_query 가 새로 읽습니다 (복구 뒤 오래된 토큰 재사용 금지).
         now_kst = get_kst_now()
         start_date = now_kst - timedelta(days=days)
         ord_strt_dt = start_date.strftime("%Y%m%d")
@@ -1438,9 +1543,12 @@ class NHPlugBroker(Broker):
             for offset in range(days, -1, -1):
                 dt = (now_kst - timedelta(days=offset)).strftime("%Y%m%d")
                 try:
-                    output = self._collect_day_rows(symbol, dt, token)
+                    output = self._collect_day_rows(symbol, dt)
                 except NHPlugPagingError:
                     # 하루치 이력을 완전하게 모으지 못한 날짜는 일부 데이터로 진행하지 않습니다 (Fail-Closed).
+                    raise
+                except AuthError:
+                    # 인증 lifecycle 실패는 날짜별 이력 오류로 감싸지 않습니다.
                     raise
                 except AccountFaultError:
                     # 계좌 바인딩 오류는 날짜별 이력 오류로 감싸지 않습니다 — 파이프라인이
@@ -1532,8 +1640,6 @@ class NHPlugBroker(Broker):
         ⚠️ 시세 API는 모의투자 서버(moapi)가 지원하지 않으므로(IGW40019)
         항상 운영 도메인(self._live_domain)으로 라우팅합니다.
         """
-        token = self._get_token()
-
         now_kst = get_kst_now()
         end_dt = now_kst.strftime("%Y%m%d")
 
@@ -1549,8 +1655,8 @@ class NHPlugBroker(Broker):
         })
 
         try:
-            data = self._request_with_rate_retry(
-                "/gbstock/quote/v1/period", body, token,
+            data = self._read_query(
+                "/gbstock/quote/v1/period", body,
                 domain=self._live_domain,
             )
             output = self._extract_output(data, "Output_1") or []
@@ -1623,10 +1729,14 @@ class NHPlugBroker(Broker):
         fc_orr_uit_pr는 number(double) — 문자열로 보내면 IGW40011
         "orr_qty 길이나 data type을 확인하세요" 400 에러가 발생합니다.
 
+        ⚠️ 인증 규칙: 주문은 토큰 복구 대상이 아닙니다 (`_read_query` 를 쓰지 않음).
+        IGW40043 을 받아도 1회 전송으로 끝나며 재발급·자동 재전송이 없고, 인증
+        lifecycle 을 닫은 뒤 OrderError(접수 불확실 — fence 유지)로 올립니다.
+
         Returns:
             OrderResult: 주문 성공 시 (주문번호, 시각, 예약여부=False)
         """
-        token = self._get_token()
+        token, token_ref = self._token_and_ref()
 
         # 모의투자 미지원 주문 유형 자동 변환
         if self._mode != "real" and order_type in DEMO_UNSUPPORTED_ORDER_TYPES:
@@ -1691,6 +1801,13 @@ class NHPlugBroker(Broker):
             # 계좌 오류는 재시도 불가한 fail-closed 신호입니다. OrderNotAcceptedError 로
             # 강등하면 fence 가 해제되어 "주문 미접수"로 오인될 수 있으므로 그대로 올립니다.
             raise
+        except NHPlugTokenRejectedError as e:
+            # 주문 경로 토큰 거부: 재발급·재전송 없이 인증 lifecycle 을 닫습니다. 접수 여부를
+            # 단정하지 않고 OrderError(fence 유지)로 올려 VERIFY/정산 대조로 확인합니다.
+            self._fail_auth_lifecycle("주문 경로 토큰 거부 — 재전송·복구 없음", token_ref)
+            raise OrderError(
+                f"주문 실행 실패: {e} — 주문은 토큰 복구·재전송을 하지 않습니다"
+            ) from None
         except NHPlugHTTPError as e:
             # HTTP 오류 응답은 주문 접수 여부가 불확실할 수 있으므로 기존처럼 OrderError(fence 유지)로 래핑합니다.
             raise OrderError(f"주문 실행 실패: {str(e)}") from e

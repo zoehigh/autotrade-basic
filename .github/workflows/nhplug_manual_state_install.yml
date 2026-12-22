@@ -57,14 +57,14 @@ permissions:
 
 # 동시성은 **실행 전체(workflow 수준)** 에 겁니다. job 수준 락은 install 잡이 끝나는 순간 풀려, 새로 저장했지만
 # 아직 confirm 되지 않은 캐시를 향해 거래 워크플로가 시작될 수 있기 때문입니다.
-#  - install: 거래 잡(trade_base.yml 의 trade-<증권사>-<모드>)과 같은 그룹 trade-nhplug-demo → preflight·install·confirm
+#  - install: NHPlug 거래 잡(trade_base.yml — NH 는 Demo/Real 공통 trade-nhplug-auth)과 같은 그룹 → preflight·install·confirm
 #    전체가 거래 실행과 직렬화되고, 설치 실행끼리도 직렬화됩니다.
 #  - generate_only: 캐시·state 를 만들지 않으므로 실행별 고유 그룹을 써서 거래 실행을 막거나 대기 중인
 #    거래 실행을 밀어내지 않습니다.
 # cancel-in-progress: false — 진행 중인 작업은 취소되지 않습니다 (GitHub 는 그룹당 대기 1건만 유지하므로 대기 중
 # 실행이 새 대기 실행으로 교체될 수는 있음 — 운영자는 설치 중 거래 dispatch 를 하지 않는 절차를 따릅니다).
 concurrency:
-  group: ${{ inputs.mode == 'install' && 'trade-nhplug-demo' || format('nhplug-manual-state-generate-{0}', github.run_id) }}
+  group: ${{ inputs.mode == 'install' && 'trade-nhplug-auth' || format('nhplug-manual-state-generate-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:

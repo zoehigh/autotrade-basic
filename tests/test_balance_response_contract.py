@@ -633,7 +633,7 @@ def test_nhplug_history_keeps_continuation_signal_with_duplicate_headers(headers
     c.broker._request_with_rate_retry = req
     c.broker._build_body = lambda *a, **k: {}
     c.broker._history_input = lambda *a, **k: {}
-    assert c.broker._probe_page1("TQQQ", "20261211", "t", {})["signal"] is signal
+    assert c.broker._probe_page1("TQQQ", "20261211", {})["signal"] is signal
 
 
 def test_kiwoom_without_header_channel_is_unconfirmed():

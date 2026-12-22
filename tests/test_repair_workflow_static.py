@@ -95,7 +95,8 @@ def test_거래와_같은_concurrency_그룹():
     jobs = _wf()["jobs"]
     for name in ("preview", "apply"):
         group = jobs[name]["concurrency"]["group"]
-        assert group == "trade-${{ inputs.broker }}-demo"
+        # NHPlug 는 거래(Demo/Real)·설치와 같은 NH 전용 그룹, 그 외 브로커는 기존 trade-<broker>-demo
+        assert group == "${{ inputs.broker == 'nhplug' && 'trade-nhplug-auth' || format('trade-{0}-demo', inputs.broker) }}"
         assert jobs[name]["concurrency"]["cancel-in-progress"] is False
     assert "concurrency" not in jobs["backup"], "백업 잡은 캐시를 읽기만 하므로 거래 그룹에 넣지 않습니다"
 

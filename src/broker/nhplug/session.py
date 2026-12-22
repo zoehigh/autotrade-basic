@@ -6,6 +6,7 @@ NHPLUG API는 OAuth2 Bearer 토큰 + x-client-id/x-client-secret 헤더를 사�
 """
 import certifi
 import requests
+from requests.adapters import HTTPAdapter
 
 
 class NHPlugSession:
@@ -41,6 +42,11 @@ class NHPlugSession:
 
         self._session = requests.Session()
         self._session.verify = certifi.where()
+        # 전송 계층(urllib3) 자동 재시도를 명시적으로 끕니다 — 토큰 발급 POST 와 주문이
+        # 라이브러리 내부에서 몰래 재전송되지 않게 합니다 (재시도는 어댑터가 직접 결정).
+        no_retry = HTTPAdapter(max_retries=0)
+        self._session.mount("https://", no_retry)
+        self._session.mount("http://", no_retry)
 
     @property
     def timeout(self) -> tuple[float, float]:
@@ -99,7 +105,7 @@ class NHPlugSession:
         """
         토큰 발급 등 외부 URL용 POST 래퍼.
 
-        auth.py에서 form-data 토큰 발급 시 사용합니다.
+        auth.py에서 form-data 토큰 발급 시 사용합니다. 재시도 없이 한 번만 보냅니다.
         """
         kwargs.setdefault("timeout", self._timeout)
         return self._session.post(url, **kwargs)

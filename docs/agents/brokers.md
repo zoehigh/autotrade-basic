@@ -90,6 +90,44 @@ uv run pytest tests/test_broker_preflight.py -v
 
 **MERITZ 10/12 신청 게이트 (2026-10-02 기준)**: 메리츠 오픈API는 모바일앱 신청이 차단되고 포털도 미개방 상태라 **실검증 보류**. 유동IP 사용 가능 확인됨 (고정IP 불필요, ubuntu-latest 그대로 사용). MAC 사전등록도 별도 절차 없음 (요청 헤더에 12자리 HEX를 넣어 전송하면 됨). 자격증명 발급 전까지 preflight 주문 단계는 `--live-order-probe`로만 실행하고, 기본 실행은 read-only 조회(1~6단계) + skip 출력으로 통과 처리합니다. 신청 개방 확인 후 preflight 1회 통과 + 실전 소액 LIVE 1세션 검증 순서로 진행.
 
+## NHPLUG 인증 복구 (IGW40043) · 발급 예산 · concurrency
+
+코드: `src/broker/nhplug/auth.py`(`NHPlugTokenLifecycle`), `src/broker/nhplug/adapter.py`(`_read_query`, `_READ_QUERY_PATHS`).
+테스트: `tests/test_nhplug_auth_recovery.py`(가짜 전송), `tests/test_nhplug_auth_concurrency_workflow.py`(YAML 정적 검사).
+
+- **lifecycle = `NHPlugBroker` 인스턴스 하나.** 토큰 발급 POST 는 lifecycle 전체에서 **최대 2회**(최초 1 + 복구 1).
+  실패·타임아웃·연결 오류도 1회로 셉니다(서버가 받았을 수 있음 — 전송 **전에** 차감). 발급 POST 는 재시도하지
+  않고(`allow_redirects=False`, `HTTPAdapter(max_retries=0)`), 최초 발급 이후 캐시가 만료/무효화돼도 자동 재발급하지 않습니다.
+- **복구 대상은 IGW40043 뿐**(HTTP 오류 / 200 `message.msg_code` / 200 `rsp_cd` 어느 봉투든). 다른 401·403·4xx 는 기존 오류 처리 그대로.
+- **조회 allowlist(`_READ_QUERY_PATHS`)** — 어댑터의 실제 호출 경로만: `/n2/acctinfo`(Demo 계좌 사전검증),
+  `/gbstock/quote/v1/current`(GSS10030), `/gbstock/quote/v1/period`(GSC10060), `/gbstock/inquiry/v1/balance`(GSB10010),
+  `/gbstock/inquiry/v1/buyableAmount`(GSB10020), `/gbstock/inquiry/v1/unexecuted`(GSB10030).
+  이 경로에서 IGW40043 → 복구 발급 1회(예산 안에서) → **같은 조회 1회만 재전송**. 복구 발급 실패나 재조회의 재거부는
+  즉시 lifecycle 실패.
+- **주문(`/gbstock/order/v1/buy|sell`)은 복구 대상 아님** — IGW40043 이어도 1회 전송으로 끝나고 재발급·재전송 없이
+  lifecycle 을 닫은 뒤 `OrderError`(접수 불확실, fence 유지)로 올립니다. NHPLUG 어댑터에는 정정·취소 API 호출이 없습니다.
+  기존 주문 경로의 HTTP 429/rate-limit 문구 재시도 루프는 이번 변경 범위 밖이며 그대로입니다(토큰 거부는 그 판정보다 먼저 처리되어 재전송되지 않음).
+- **sticky fail-closed**: lifecycle 이 한 번 실패하면 같은 인스턴스의 다음 종목/페이지/호출은 캐시 토큰을 재사용하지도,
+  새로 발급하지도 않고 `NHPlugAuthLifecycleError` 로 즉시 실패합니다. 같은 프로세스에서 같은 identity 로 새 인스턴스를 만들어도
+  발급하지 않습니다(자동 새 lifecycle 금지). 새 lifecycle 은 새 실행(dispatch)으로만 시작합니다.
+- **캐시**: 메모리 전용, key = (`nhplug`, 인증 endpoint, APP KEY/SECRET 의 HMAC 지문 — 프로세스 무작위 키). 다른 자격증명/도메인과
+  토큰을 공유하지 않습니다. Demo 도 운영 도메인에서 발급하므로 Demo/Real 은 **자격증명이 같을 때만** 같은 identity 입니다.
+  무효화는 identity + 거부된 토큰 세대(generation)·토큰이 현재 캐시와 같을 때만(늦은 거부가 새 토큰을 지우지 못함).
+  원문 키·시크릿·토큰은 로그·예외·캐시 키·디스크에 남기지 않습니다(발급 오류 응답이 원문 키를 되돌려도 지움).
+- **lock 은 프로세스 내부 전용**(`threading.Lock`, 발급 POST 동안 보유). 프로세스/러너 사이 직렬화는 아래 Actions
+  concurrency 가 담당합니다. 시간 기반 cooldown 은 두지 않습니다(NH 공식 수치 미확인, 승인 정책 = 없음).
+- **GitHub Actions concurrency**: NH 를 쓰는 거래(Demo·Real, `trade_base.yml`)와 NH state 캐시를 바꾸는 설치(`nhplug_manual_state_install.yml`
+  `mode=install`)·복구(`repair_reverse_ledger_rewind.yml` broker=nhplug) 는 모두 `trade-nhplug-auth` 한 그룹입니다
+  (Demo/Real Environment 의 자격증명 동일 여부를 확인할 수 없어 하나로 묶음 — 비밀값은 조회하지 않음). 다른 브로커 그룹은
+  그대로 `trade-<broker>-<mode>`(복구는 `trade-<broker>-demo`), `generate_only` 는 실행별 고유 그룹, `cancel-in-progress: false`, `queue:` 없음.
+  `backup_state.yml` 은 NH 인증·캐시 저장이 없어 변경하지 않았습니다.
+  - GitHub 동작: 그룹당 **실행 1 + 대기 1**. 새 실행이 들어오면 기존 **대기** 실행은 교체(취소)될 수 있어 건너뛰어질 수 있습니다
+    (진행 중 실행은 취소되지 않음). NH Demo/Real 이 한 그룹이므로 Demo 슬롯 dispatch 가 대기 중인 Real 실행을 밀어낼 수 있습니다 —
+    두 슬롯 시간을 겹치지 않게 dispatch 하세요.
+  - 테스트는 **정적 YAML 검사**만 합니다. 실제 hosted 러너의 대기/교체 동작은 workflow 를 실행해야 확인되며 이번 범위에서 실행하지 않았습니다.
+  - concurrency 는 **같은 저장소 안에서만** 유효합니다. 다른 저장소/프로젝트·VPS(`ops/vps/launcher.py` 계좌 flock)·로컬 실행과는 직렬화되지 않습니다.
+  - LIFECYCLE job 은 단계(SETTLE/PREVIEW/APPROVE/EXECUTE/VERIFY)를 **별도 프로세스**로 실행하므로 각 단계가 별도 lifecycle(각 최대 2 POST)입니다.
+
 ## 브로커·주문이력 관련 NOTES 항목 (원문: NOTES)
 
 - **KIWOOM/LS/TOSS/MERITZ**: `BROKER_CONFIG`에 `account_no` 불필요 (AppKey/Secret만으로 API 호출 가능), **KIS/NHPLUG는 계좌번호 필수** (`KIS_ACCOUNT_NO` / `NHPLUG_ACCT_NO` 없으면 호출 금지)

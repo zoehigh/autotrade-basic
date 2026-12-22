@@ -1776,7 +1776,7 @@ class TestNHPlugBrokerContract(BrokerContractTest):
         NHPlugBroker가 의존하는 모듈들을 patch합니다.
 
         - NHPlugSession → mock 인스턴스 반환
-        - get_access_token → 가짜 토큰 반환
+        - auth._post_token_once → 가짜 토큰 반환 (lifecycle 예산 로직은 그대로 통과)
         - is_us_trading_day → True
         - get_kst_now → 고정 시각
         - config.BROKER_CONFIG, config.BROKER_MODE, config.HTTP_TIMEOUT → 가짜 값
@@ -1786,7 +1786,7 @@ class TestNHPlugBrokerContract(BrokerContractTest):
         target = "broker.nhplug.adapter"
         patches = [
             patch(f"{target}.NHPlugSession"),
-            patch(f"{target}.get_access_token", return_value="mock_token"),
+            patch("broker.nhplug.auth._post_token_once", return_value=("mock_token", 86400)),
             patch(f"{target}.is_us_trading_day", return_value=True),
             patch(f"{target}.get_kst_now", return_value=fixed_kst),
             patch("config.BROKER_CONFIG", {
@@ -2287,9 +2287,9 @@ class TestNHPlugBrokerContract(BrokerContractTest):
         """데모 모드에서도 토큰 발급은 운영 도메인으로 요청되어야 합니다."""
         captured = {}
 
-        def _fake_get_access_token(domain, app_key, app_secret, timeout, session):
-            captured["domain"] = domain
-            return "mock_token"
+        def _fake_post_token_once(endpoint, app_key, app_secret, timeout, session):
+            captured["endpoint"] = endpoint
+            return "mock_token", 86400
 
         from broker.nhplug.adapter import NHPlugBroker
         with patch("config.BROKER_MODE", "demo"), patch("config.BROKER_CONFIG", {
@@ -2300,23 +2300,19 @@ class TestNHPlugBrokerContract(BrokerContractTest):
             "domain": "https://moapi.nhplug.com:8443",
             "live_domain": "https://api.nhplug.com:8443",
         }), patch(
-            "broker.nhplug.adapter.get_access_token",
-            side_effect=_fake_get_access_token,
+            "broker.nhplug.auth._post_token_once",
+            side_effect=_fake_post_token_once,
         ):
             broker = NHPlugBroker()
             broker._rate_limit_wait = 0
             broker.get_stock_price("TQQQ", "NAS")
 
         # 모의투자 도메인(moapi)이 아닌 운영 도메인으로 토큰을 요청해야 합니다.
-        assert captured["domain"] == "https://api.nhplug.com:8443"
+        assert captured["endpoint"] == "https://api.nhplug.com:8443/oauth2/token"
 
     def test_get_access_token_uses_live_domain_url(self):
-        """get_access_token은 모의 도메인을 전달받아도 운영 도메인 URL로 토큰을 요청해야 합니다."""
+        """토큰 lifecycle 은 모의 도메인을 전달받아도 운영 도메인 URL로 토큰을 요청해야 합니다."""
         from broker.nhplug import auth as nhplug_auth
-
-        # 전역 토큰 캐시 초기화 (이전 테스트의 캐시 영향 방지)
-        nhplug_auth._cached_token = None
-        nhplug_auth._token_expires_at = 0.0
 
         captured = {}
 
@@ -2335,13 +2331,13 @@ class TestNHPlugBrokerContract(BrokerContractTest):
         mock_session = MagicMock()
         mock_session.post.side_effect = _fake_post
 
-        token = nhplug_auth.get_access_token(
+        token = nhplug_auth.NHPlugTokenLifecycle(
             domain="https://moapi.nhplug.com:8443",
             app_key="test",
             app_secret="test",
             timeout=(10, 30),
             session=mock_session,
-        )
+        ).current().token
 
         assert token == "mock_token"
         # 모의투자 도메인을 전달해도 운영 도메인 URL로 발급 요청이 가야 합니다.
