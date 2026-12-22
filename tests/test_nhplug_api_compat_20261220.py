@@ -447,3 +447,49 @@ def test_other_nhplug_calls_keep_default_json_decoding():
     assert broker.get_purchase_amount("TQQQ", "NAS").orderable_cash == 5000.123456
     assert broker.get_stock_price("TQQQ", "NAS").last == 51.5
     assert resp.json_kwargs == [{}, {}]
+
+
+# ── 끝단(end-to-end) 원문 경로: 실제 requests.Response 의 json() 으로 fixture 원문 바이트를 디코드 (네트워크 없음) ──────
+
+def _real_response(raw: bytes, headers=None):
+    """실제 requests.Response 객체에 fixture 원문 바이트를 담습니다 — 손으로 만든 float 가 끼어들 틈이 없습니다."""
+    import requests
+    resp = requests.Response()
+    resp.status_code = 200
+    resp._content = raw
+    resp.encoding = "utf-8"
+    resp.headers.update(headers or {})
+    return resp
+
+
+def test_e2e_real_response_history_numeric_fixture(monkeypatch):
+    raw = _raw_body("synthetic_numeric_gsb10030_body.json").encode("utf-8")
+    monkeypatch.setattr(adapter_mod, "get_kst_now", lambda: datetime(2026, 12, 21, 10, 0, tzinfo=ZoneInfo("Asia/Seoul")))
+    session = _OneResponseSession(_real_response(raw))
+    (row,) = _broker(session).get_order_history("TQQQ", "NAS", days=0)
+    assert session.calls == 1
+    assert row["ft_ccld_unpr3"] == "123456789012345.123457"
+    assert Decimal(row["ft_ccld_amt3"]) == Decimal("370370367037035.370371")
+    assert (row["ft_ord_qty"], row["ft_ccld_qty"], row["nccs_qty"]) == ("3", "3", "0")
+
+
+def test_e2e_real_response_balance_numeric_fixture():
+    raw = _raw_body("synthetic_numeric_gsb10010_body.json").encode("utf-8")
+    bal = _broker(_OneResponseSession(_real_response(raw, {"cts_flag": "N"}))).get_balance("TQQQ", "NAS")
+    assert bal.quantity == 12 and isinstance(bal.quantity, int)
+    assert bal.avg_price == float(Decimal("51.234567890123456789"))
+
+
+@pytest.mark.parametrize("token", ["12.5", "-12.0", "NaN"])
+def test_e2e_real_response_balance_numeric_rejects(token):
+    raw = ('{"Output_1": [{"iem_cd": "TQQQ", "cns_bse_bnc_qty": ' + token + ', "fc_phs_uit_pr": 50.5}]}').encode()
+    with pytest.raises(BalanceResponseError):
+        _broker(_OneResponseSession(_real_response(raw, {"cts_flag": "N"}))).get_balance("TQQQ", "NAS")
+
+
+def test_e2e_real_response_history_fractional_numeric_fails_closed(monkeypatch):
+    raw = ('{"Output_0": [{"orr_no": "1", "orr_dt": "20261221", "iem_cd": "TQQQ", "sby_dit_nm": "매수", '
+           '"orr_qty": 3.0, "cns_qty": 2.5, "cns_pr": 50.25, "ny_cns_orr_qty": 0.5}]}').encode("utf-8")
+    monkeypatch.setattr(adapter_mod, "get_kst_now", lambda: datetime(2026, 12, 21, 10, 0, tzinfo=ZoneInfo("Asia/Seoul")))
+    with pytest.raises(NHPlugPagingError, match="소수 수량"):
+        _broker(_OneResponseSession(_real_response(raw))).get_order_history("TQQQ", "NAS", days=0)
