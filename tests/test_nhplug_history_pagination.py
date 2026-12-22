@@ -24,7 +24,8 @@ class _Resp:
     def raise_for_status(self):
         pass
 
-    def json(self):
+    def json(self, **kwargs):
+        # 실제 requests.Response.json(**kwargs) 처럼 parse_float 등을 받습니다 (데이터는 문자열 숫자라 결과 동일).
         return self._data
 
 

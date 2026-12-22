@@ -34,14 +34,32 @@ def _load(name):
 
 
 class _Resp:
-    def __init__(self, data, headers=None):
+    """body_text 를 주면 실제 requests.Response.json(**kwargs) 처럼 원문을 json.loads(**kwargs) 로 디코드합니다."""
+
+    def __init__(self, data=None, headers=None, body_text=None):
         self._data, self.headers, self.status_code, self.text = data, headers or {}, 200, ""
+        self._body_text = body_text
+        self.json_kwargs = []
 
     def raise_for_status(self):
         pass
 
-    def json(self):
+    def json(self, **kwargs):
+        self.json_kwargs.append(kwargs)
+        if self._body_text is not None:
+            return json.loads(self._body_text, **kwargs)
         return self._data
+
+
+class _OneResponseSession:
+    """모든 요청에 같은 응답을 돌려주는 세션 (합성)."""
+
+    def __init__(self, resp):
+        self.resp, self.calls = resp, 0
+
+    def request(self, method, path, token, json_body=None, extra_headers=None, domain=None):
+        self.calls += 1
+        return self.resp
 
 
 class _Server:
@@ -282,9 +300,10 @@ def test_balance_exact_integral_quantities_accepted(qty):
     assert _balance_broker(payload).get_balance("TQQQ", "NAS").quantity == 12
 
 
-@pytest.mark.parametrize("qty", ["12.5", "12.000001", "-12", "abc", "", "1e1", 12.0, None])
+@pytest.mark.parametrize("qty", ["12.5", "12.000001", "-12", "abc", "", "1e1", None,
+                                 Decimal("12.5"), Decimal("-12"), Decimal("NaN"), Decimal("Infinity"), 12.5])
 def test_balance_fractional_malformed_negative_missing_rejected(qty):
-    """반올림·절삭 없이 거부합니다. JSON 숫자 12.0 은 공용 파서가 형식 오류로 거부합니다(실측 표기 UNKNOWN, 범위 밖)."""
+    """반올림·절삭 없이 거부합니다 (텍스트·Decimal·float 모두)."""
     row = {"iem_cd": "TQQQ", "fc_phs_uit_pr": "50.0"}
     if qty is not None:
         row["cns_bse_bnc_qty"] = qty
@@ -331,3 +350,100 @@ def test_orderable_cash_missing_output_still_raises():
 def test_orderable_cash_missing_or_malformed_amount_keeps_existing_zero(payload):
     """현행 동작 고정: 금액 누락·형식 오류는 0.0 (매수 불가 쪽). 동작 변경은 이 PR 범위 밖."""
     assert _purchase_broker(payload, []).get_purchase_amount("TQQQ", "NAS").orderable_cash == 0.0
+
+
+# ── JSON 숫자 토큰 정밀도 (synthetic — NH 가 숫자 토큰을 보낸다는 관측 없음) ─────────────────────────
+
+def _raw_body(name):
+    text = (_FIXTURES / name).read_text(encoding="utf-8")
+    meta = json.loads(text)["_provenance"]
+    assert meta["actual_nh_response"] is False and meta["observed_nh_serialization"] is False
+    return text
+
+
+def _history_from_body(text, monkeypatch):
+    monkeypatch.setattr(adapter_mod, "get_kst_now", lambda: datetime(2026, 12, 21, 10, 0, tzinfo=ZoneInfo("Asia/Seoul")))
+    resp = _Resp(body_text=text)
+    history = _broker(_OneResponseSession(resp)).get_order_history("TQQQ", "NAS", days=0)
+    return history, resp
+
+
+def test_numeric_history_price_keeps_all_digits_and_exact_amount(monkeypatch):
+    text = _raw_body("synthetic_numeric_gsb10030_body.json")
+    # float 디코드였다면 cns_pr 21자리 중 일부가 사라집니다 (이 테스트가 막는 손실)
+    assert Decimal(repr(json.loads(text)["Output_0"][0]["cns_pr"])) != Decimal("123456789012345.123457")
+    history, resp = _history_from_body(text, monkeypatch)
+    assert resp.json_kwargs == [{"parse_float": Decimal}]                       # GSB10030 은 Decimal 디코드
+    (row,) = history
+    assert row["ft_ccld_unpr3"] == "123456789012345.123457"
+    assert Decimal(row["ft_ccld_amt3"]) == Decimal("370370367037035.370371")
+    assert (row["ft_ord_qty"], row["ft_ccld_qty"], row["nccs_qty"]) == ("3", "3", "0")
+    assert (row["odno"], row["sll_buy_dvsn_cd_name"], row["prcs_stat_name"]) == ("0000072001", "매수", "체결")
+
+
+@pytest.mark.parametrize("field,token", [
+    ("cns_qty", "2.5"), ("orr_qty", "3.000001"), ("ny_cns_orr_qty", "-1.0"),
+    ("cns_pr", "-50.25"), ("cns_pr", "NaN"), ("cns_qty", "Infinity"), ("cns_pr", "true"),
+])
+def test_numeric_history_fraction_negative_nonfinite_fail_closed(monkeypatch, field, token):
+    row = ('{"orr_no": "1", "orr_dt": "20261221", "iem_cd": "TQQQ", "sby_dit_nm": "매수", "orr_qty": 3.0, '
+           '"cns_qty": 3.0, "cns_pr": 50.25, "ny_cns_orr_qty": 0.0}')
+    row = json.dumps({**json.loads(row), field: "__T__"}).replace('"__T__"', token)
+    with pytest.raises(NHPlugPagingError):
+        _history_from_body('{"Output_0": [' + row + ']}', monkeypatch)
+
+
+def test_decimal_values_in_history_parser():
+    broker = _broker()
+    raw = {**_post_row(1), "orr_qty": Decimal("2.000000"), "cns_qty": Decimal("2.000000"),
+           "ny_cns_orr_qty": Decimal("0E-6"), "cns_pr": Decimal("52.123456789012345678")}
+    norm = broker._normalize_unexecuted_item(raw)
+    assert (norm["ft_ord_qty"], norm["ft_ccld_qty"], norm["nccs_qty"]) == ("2", "2", "0")
+    assert norm["ft_ccld_unpr3"] == "52.123456789012345678"
+    assert Decimal(norm["ft_ccld_amt3"]) == Decimal("104.246913578024691356")
+    for bad in (Decimal("2.5"), Decimal("-0"), Decimal("NaN"), Decimal("-Infinity")):
+        with pytest.raises(NHPlugPagingError):
+            broker._normalize_unexecuted_item({**raw, "cns_qty": bad})
+
+
+def _balance_from_body(text):
+    resp = _Resp(body_text=text, headers={"cts_flag": "N"})
+    broker = _broker(_OneResponseSession(resp))
+    return broker.get_balance("TQQQ", "NAS"), resp
+
+
+def test_numeric_balance_exact_integral_quantity_accepted():
+    bal, resp = _balance_from_body(_raw_body("synthetic_numeric_gsb10010_body.json"))
+    assert resp.json_kwargs == [{"parse_float": Decimal}]                       # GSB10010 은 Decimal 디코드
+    assert bal.quantity == 12 and isinstance(bal.quantity, int)
+    assert bal.avg_price == float(Decimal("51.234567890123456789"))
+
+
+@pytest.mark.parametrize("token", ["12.5", "12.000001", "-12.0", "-12", "NaN", "Infinity", "true", "null"])
+def test_numeric_balance_fraction_negative_nonfinite_rejected(token):
+    body = '{"Output_1": [{"iem_cd": "TQQQ", "cns_bse_bnc_qty": ' + token + ', "fc_phs_uit_pr": 50.5}]}'
+    with pytest.raises(BalanceResponseError):
+        _balance_from_body(body)
+
+
+@pytest.mark.parametrize("token", ["-50.5", "0.0", "NaN"])
+def test_numeric_balance_bad_average_price_rejected(token):
+    body = '{"Output_1": [{"iem_cd": "TQQQ", "cns_bse_bnc_qty": 12.0, "fc_phs_uit_pr": ' + token + '}]}'
+    with pytest.raises(BalanceResponseError):
+        _balance_from_body(body)
+
+
+def test_balance_text_values_are_not_rewritten():
+    """문자열 값은 NHPLUG 변환을 거치지 않고 공용 파서가 그대로 판정합니다."""
+    row = {"iem_cd": "TQQQ", "cns_bse_bnc_qty": "12.000000", "fc_phs_uit_pr": "50.5", "other": Decimal("1.5")}
+    assert adapter_mod._balance_row_numbers_as_text(row) == row
+
+
+def test_other_nhplug_calls_keep_default_json_decoding():
+    """Decimal 디코드는 잔고·주문체결내역만 — 매수가능금액·현재가 응답 해석은 그대로입니다."""
+    resp = _Resp(body_text='{"Output_0": {"orr_pbl_amt": 5000.123456, "trdprc": 51.5, "open_prc": 50.5}}')
+    broker = _broker(_OneResponseSession(resp))
+    broker._live_domain = "https://example.invalid"
+    assert broker.get_purchase_amount("TQQQ", "NAS").orderable_cash == 5000.123456
+    assert broker.get_stock_price("TQQQ", "NAS").last == 51.5
+    assert resp.json_kwargs == [{}, {}]

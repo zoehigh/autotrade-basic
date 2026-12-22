@@ -391,8 +391,13 @@ _HISTORY_NUMBER_RE = re.compile(r"\+?[0-9]+(\.[0-9]+)?", re.ASCII)
 
 def _history_decimal(value, field: str) -> Decimal:
     """GSB10030 수량·가격 값을 Decimal 로 엄격 파싱합니다 (형식 오류는 NHPlugPagingError — 정산 보류)."""
-    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
         raise NHPlugPagingError(f"주문이력 {field} 형식 오류 — 일부 이력만으로 진행하지 않습니다")
+    if isinstance(value, Decimal):
+        # decimal_numbers 로 읽은 JSON 숫자 — 원래 자릿수를 그대로 씁니다.
+        if not value.is_finite() or value.is_signed():
+            raise NHPlugPagingError(f"주문이력 {field} 값이 음수이거나 유한하지 않습니다 — 일부 이력만으로 진행하지 않습니다")
+        return value
     if isinstance(value, float):
         if not math.isfinite(value) or value < 0:
             raise NHPlugPagingError(f"주문이력 {field} 값이 음수이거나 유한하지 않습니다 — 일부 이력만으로 진행하지 않습니다")
@@ -426,6 +431,25 @@ def _history_price_text(value, field: str):
         return value
     _history_decimal(value, field)
     return value
+
+
+def _balance_row_numbers_as_text(row: dict) -> dict:
+    """GSB10010 잔고 행의 JSON 숫자(Decimal) 를 공용 엄격 파서가 받는 텍스트로 바꿉니다 (NHPLUG 전용).
+
+    12/20 이후 cns_bse_bnc_qty 는 double(21,6) 이라 JSON 숫자 `12.0` 으로 올 수 있습니다.
+    - 수량: 유한·0 이상·정확히 정수인 Decimal 만 `"12"` 로 바꿉니다. 소수·음수·비유한 값은 그대로 두어
+      공용 파서(strict_quantity)가 거부합니다 (반올림·절삭 없음).
+    - 평단: 유한한 Decimal 은 원래 표기(`str`) 그대로 텍스트로 넘깁니다 — 음수·비표준 표기 판정은 공용 파서 몫입니다.
+    문자열·정수·그 밖의 값은 건드리지 않습니다.
+    """
+    out = dict(row)
+    qty = out.get("cns_bse_bnc_qty")
+    if isinstance(qty, Decimal) and qty.is_finite() and not qty.is_signed() and qty == qty.to_integral_value():
+        out["cns_bse_bnc_qty"] = str(int(qty))
+    price = out.get("fc_phs_uit_pr")
+    if isinstance(price, Decimal) and price.is_finite():
+        out["fc_phs_uit_pr"] = str(price)
+    return out
 
 
 class NHPlugBroker(Broker):
@@ -749,6 +773,7 @@ class NHPlugBroker(Broker):
         retry_network: bool = True,
         domain: str | None = None,
         meta: dict | None = None,
+        decimal_numbers: bool = False,
     ) -> dict:
         """
         NHPLUG API 요청 래퍼 — rate-limit/타임아웃 재시도 포함.
@@ -756,6 +781,9 @@ class NHPlugBroker(Broker):
         주문이력 조회만 `meta`(출력용 dict)를 넘깁니다. meta 를 넘기면 응답 헤더(`meta["headers"]`, 소문자 키)와
         "다음 페이지 있음" 응답코드(`meta["continue_code"]`, XA109 등)를 돌려받고, 그 코드는 오류로 처리하지 않습니다.
         meta 를 넘기지 않는 기존 호출은 동작이 달라지지 않습니다.
+
+        decimal_numbers=True 는 JSON 소수 숫자를 float 가 아닌 Decimal 로 읽습니다 (12/20 이후 double 필드의 자릿수 보존).
+        잔고(GSB10010)·주문체결내역(GSB10030) 조회만 사용합니다 — 다른 호출의 응답 해석은 바뀌지 않습니다.
 
         - rate-limit(HTTP 429 또는 message 봉투의 rate-limit 코드):
           fixed-wait 후 재시도 (최대 3회)
@@ -841,7 +869,7 @@ class NHPlugBroker(Broker):
 
                     # JSON 파싱
                     try:
-                        data = resp.json()
+                        data = resp.json(parse_float=Decimal) if decimal_numbers else resp.json()
                     except ValueError:
                         raise BrokerError(
                             f"NHPLUG 응답 파싱 실패 (status={resp.status_code}) "
@@ -1176,7 +1204,7 @@ class NHPlugBroker(Broker):
         try:
             meta: dict = {}
             data = self._request_with_rate_retry(
-                "/gbstock/inquiry/v1/balance", body, token, meta=meta
+                "/gbstock/inquiry/v1/balance", body, token, meta=meta, decimal_numbers=True
             )
             # cts_flag=N(실측) 명시만 종료입니다. 계속 응답코드·누락·빈 값·미확정 값은 확인 불가.
             if meta.get("continue_code"):
@@ -1192,7 +1220,7 @@ class NHPlugBroker(Broker):
             if row is None:
                 return None
             return build_balance(
-                row, ("cns_bse_bnc_qty",), ("fc_phs_uit_pr",), "NHPLUG"
+                _balance_row_numbers_as_text(row), ("cns_bse_bnc_qty",), ("fc_phs_uit_pr",), "NHPLUG"
             )
 
         except requests.exceptions.RequestException as e:
@@ -1280,7 +1308,9 @@ class NHPlugBroker(Broker):
         """연속조회를 따라가지 않고 **첫 페이지만** 조회합니다 (관측: 연속조회는 비어 오거나 키가 반복되어 신뢰할 수 없음)."""
         body = self._build_body(TR_ID_UNEXECUTED, symbol, self._history_input(symbol, dt, **overrides))
         meta: dict = {}
-        data = self._request_with_rate_retry("/gbstock/inquiry/v1/unexecuted", body, token, meta=meta)
+        data = self._request_with_rate_retry(
+            "/gbstock/inquiry/v1/unexecuted", body, token, meta=meta, decimal_numbers=True
+        )
         rows = self._extract_output(data, "Output_0") or []
         if isinstance(rows, dict):
             rows = [rows]

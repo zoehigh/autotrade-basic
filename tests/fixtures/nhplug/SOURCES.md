@@ -47,5 +47,10 @@
 | `gsb10010_post_2026-12-20.json` | official-doc-derived (값은 합성) | 변경 후 잔고 수량 double(21,6) 표기 |
 | `gsb10020_pre_post_2026-12-20.json` | official-doc-derived (값은 합성) | 주문가능금액 전/후 자릿수 |
 | `synthetic_quantity_cases.json` | synthetic | 정확한 정수 / 소수 / 형식 오류 수량 사례 |
+| `synthetic_numeric_gsb10030_body.json` | synthetic | GSB10030 응답 본문 원문 — 수량·체결가를 **JSON 숫자 토큰**으로 (cns_pr 21자리, float 로는 손실) |
+| `synthetic_numeric_gsb10010_body.json` | synthetic | GSB10010 응답 본문 원문 — 수량 `12.000000`·평단을 **JSON 숫자 토큰**으로 |
 
-숫자는 모두 **문자열**로 적었습니다(기존 NHPlug 테스트·관측 관례). JSON 숫자 표기는 `synthetic_quantity_cases.json` 에서만 다룹니다.
+`official-doc-derived` 파일의 숫자는 모두 **문자열**로 적었습니다(기존 NHPlug 테스트·관측 관례).
+JSON 숫자 표기는 `synthetic_*` 파일에서만 다룹니다. `synthetic_numeric_*_body.json` 은 테스트가 파일 원문을 그대로
+응답 본문으로 디코드하므로(`parse_float=Decimal`) 숫자 토큰의 자릿수가 보존됩니다. **NH 가 숫자 토큰을 보낸다는 관측은 없습니다**
+(`observed_nh_serialization=false`).
