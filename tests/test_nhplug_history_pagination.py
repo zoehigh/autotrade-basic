@@ -24,7 +24,8 @@ class _Resp:
     def raise_for_status(self):
         pass
 
-    def json(self):
+    def json(self, **kwargs):
+        # 실제 requests.Response.json(**kwargs) 처럼 parse_float 등을 받습니다 (데이터는 문자열 숫자라 결과 동일).
         return self._data
 
 
@@ -205,8 +206,8 @@ class _FakeServer:
         inp = json_body["Input_0"]
         self.calls.append((inp, extra_headers))
         rows = [r for r in self.rows if r["orr_dt"] == inp["orr_dt"]]
-        if not self.ignore_side and inp["oss_sby_dit_cd"] in ("1", "2"):
-            rows = [r for r in rows if r["sby_dit_nm"] == inp["oss_sby_dit_cd"]]
+        if not self.ignore_side and inp["sby_dit_cd"] in ("1", "2"):
+            rows = [r for r in rows if r["sby_dit_nm"] == inp["sby_dit_cd"]]
         if inp["ost_cns_dit"] == "1":
             rows = [r for r in rows if int(r["cns_qty"]) > 0]
         elif inp["ost_cns_dit"] == "2":
@@ -403,7 +404,7 @@ class _BadAllDescServer(_FakeServer):
 
     def request(self, method, path, token, json_body=None, extra_headers=None, domain=None):
         inp = json_body["Input_0"]
-        if inp["sot_dit"] == "1" and inp["oss_sby_dit_cd"] == "0":
+        if inp["sot_dit"] == "1" and inp["sby_dit_cd"] == "0":
             json_body = {**json_body, "Input_0": {**inp, "sot_dit": "0"}}
         return super().request(method, path, token, json_body=json_body, extra_headers=extra_headers, domain=domain)
 
@@ -427,8 +428,8 @@ class _FailingServer(_FakeServer):
 
 @pytest.mark.parametrize("fail_on", [
     lambda inp: True,                                                              # 첫(오름) 조회부터 오류
-    lambda inp: inp["sot_dit"] == "1" and inp["oss_sby_dit_cd"] == "0",            # 내림 조회 오류
-    lambda inp: inp["oss_sby_dit_cd"] == "2" and inp["sot_dit"] == "1",            # 분할(매수·내림) 조회 오류
+    lambda inp: inp["sot_dit"] == "1" and inp["sby_dit_cd"] == "0",            # 내림 조회 오류
+    lambda inp: inp["sby_dit_cd"] == "2" and inp["sot_dit"] == "1",            # 분할(매수·내림) 조회 오류
 ])
 def test_query_failure_fails_closed_instead_of_skipping_the_date(monkeypatch, fail_on):
     """날짜별 BrokerError 를 '건너뜀'으로 넘기지 않습니다 — 그 날짜의 체결이 이력에서 사라져 정산이 틀어지는 것을 막습니다."""

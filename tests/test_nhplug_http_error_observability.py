@@ -12,6 +12,7 @@ symbol/dt/status/code 를 남기고, 파이프라인은 `history_unavailable` �
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import sys
 import traceback
 from unittest.mock import MagicMock
@@ -45,9 +46,12 @@ class _HTTPResp:
         self.headers = headers or {}
         self._json_error = json_error
 
-    def json(self):
+    def json(self, **kwargs):
+        # 실제 requests.Response.json(**kwargs) 처럼 parse_float 등을 받습니다 (JSON 원문으로 되돌려 다시 디코드).
         if self._json_error is not None:
             raise self._json_error
+        if kwargs:
+            return json.loads(json.dumps(self._data), **kwargs)
         return self._data
 
     def raise_for_status(self):

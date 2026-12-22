@@ -21,7 +21,9 @@ import random
 import re
 import secrets
 import time
+import math
 from datetime import datetime, timedelta
+from decimal import Decimal, localcontext
 from zoneinfo import ZoneInfo
 from typing import Optional
 
@@ -383,6 +385,73 @@ class NHPlugPagingError(BrokerError):
     """하루치 주문이력을 완전하게 모았다고 증명하지 못했습니다 (필터·정렬·건수 모순, 조회 오류 등). 일부 이력으로 정산하면 안 됩니다."""
 
 
+# 주문체결내역(GSB10030) 수량·가격 표기 — 부호 없는 ASCII 십진수만 (음수·지수·쉼표·공백 내부·NaN/Inf 거부).
+_HISTORY_NUMBER_RE = re.compile(r"\+?[0-9]+(\.[0-9]+)?", re.ASCII)
+
+
+def _history_decimal(value, field: str) -> Decimal:
+    """GSB10030 수량·가격 값을 Decimal 로 엄격 파싱합니다 (형식 오류는 NHPlugPagingError — 정산 보류)."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        raise NHPlugPagingError(f"주문이력 {field} 형식 오류 — 일부 이력만으로 진행하지 않습니다")
+    if isinstance(value, Decimal):
+        # decimal_numbers 로 읽은 JSON 숫자 — 원래 자릿수를 그대로 씁니다.
+        if not value.is_finite() or value.is_signed():
+            raise NHPlugPagingError(f"주문이력 {field} 값이 음수이거나 유한하지 않습니다 — 일부 이력만으로 진행하지 않습니다")
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            raise NHPlugPagingError(f"주문이력 {field} 값이 음수이거나 유한하지 않습니다 — 일부 이력만으로 진행하지 않습니다")
+        return Decimal(repr(value))
+    text = str(value).strip()
+    if not _HISTORY_NUMBER_RE.fullmatch(text):
+        raise NHPlugPagingError(f"주문이력 {field} 값이 비숫자·음수·비표준 표기입니다 — 일부 이력만으로 진행하지 않습니다")
+    return Decimal(text)
+
+
+def _history_qty_text(value, field: str):
+    """GSB10030 수량 → 정수 텍스트.
+
+    12/20 이후 수량은 double(21,6) 로 와서 `12.000000` 처럼 보일 수 있습니다. 정확히 정수인 값만 `"12"` 로 바꾸고,
+    소수 체결(`12.5`)은 정수 state(T·체결 마커) 계약상 반올림·절삭 없이 거부합니다 (NHPlugPagingError → 정산 보류).
+    누락·빈 값은 기존 동작(호출부 기본값) 그대로 둡니다.
+    """
+    if value is None or value == "":
+        return value
+    number = _history_decimal(value, field)
+    if number != number.to_integral_value():
+        raise NHPlugPagingError(
+            f"주문이력 {field} 가 소수 수량입니다 — 정수 수량 계약상 반올림·절삭하지 않고 정산을 보류합니다"
+        )
+    return str(int(number))
+
+
+def _history_price_text(value, field: str):
+    """GSB10030 체결가격 검증 — 원문 표기를 그대로 돌려줍니다 (정밀도 보존). 누락·빈 값은 기존 동작 그대로."""
+    if value is None or value == "":
+        return value
+    _history_decimal(value, field)
+    return value
+
+
+def _balance_row_numbers_as_text(row: dict) -> dict:
+    """GSB10010 잔고 행의 JSON 숫자(Decimal) 를 공용 엄격 파서가 받는 텍스트로 바꿉니다 (NHPLUG 전용).
+
+    12/20 이후 cns_bse_bnc_qty 는 double(21,6) 이라 JSON 숫자 `12.0` 으로 올 수 있습니다.
+    - 수량: 유한·0 이상·정확히 정수인 Decimal 만 `"12"` 로 바꿉니다. 소수·음수·비유한 값은 그대로 두어
+      공용 파서(strict_quantity)가 거부합니다 (반올림·절삭 없음).
+    - 평단: 유한한 Decimal 은 원래 표기(`str`) 그대로 텍스트로 넘깁니다 — 음수·비표준 표기 판정은 공용 파서 몫입니다.
+    문자열·정수·그 밖의 값은 건드리지 않습니다.
+    """
+    out = dict(row)
+    qty = out.get("cns_bse_bnc_qty")
+    if isinstance(qty, Decimal) and qty.is_finite() and not qty.is_signed() and qty == qty.to_integral_value():
+        out["cns_bse_bnc_qty"] = str(int(qty))
+    price = out.get("fc_phs_uit_pr")
+    if isinstance(price, Decimal) and price.is_finite():
+        out["fc_phs_uit_pr"] = str(price)
+    return out
+
+
 class NHPlugBroker(Broker):
     """
     NH투자증권 나무 API Broker 구현체.
@@ -704,6 +773,7 @@ class NHPlugBroker(Broker):
         retry_network: bool = True,
         domain: str | None = None,
         meta: dict | None = None,
+        decimal_numbers: bool = False,
     ) -> dict:
         """
         NHPLUG API 요청 래퍼 — rate-limit/타임아웃 재시도 포함.
@@ -711,6 +781,9 @@ class NHPlugBroker(Broker):
         주문이력 조회만 `meta`(출력용 dict)를 넘깁니다. meta 를 넘기면 응답 헤더(`meta["headers"]`, 소문자 키)와
         "다음 페이지 있음" 응답코드(`meta["continue_code"]`, XA109 등)를 돌려받고, 그 코드는 오류로 처리하지 않습니다.
         meta 를 넘기지 않는 기존 호출은 동작이 달라지지 않습니다.
+
+        decimal_numbers=True 는 JSON 소수 숫자를 float 가 아닌 Decimal 로 읽습니다 (12/20 이후 double 필드의 자릿수 보존).
+        잔고(GSB10010)·주문체결내역(GSB10030) 조회만 사용합니다 — 다른 호출의 응답 해석은 바뀌지 않습니다.
 
         - rate-limit(HTTP 429 또는 message 봉투의 rate-limit 코드):
           fixed-wait 후 재시도 (최대 3회)
@@ -796,7 +869,7 @@ class NHPlugBroker(Broker):
 
                     # JSON 파싱
                     try:
-                        data = resp.json()
+                        data = resp.json(parse_float=Decimal) if decimal_numbers else resp.json()
                     except ValueError:
                         raise BrokerError(
                             f"NHPLUG 응답 파싱 실패 (status={resp.status_code}) "
@@ -901,18 +974,22 @@ class NHPlugBroker(Broker):
         ord_tmd_raw = raw.get("orr_tm", "") or raw.get("ord_tmd", "") or raw.get("orr_tmd_raw", "")
         ord_tmd = ord_tmd_raw.zfill(6) if ord_tmd_raw else ""
         # 수량/가격: 원본 필드 우선, 없으면 KIS 호환 필드 fallback
-        ft_ord_qty = raw.get("orr_qty", raw.get("ft_ord_qty"))
-        ft_ccld_qty = raw.get("cns_qty", raw.get("ft_ccld_qty", "0"))
-        ft_ccld_unpr3 = raw.get("cns_pr", raw.get("ft_ccld_unpr3", "0"))
-        # 체결금액은 단가*수량으로 계산하거나 fc_trd_amt 있으면 사용
+        # 12/20 I/O 변경: 수량 long(18) → double(21,6), 체결가격 double(15,6) → double(24,6).
+        # 수량은 정확히 정수일 때만 정수 텍스트로 받고, 소수·음수·비숫자는 NHPlugPagingError(정산 보류)입니다.
+        ft_ord_qty = _history_qty_text(raw.get("orr_qty", raw.get("ft_ord_qty")), "주문수량")
+        ft_ccld_qty = _history_qty_text(raw.get("cns_qty", raw.get("ft_ccld_qty", "0")), "체결수량")
+        ft_ccld_unpr3 = _history_price_text(raw.get("cns_pr", raw.get("ft_ccld_unpr3", "0")), "체결가격")
+        # 체결금액은 단가*수량으로 계산하거나 fc_trd_amt 있으면 사용 (Decimal 로 계산해 float 오차를 만들지 않습니다)
         ft_ccld_amt3 = raw.get("ft_ccld_amt3", "")
         if not ft_ccld_amt3 or ft_ccld_amt3 == "0":
             try:
-                amt = float(ft_ccld_unpr3) * float(ft_ccld_qty)
+                with localcontext() as ctx:
+                    ctx.prec = 64
+                    amt = _history_decimal(ft_ccld_unpr3, "체결가격") * _history_decimal(ft_ccld_qty, "체결수량")
                 ft_ccld_amt3 = str(amt) if amt else "0"
             except Exception:
                 ft_ccld_amt3 = raw.get("fc_trd_amt", "0")
-        nccs_qty = raw.get("ny_cns_orr_qty", raw.get("nccs_qty", "0"))
+        nccs_qty = _history_qty_text(raw.get("ny_cns_orr_qty", raw.get("nccs_qty", "0")), "미체결수량")
         odno = str(raw.get("orr_no", raw.get("odno", "")))
         sby = raw.get("sby_dit_nm", raw.get("sll_buy_dvsn_cd_name", ""))
         # 매도/매수 한글 보정: 0=전체, 1=매도, 2=매수 → 한글로 변환 (테스트 호환)
@@ -1127,7 +1204,7 @@ class NHPlugBroker(Broker):
         try:
             meta: dict = {}
             data = self._request_with_rate_retry(
-                "/gbstock/inquiry/v1/balance", body, token, meta=meta
+                "/gbstock/inquiry/v1/balance", body, token, meta=meta, decimal_numbers=True
             )
             # cts_flag=N(실측) 명시만 종료입니다. 계속 응답코드·누락·빈 값·미확정 값은 확인 불가.
             if meta.get("continue_code"):
@@ -1143,7 +1220,7 @@ class NHPlugBroker(Broker):
             if row is None:
                 return None
             return build_balance(
-                row, ("cns_bse_bnc_qty",), ("fc_phs_uit_pr",), "NHPLUG"
+                _balance_row_numbers_as_text(row), ("cns_bse_bnc_qty",), ("fc_phs_uit_pr",), "NHPLUG"
             )
 
         except requests.exceptions.RequestException as e:
@@ -1164,7 +1241,10 @@ class NHPlugBroker(Broker):
         Input_0: act_no, pcs_dit("1"=매수가능금액조회), fc_sec_trd_nat_cd("200"),
                  iem_cd, wtm_cur_knd_cd("1"), oss_orr_knd_cd("1"=GTS 미국시장주문),
                  ahi_nmn_pr_tp_cd("00")
-        응답 Output_0: orr_pbl_amt(주문가능금액)
+        응답 Output_0: orr_pbl_amt(주문가능금액) — 12/20 I/O 변경으로 double(15,3) → double(24,6), 이름·의미 유지.
+        선택 요청 orr_amt(12/20 추가)는 보내지 않습니다.
+        ⚠️ oss_orr_knd_cd 는 현재 공식 명세의 이 API Input 목록에 없습니다 (예약주문 API 에만 있음). 서버가 거부한다는
+        근거가 없어 기존 요청을 그대로 유지합니다 — 제거 여부는 실측·공식 확인 후 별도로 결정합니다.
         """
         token = self._get_token()
         api_exch, currency = convert_exchange_code(exchange)
@@ -1194,10 +1274,13 @@ class NHPlugBroker(Broker):
             raise BrokerError(f"매수가능금액 조회 실패: {str(e)}")
 
     def _history_input(self, symbol: str, dt: str, **overrides) -> dict:
-        """주문체결내역(GSB10030) Input_0 블록. overrides 로 정렬(sot_dit)·방향(oss_sby_dit_cd) 분할 조회 값을 바꿉니다."""
+        """주문체결내역(GSB10030) Input_0 블록. overrides 로 정렬(sot_dit)·방향(sby_dit_cd) 분할 조회 값을 바꿉니다.
+
+        12/20 I/O 변경: 매매구분 필수 요청 키가 oss_sby_dit_cd → sby_dit_cd 로 바뀌었습니다 (구 키는 보내지 않습니다).
+        """
         fields = {
             "orr_dt": dt,
-            "oss_sby_dit_cd": "0",
+            "sby_dit_cd": "0",
             "sot_dit": "0",
             "ost_cns_dit": "0",
             "iem_cd": symbol.upper(),
@@ -1225,7 +1308,9 @@ class NHPlugBroker(Broker):
         """연속조회를 따라가지 않고 **첫 페이지만** 조회합니다 (관측: 연속조회는 비어 오거나 키가 반복되어 신뢰할 수 없음)."""
         body = self._build_body(TR_ID_UNEXECUTED, symbol, self._history_input(symbol, dt, **overrides))
         meta: dict = {}
-        data = self._request_with_rate_retry("/gbstock/inquiry/v1/unexecuted", body, token, meta=meta)
+        data = self._request_with_rate_retry(
+            "/gbstock/inquiry/v1/unexecuted", body, token, meta=meta, decimal_numbers=True
+        )
         rows = self._extract_output(data, "Output_0") or []
         if isinstance(rows, dict):
             rows = [rows]
@@ -1317,7 +1402,7 @@ class NHPlugBroker(Broker):
         # 30건 이상일 수 있음 → 방향(매수/매도)으로 분할하고 각 분할에 같은 규칙 적용 (빠짐없이 나누는 분할만 사용)
         responses = []
         for side, fill, name in self._EXHAUSTIVE_PARTITIONS:
-            base = {"oss_sby_dit_cd": side, "ost_cns_dit": fill}
+            base = {"sby_dit_cd": side, "ost_cns_dit": fill}
             p_asc = self._page1_or_fail(symbol, dt, token, {**base, "sot_dit": "0"})
             p_desc = self._page1_or_fail(symbol, dt, token, {**base, "sot_dit": "1"})
             _ids, part_verdict, part_complete = self._judge_partition(p_asc, p_desc, side, fill)
@@ -1410,7 +1495,7 @@ class NHPlugBroker(Broker):
         해외주식 주문 체결 내역을 조회합니다 → list[dict].
 
         TR: GSB10030 (주문체결내역) — GSB10040(일별거래내역)은 원장용이라 주문체결 추적 불가
-        Input_0: orr_dt(YYYYMMDD, 단일일), act_no, oss_sby_dit_cd("0"=전체),
+        Input_0: orr_dt(YYYYMMDD, 단일일), act_no, sby_dit_cd("0"=전체),
                  sot_dit("0"=전체), ost_cns_dit("0"=전체), iem_cd(선택)
         ⚠️ 단일일 조회이므로 days 만큼 루프 호출(30일≈30회, 데모 1회/초 rate-limit 준수)
         응답: Output_0 = 배열(orr_dt, orr_no, cns_qty, cns_pr 등)

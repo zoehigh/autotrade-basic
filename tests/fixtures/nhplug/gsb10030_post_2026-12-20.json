@@ -1,0 +1,16 @@
+{
+  "_provenance": {
+    "grade": "official-doc-derived",
+    "actual_nh_response": false,
+    "note": "Field names/types from the NHPlug 12/20 I/O change notice (post column) and current llms-full.txt spec. Quantities rendered as double(21,6), cns_pr as double(24,6). All values are synthetic and mirror gsb10030_pre_2026-12-20.json. See SOURCES.md."
+  },
+  "request_side_key": "sby_dit_cd",
+  "Output_0": [
+    {"orr_no": "0000071001", "orr_dt": "20261221", "orr_tm": "041012", "iem_cd": "TQQQ", "sby_dit_cd": "2", "sby_dit_nm": "매수",
+     "orr_qty": "3.000000", "cns_qty": "2.000000", "cns_pr": "52.123456", "ny_cns_orr_qty": "1.000000", "orr_sts_nm": "부분체결"},
+    {"orr_no": "0000071002", "orr_dt": "20261221", "orr_tm": "041013", "iem_cd": "TQQQ", "sby_dit_cd": "1", "sby_dit_nm": "매도",
+     "orr_qty": "4.000000", "cns_qty": "0.000000", "cns_pr": "0.000000", "ny_cns_orr_qty": "4.000000", "orr_sts_nm": "미체결"},
+    {"orr_no": "0000071003", "orr_dt": "20261221", "orr_tm": "041014", "iem_cd": "TQQQ", "sby_dit_cd": "2", "sby_dit_nm": "매수",
+     "orr_qty": "5.000000", "cns_qty": "5.000000", "cns_pr": "51.100000", "ny_cns_orr_qty": "0.000000", "orr_sts_nm": "체결"}
+  ]
+}
