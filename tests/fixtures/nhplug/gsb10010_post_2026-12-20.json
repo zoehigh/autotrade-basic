@@ -1,0 +1,10 @@
+{
+  "_provenance": {
+    "grade": "official-doc-derived",
+    "actual_nh_response": false,
+    "note": "cns_bse_bnc_qty rendered as double(21,6) per the 12/20 notice. All values are synthetic. See SOURCES.md."
+  },
+  "Output_1": [
+    {"iem_cd": "TQQQ", "cns_bse_bnc_qty": "12.000000", "fc_phs_uit_pr": "51.234567"}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "_provenance": {
+    "grade": "official-doc-derived",
+    "actual_nh_response": false,
+    "note": "orr_pbl_amt double(15,3) -> double(24,6) per the 12/20 notice. orr_amt is an optional request field added on 12/20 and is not sent by the bot. All values are synthetic. See SOURCES.md."
+  },
+  "pre": {"Output_0": {"orr_pbl_amt": "5000.123"}},
+  "post": {"Output_0": {"orr_pbl_amt": "5000.123456"}}
+}

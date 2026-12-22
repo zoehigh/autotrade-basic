@@ -1,0 +1,16 @@
+{
+  "_provenance": {
+    "grade": "official-doc-derived",
+    "actual_nh_response": false,
+    "note": "Field names/types from the NHPlug 12/20 I/O change notice (pre column). All values are synthetic. See SOURCES.md."
+  },
+  "request_side_key": "oss_sby_dit_cd",
+  "Output_0": [
+    {"orr_no": "0000071001", "orr_dt": "20261221", "orr_tm": "041012", "iem_cd": "TQQQ", "sby_dit_nm": "매수",
+     "orr_qty": "3", "cns_qty": "2", "cns_pr": "52.123456", "ny_cns_orr_qty": "1", "orr_sts_nm": "부분체결"},
+    {"orr_no": "0000071002", "orr_dt": "20261221", "orr_tm": "041013", "iem_cd": "TQQQ", "sby_dit_nm": "매도",
+     "orr_qty": "4", "cns_qty": "0", "cns_pr": "0", "ny_cns_orr_qty": "4", "orr_sts_nm": "미체결"},
+    {"orr_no": "0000071003", "orr_dt": "20261221", "orr_tm": "041014", "iem_cd": "TQQQ", "sby_dit_nm": "매수",
+     "orr_qty": "5", "cns_qty": "5", "cns_pr": "51.1", "ny_cns_orr_qty": "0", "orr_sts_nm": "체결"}
+  ]
+}
