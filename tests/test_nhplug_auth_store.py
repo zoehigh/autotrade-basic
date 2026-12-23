@@ -159,13 +159,72 @@ def test_init_refuses_partial_leftover_dir(base):
         store_mod.init_store(base, KEY)
 
 
-def test_claim_marker_blocks_reinit_after_close_or_delete(base):
+def test_claim_marker_blocks_reinit_after_external_delete(base):
+    """외부 삭제(terminal close 아님)는 claim 을 지우지 않으므로 재초기화가 계속 막힙니다."""
+    import shutil
+    path = store_mod.init_store(base, KEY)
+    shutil.rmtree(path)
+    assert store_mod.close_store(path) is False      # 이미 없음 — claim 보존
+    assert os.path.lexists(path + store_mod.CLAIM_SUFFIX)
+    with pytest.raises(store_mod.NHPlugAuthStoreError):
+        store_mod.init_store(base, KEY)
+
+
+def test_terminal_close_removes_claim_and_allows_reuse(base):
     path = store_mod.init_store(base, KEY)
     assert store_mod.close_store(path) is True
     assert not os.path.exists(path)
+    assert not os.path.lexists(path + store_mod.CLAIM_SUFFIX)
+    assert store_mod.close_store(path) is False      # 이미 없음
+    again = store_mod.init_store(base, KEY)          # cleanup 완료 후 새 lifecycle
+    assert again == path and _state(again)["posts_used"] == 0
+
+
+def test_close_keeps_claim_when_rmtree_fails(base, monkeypatch):
+    path = store_mod.init_store(base, KEY)
+
+    def boom(_p):
+        raise OSError("rmtree 실패")
+    monkeypatch.setattr(store_mod.shutil, "rmtree", boom)
+    with pytest.raises(OSError):
+        store_mod.close_store(path)
+    monkeypatch.undo()
+    assert os.path.lexists(path + store_mod.CLAIM_SUFFIX)
     with pytest.raises(store_mod.NHPlugAuthStoreError):
         store_mod.init_store(base, KEY)
-    assert store_mod.close_store(path) is False      # 이미 없음
+
+
+def test_close_keeps_claim_when_dir_validation_fails(base):
+    """디렉터리가 심볼릭 링크로 바뀐 경우 삭제도 claim 삭제도 하지 않습니다."""
+    import shutil
+    path = store_mod.init_store(base, KEY)
+    shutil.rmtree(path)
+    target = os.path.join(base, "elsewhere")
+    os.mkdir(target)
+    os.symlink(target, path)
+    with pytest.raises(store_mod.NHPlugAuthStoreError):
+        store_mod.close_store(path)
+    assert os.path.lexists(path + store_mod.CLAIM_SUFFIX) and os.path.isdir(target)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "nonempty", "dir"])
+def test_close_preserves_unsafe_claim(base, kind):
+    path = store_mod.init_store(base, KEY)
+    claim = path + store_mod.CLAIM_SUFFIX
+    os.unlink(claim)
+    victim = os.path.join(base, "victim")
+    Path(victim).write_text("x", encoding="utf-8")
+    if kind == "symlink":
+        os.symlink(victim, claim)
+    elif kind == "nonempty":
+        Path(claim).write_text("foreign", encoding="utf-8")
+    else:
+        os.mkdir(claim)
+    assert store_mod.close_store(path) is True
+    assert not os.path.exists(path)
+    assert os.path.lexists(claim) and Path(victim).read_text(encoding="utf-8") == "x"
+    with pytest.raises(store_mod.NHPlugAuthStoreError):
+        store_mod.init_store(base, KEY)
 
 
 @pytest.mark.parametrize("key", ["", "../x", "a/b", ".hidden", "x" * 101, "sp ace", None])
@@ -834,14 +893,15 @@ def _extract_block():
     return text[start:end]
 
 
-def _run_block(tmp_path, env_extra, tail="", broker="nhplug", live_norm="LIVE", keep_runner_temp=True):
+def _run_block(tmp_path, env_extra, tail="", broker="nhplug", live_norm="LIVE", keep_runner_temp=True, close_fails=False):
     runner_temp = tmp_path / "rt"
     runner_temp.mkdir(exist_ok=True)
     stubs = tmp_path / "bin"
     stubs.mkdir(exist_ok=True)
     stub = stubs / "uv"
     # `uv run python <args...>` → 현재 파이썬으로 같은 인자 실행 (네트워크·패키지 설치 없음)
-    stub.write_text(f'#!/usr/bin/env bash\nshift 2\nexec "{sys.executable}" "$@"\n')
+    fail = '[[ "$2" == "close" ]] && exit 1\n' if close_fails else ""
+    stub.write_text(f'#!/usr/bin/env bash\nshift 2\n{fail}exec "{sys.executable}" "$@"\n')
     stub.chmod(0o755)
     script = tmp_path / "harness.sh"
     script.write_text(
@@ -869,15 +929,40 @@ def test_shell_block_creates_exports_path_only_and_cleans_on_exit(tmp_path):
     created = dir_line[4:]
     assert created.startswith(str(rt / "nhplug-auth-555-1-trade"))
     assert not os.path.exists(created)                              # EXIT trap 이 지움
-    assert (rt / "nhplug-auth-555-1-trade.init").exists()         # claim 표식(재초기화 차단)
+    assert not (rt / "nhplug-auth-555-1-trade.init").exists()     # terminal close 성공 → claim 도 정리
     assert "token" not in result.stdout.lower().replace("토큰", "")
 
 
-def test_shell_block_second_run_same_key_refused(tmp_path):
-    first, _ = _run_block(tmp_path, GH)
-    assert first.returncode == 0
+def test_shell_block_second_run_same_key_reusable_after_terminal_close(tmp_path):
+    first, rt = _run_block(tmp_path, GH)
+    assert first.returncode == 0 and list(rt.iterdir()) == []
+    second, _ = _run_block(tmp_path, GH)
+    assert second.returncode == 0 and "DIR=" in second.stdout and list(rt.iterdir()) == []
+
+
+def test_shell_block_refused_when_claim_left_by_unclosed_lifecycle(tmp_path):
+    """terminal close 가 안 된 lifecycle(claim 만 남음)은 같은 키로 재초기화되지 않습니다."""
+    (tmp_path / "rt").mkdir()
+    (tmp_path / "rt" / "nhplug-auth-555-1-trade.init").write_text("")
     second, _ = _run_block(tmp_path, GH)
     assert second.returncode == 1 and "OUTCOME:NOT_STARTED" in second.stdout and "DIR=" not in second.stdout
+
+
+def test_shell_fallback_cleanup_removes_dir_and_claim_when_cli_close_fails(tmp_path):
+    """CLI close 실패 → fallback rm 이 디렉터리를 실제로 지운 뒤에만 claim 도 지웁니다."""
+    result, rt = _run_block(tmp_path, GH, close_fails=True)
+    assert result.returncode == 0 and list(rt.iterdir()) == []
+
+
+def test_shell_fallback_keeps_claim_when_dir_not_removed(tmp_path):
+    """fallback 이 디렉터리를 못 지우면(삭제 불가) claim 을 남겨 fail-closed."""
+    tail = 'chmod 0500 "$RUNNER_TEMP"\n'          # rt 쓰기 금지 → rm -rf 실패
+    result, rt = _run_block(tmp_path, GH, tail=tail, close_fails=True)
+    try:
+        names = sorted(p.name for p in rt.iterdir())
+        assert "nhplug-auth-555-1-trade.init" in names and "nhplug-auth-555-1-trade" in names
+    finally:
+        os.chmod(rt, 0o700)
 
 
 @pytest.mark.parametrize("extra,kwargs", [
@@ -946,7 +1031,7 @@ def test_cli_init_prints_path_only_and_close(tmp_path):
     assert again.returncode == 1 and again.stdout == ""
     assert run("close", out.stdout.strip()).returncode == 0
     assert run("close", out.stdout.strip()).returncode == 0       # 이미 없어도 정상
-    assert run("init", "--base", str(runner_temp), "--key", "k-1").returncode == 1   # 닫힌 키 재초기화 불가
+    assert run("init", "--base", str(runner_temp), "--key", "k-1").returncode == 0   # terminal close 후 새 lifecycle 로 재사용
     assert run("close", str(tmp_path)).returncode == 1            # 이름 규칙 밖은 지우지 않음
     assert tmp_path.exists()
 

@@ -2,7 +2,7 @@
 """NH LIFECYCLE 인증 임시 저장소 CLI — `ops/run_lifecycle.sh` 전용 (브로커 API·토큰 발급 없음).
 
   init  --base DIR --key KEY   lifecycle 전용 디렉터리를 한 번만 만들고 **경로만** 표준출력에 냅니다.
-  close PATH                   디렉터리를 지웁니다 (claim 표식은 남아 재초기화 차단) (이미 없으면 종료코드 0).
+  close PATH                   디렉터리를 지웁니다 (terminal close 성공 시에만 claim 도 지움) (이미 없으면 종료코드 0).
 
 토큰·키·시크릿은 출력하지 않습니다. 실패는 종료코드 1 + 사유(비밀값 없음)를 표준오류로 냅니다.
 """

@@ -24,6 +24,7 @@ NHPLUG 인증 임시 파일 저장소 — 같은 NH LIFECYCLE 의 phase 프로�
   - fail-closed: 초기화 완료 표식(`init.done`) 이후 표식/상태 파일의 누락·손상·권한 위반·소유자 불일치·
     심볼릭 링크는 즉시 `NHPlugAuthStoreError`. **직접 OAuth 발급 fallback 은 없습니다.**
     (읽는 쪽 코드는 디렉터리·파일을 만들지 않습니다 — 만드는 것은 `init_store` 뿐.)
+  - claim: terminal close(검증+rmtree 성공)에서만 지움. 외부 삭제·검증/삭제 실패는 claim 보존(재초기화 차단).
   - 정리: 정상/실패/INT·TERM·HUP 종료는 `ops/run_lifecycle.sh` 의 trap 이 `close_store` 로 지웁니다.
     SIGKILL·러너 비정상 종료는 **즉시 삭제를 보장하지 않습니다** — 러너의 임시 디렉터리 정리와
     다음 init 의 stale 정리(`sweep_stale`)가 근거입니다. stale 정리는 같은 uid 소유·이름 규칙·
@@ -354,16 +355,38 @@ def _validated_store_path(path: str) -> tuple[str, str]:
     return base, name
 
 
-def close_store(path: str) -> bool:
-    """lifecycle 디렉터리를 지웁니다 (claim 표식은 남겨 재초기화를 계속 막습니다).
+def _remove_claim(base: str, name: str) -> bool:
+    """terminal close 가 끝난 뒤에만 sibling claim 표식을 지웁니다. 안전하지 않으면 표식을 보존합니다(False)."""
+    claim_path = os.path.join(base, name + CLAIM_SUFFIX)
+    try:
+        info = os.lstat(claim_path)
+    except FileNotFoundError:
+        return True                                    # 표식 없음 — best-effort 성공
+    except OSError:
+        return False
+    # 우리가 만든 표식은 본인 소유 일반 파일(빈 파일)입니다. 심볼릭 링크·타인 소유·다른 형태는 건드리지 않습니다.
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size != 0:
+        return False
+    try:
+        os.unlink(claim_path)
+    except OSError:
+        return False
+    return True
 
-    이미 없으면 False. 이름 규칙·소유자·심볼릭 링크 검사를 통과한 경우에만 지웁니다.
+
+def close_store(path: str) -> bool:
+    """lifecycle 디렉터리를 지웁니다.
+
+    디렉터리 검증(이름·소유자·심볼릭 링크)과 rmtree 가 **모두 성공한 terminal close 에서만** claim 표식을 지웁니다.
+    디렉터리가 이미 없거나(외부 삭제) 검증/삭제가 실패하면 claim 을 보존해 재초기화를 계속 막습니다.
+    이미 없으면 False.
     """
     try:
         base, name = _validated_store_path(path)
     except FileNotFoundError:
         return False
-    shutil.rmtree(os.path.join(base, name))   # shutil.rmtree 는 심볼릭 링크를 따라가지 않습니다
+    shutil.rmtree(os.path.join(base, name))   # shutil.rmtree 는 심볼릭 링크를 따라가지 않습니다 (실패 시 예외 → claim 보존)
+    _remove_claim(base, name)
     return True
 
 

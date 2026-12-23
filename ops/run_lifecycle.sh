@@ -284,11 +284,18 @@ nh_auth_close() {
   local dir="$nh_auth_dir"
   [[ -n "$dir" ]] || return 0
   nh_auth_dir=""
-  # 정상 경로: 안전 삭제 (claim 표식 `.init` 은 남아 재초기화를 막습니다). 실패하면 이름 규칙을 확인한 뒤 직접 지웁니다.
+  # 정상 경로: 안전 삭제 (디렉터리 삭제 성공 시에만 claim 표식 `.init` 도 지움). 실패하면 이름 규칙을 확인한 뒤 직접 지웁니다.
   if ! uv run python ops/nhplug_auth_store.py close "$dir" 2>/dev/null; then
     case "$dir" in
       "${RUNNER_TEMP:-/nonexistent}"/nhplug-auth-*)
-        if [[ -d "$dir" && ! -L "$dir" ]]; then rm -rf --one-file-system -- "$dir" 2>/dev/null || true; fi ;;
+        if [[ -d "$dir" && ! -L "$dir" ]]; then
+          rm -rf --one-file-system -- "$dir" 2>/dev/null || true
+          # 디렉터리가 실제로 사라진 경우에만, 안전한 claim(본인 소유 빈 일반 파일, 심볼릭 링크 아님)을 지웁니다.
+          # 삭제 실패면 claim 을 남겨 재초기화를 계속 막습니다(fail-closed).
+          if [[ ! -e "$dir" && ! -L "$dir" && -f "$dir.init" && ! -L "$dir.init" && -O "$dir.init" && ! -s "$dir.init" ]]; then
+            rm -f -- "$dir.init" 2>/dev/null || true
+          fi
+        fi ;;
     esac
   fi
 }
