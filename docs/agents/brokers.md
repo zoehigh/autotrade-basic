@@ -90,6 +90,64 @@ uv run pytest tests/test_broker_preflight.py -v
 
 **MERITZ 10/12 신청 게이트 (2026-10-02 기준)**: 메리츠 오픈API는 모바일앱 신청이 차단되고 포털도 미개방 상태라 **실검증 보류**. 유동IP 사용 가능 확인됨 (고정IP 불필요, ubuntu-latest 그대로 사용). MAC 사전등록도 별도 절차 없음 (요청 헤더에 12자리 HEX를 넣어 전송하면 됨). 자격증명 발급 전까지 preflight 주문 단계는 `--live-order-probe`로만 실행하고, 기본 실행은 read-only 조회(1~6단계) + skip 출력으로 통과 처리합니다. 신청 개방 확인 후 preflight 1회 통과 + 실전 소액 LIVE 1세션 검증 순서로 진행.
 
+## NHPLUG 인증 복구 (IGW40043) · 발급 예산 · concurrency
+
+코드: `src/broker/nhplug/auth.py`(`NHPlugTokenLifecycle`), `src/broker/nhplug/adapter.py`(`_read_query`, `_READ_QUERY_PATHS`).
+테스트: `tests/test_nhplug_auth_recovery.py`(가짜 전송), `tests/test_nhplug_auth_concurrency_workflow.py`(YAML 정적 검사).
+
+- **lifecycle = `NHPlugBroker` 인스턴스 하나.** 토큰 발급 POST 는 lifecycle 전체에서 **최대 2회**(최초 1 + 복구 1).
+  실패·타임아웃·연결 오류도 1회로 셉니다(서버가 받았을 수 있음 — 전송 **전에** 차감). 발급 POST 는 재시도하지
+  않고(`allow_redirects=False`, `HTTPAdapter(max_retries=0)`), 최초 발급 이후 캐시가 만료/무효화돼도 자동 재발급하지 않습니다.
+- **복구 대상은 IGW40043 뿐**(HTTP 오류 / 200 `message.msg_code` / 200 `rsp_cd` 어느 봉투든). 다른 401·403·4xx 는 기존 오류 처리 그대로.
+- **조회 allowlist(`_READ_QUERY_PATHS`)** — 어댑터의 실제 호출 경로만: `/n2/acctinfo`(Demo 계좌 사전검증),
+  `/gbstock/quote/v1/current`(GSS10030), `/gbstock/quote/v1/period`(GSC10060), `/gbstock/inquiry/v1/balance`(GSB10010),
+  `/gbstock/inquiry/v1/buyableAmount`(GSB10020), `/gbstock/inquiry/v1/unexecuted`(GSB10030).
+  이 경로에서 IGW40043 → 복구 발급 1회(예산 안에서) → **같은 조회 1회만 재전송**. 복구 발급 실패나 재조회의 재거부는
+  즉시 lifecycle 실패.
+- **주문(`/gbstock/order/v1/buy|sell`)은 복구 대상 아님** — IGW40043 이어도 1회 전송으로 끝나고 재발급·재전송 없이
+  lifecycle 을 닫은 뒤 `OrderError`(접수 불확실, fence 유지)로 올립니다. NHPLUG 어댑터에는 정정·취소 API 호출이 없습니다.
+  기존 주문 경로의 HTTP 429/rate-limit 문구 재시도 루프는 이번 변경 범위 밖이며 그대로입니다(토큰 거부는 그 판정보다 먼저 처리되어 재전송되지 않음).
+- **sticky fail-closed**: lifecycle 이 한 번 실패하면 같은 인스턴스의 다음 종목/페이지/호출은 캐시 토큰을 재사용하지도,
+  새로 발급하지도 않고 `NHPlugAuthLifecycleError` 로 즉시 실패합니다. 같은 프로세스에서 같은 identity 로 새 인스턴스를 만들어도
+  발급하지 않습니다(자동 새 lifecycle 금지). 새 lifecycle 은 새 실행(dispatch)으로만 시작합니다.
+- **캐시**: 메모리 전용, key = (`nhplug`, 인증 endpoint, APP KEY/SECRET 의 HMAC 지문 — 프로세스 무작위 키). 다른 자격증명/도메인과
+  토큰을 공유하지 않습니다. Demo 도 운영 도메인에서 발급하므로 Demo/Real 은 **자격증명이 같을 때만** 같은 identity 입니다.
+  무효화는 identity + 거부된 토큰 세대(generation)·토큰이 현재 캐시와 같을 때만(늦은 거부가 새 토큰을 지우지 못함).
+  원문 키·시크릿·토큰은 로그·예외·캐시 키·디스크에 남기지 않습니다(발급 오류 응답이 원문 키를 되돌려도 지움).
+- **lock 은 프로세스 내부 전용**(`threading.Lock`, 발급 POST 동안 보유). 프로세스/러너 사이 직렬화는 아래 Actions
+  concurrency 가 담당합니다. 시간 기반 cooldown 은 두지 않습니다(NH 공식 수치 미확인, 승인 정책 = 없음).
+- **GitHub Actions concurrency**: NH 를 쓰는 거래(Demo·Real, `trade_base.yml`)와 NH state 캐시를 바꾸는 설치(`nhplug_manual_state_install.yml`
+  `mode=install`)·복구(`repair_reverse_ledger_rewind.yml` broker=nhplug) 는 모두 `trade-nhplug-auth` 한 그룹입니다
+  (Demo/Real Environment 의 자격증명 동일 여부를 확인할 수 없어 하나로 묶음 — 비밀값은 조회하지 않음). 다른 브로커 그룹은
+  그대로 `trade-<broker>-<mode>`(복구는 `trade-<broker>-demo`), `generate_only` 는 실행별 고유 그룹, `cancel-in-progress: false`, `queue:` 없음.
+  `backup_state.yml` 은 NH 인증·캐시 저장이 없어 변경하지 않았습니다.
+  - GitHub 동작: 그룹당 **실행 1 + 대기 1**. 새 실행이 들어오면 기존 **대기** 실행은 교체(취소)될 수 있어 건너뛰어질 수 있습니다
+    (진행 중 실행은 취소되지 않음). NH Demo/Real 이 한 그룹이므로 Demo 슬롯 dispatch 가 대기 중인 Real 실행을 밀어낼 수 있습니다 —
+    두 슬롯 시간을 겹치지 않게 dispatch 하세요.
+  - 테스트는 **정적 YAML 검사**만 합니다. 실제 hosted 러너의 대기/교체 동작은 workflow 를 실행해야 확인되며 이번 범위에서 실행하지 않았습니다.
+  - concurrency 는 **같은 저장소 안에서만** 유효합니다. 다른 저장소/프로젝트·VPS(`ops/vps/launcher.py` 계좌 flock)·로컬 실행과는 직렬화되지 않습니다.
+  - LIFECYCLE job 은 단계(SETTLE/PREVIEW/APPROVE/EXECUTE/VERIFY)를 **별도 프로세스**로 실행합니다. 메모리 lifecycle 만으로는 단계마다 2 POST 가
+    되므로, `ops/run_lifecycle.sh` 가 만드는 **임시 파일 저장소**(아래)로 한 실행(LIFECYCLE 전체)의 상한을 2회로 공유합니다.
+
+### NH 인증 임시 파일 저장소 (LIFECYCLE 전체 발급 POST ≤ 2)
+
+코드: `src/broker/nhplug/auth_store.py`, CLI `ops/nhplug_auth_store.py`, 부트스트랩 `ops/run_lifecycle.sh`(NH 블록), 테스트 `tests/test_nhplug_auth_store.py`.
+
+- **사용 조건**: `ops/run_lifecycle.sh` 가 `BROKER=nhplug` 이고 `TRADE_MODE!=REPAIR` 일 때만 만들고, 봇 프로세스에는 **경로 하나**
+  (`NHPLUG_AUTH_STORE_DIR`)만 export 합니다(토큰/소켓/키 없음, workflow YAML 에는 이 이름이 없음). 어댑터는 이 env 가 있을 때만
+  `NHPlugFileTokenLifecycle` 을 씁니다. env 가 없는 직접 CLI 실행·REPAIR·다른 브로커·`verify.yml`·NH 수동 state 설치·backup 은 기존 메모리 lifecycle/동작 그대로입니다.
+- **위치·권한**: `$RUNNER_TEMP/nhplug-auth-<run_id>-<attempt>-<job>/`(0700), `auth-state.json`·`init.done`·`lock`·`lease` 모두 0600·본인 소유·nlink 1·심볼릭 링크 금지.
+  이 파일 저장소는 GitHub-hosted 러너의 lifecycle 전용 `RUNNER_TEMP` 에서만 씁니다. **VPS launcher 는 `RUNNER_TEMP` 를 주지 않습니다**(run_dir 는 증거 보존용이고 SIGKILL 시 EXIT trap 이 실행되지 않아 토큰 파일이 남을 수 있음). `RUNNER_TEMP`/`flock` 이 없으면 봇 실행 전에 `NOT_STARTED` 로 중단합니다(직접 발급으로 우회하지 않음).
+- **토큰 디스크 예외**: 토큰·만료·발급 횟수·generation·sticky latch 는 **이 전용 파일에만** 둡니다. 앱 키/시크릿은 저장하지 않고(자격증명 대조는 lifecycle 전용 salt 의 HMAC 지문) env·로그·Actions cache/artifact/output·state 에 토큰을 내보내지 않습니다.
+- **예산**: 실제 OAuth POST ≤ 2(최초 1 + 조회 복구 1). **POST 직전에 `fsync` 로 내구성 있게 먼저 차감**하고, 차감을 저장하지 못하면 POST 하지 않습니다. 실패·타임아웃·연결 끊김·프로세스 사망(POST 도중)도 횟수에 포함되고
+  이후 phase 는 발급하지 않습니다(`initial_used` 인데 유효 토큰 없음 → sticky). 복구는 조회 allowlist 에서만 1회 + 같은 조회 1회 재시도. 복구 발급/재시도 실패는 공유 latch 를 sticky fail 로 만듭니다.
+  주문/정정/취소는 자동 토큰 복구·재전송 0회이고 기존 `OrderError`(fence 유지) 동작을 그대로 올립니다(latch 저장이 실패해도 그 예외를 덮지 않음).
+- **init 은 lifecycle 당 1번**: `<이름>.init` claim 표식을 `O_EXCL` 로 먼저 만들고 `mkdir`(원자적) → 상태 파일 → `init.done` 표식 순입니다. 같은 키로 두 번째 init(중복 호출·재시작·디렉터리 삭제 후 재시도)은 실패합니다
+  (claim 표식은 정리 때도 남김). 표식 이후 상태/표식/lock 의 누락·손상·권한 위반은 재초기화 없이 `NHPlugAuthStoreError` 로 즉시 fail-closed — **읽는 쪽은 파일/디렉터리를 만들지 않습니다.**
+- **잠금**: 프로세스 내부 `_THREAD_LOCK` → `lock` 파일 `flock`(발급 POST 구간 포함, 120초 대기 상한). 상태는 임시 파일→fsync→rename→디렉터리 fsync 로만 바꿉니다. `lease` 는 잠금 순서에 참여하지 않고 stale 정리 판별에만 씁니다.
+- **정리**: 정상·실패·INT/TERM/HUP 종료는 셸 trap 이 디렉터리를 지웁니다. **SIGKILL·러너 강제 종료는 즉시 삭제를 보장하지 않습니다** — 러너 임시 디렉터리 정리(러너 동작이며 이 저장소에서 검증하지 않음)와 다음 init 의
+  `sweep_stale` 이 근거입니다. `sweep_stale` 은 이름 규칙 + 본인 uid + 일반 디렉터리 + mtime 1시간 경과 + `lease` 비차단 flock 성공을 모두 만족할 때만 지웁니다(살아 있는 lifecycle 의 셸/자식이 lease 를 쥠).
+
 ## 브로커·주문이력 관련 NOTES 항목 (원문: NOTES)
 
 - **KIWOOM/LS/TOSS/MERITZ**: `BROKER_CONFIG`에 `account_no` 불필요 (AppKey/Secret만으로 API 호출 가능), **KIS/NHPLUG는 계좌번호 필수** (`KIS_ACCOUNT_NO` / `NHPLUG_ACCT_NO` 없으면 호출 금지)

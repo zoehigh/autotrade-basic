@@ -139,6 +139,16 @@ def _isolate_state_file(monkeypatch, tmp_path):
     monkeypatch.setattr(_state_module, "_STATE_FILE", str(tmp_path / ".state.json"))
 
 
+@pytest.fixture(autouse=True)
+def _reset_nhplug_token_cache():
+    """NHPlug 토큰 캐시·인증 실패 기록은 프로세스 전역이므로 테스트마다 비웁니다."""
+    from broker.nhplug import auth as _nhplug_auth
+
+    _nhplug_auth._reset_for_tests()
+    yield
+    _nhplug_auth._reset_for_tests()
+
+
 def pytest_sessionfinish(session, exitstatus):
     if _repo_state_digest() != _REPO_STATE_DIGEST_AT_START:
         print(

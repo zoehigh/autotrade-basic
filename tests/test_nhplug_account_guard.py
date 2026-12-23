@@ -516,33 +516,36 @@ def test_order_network_error_is_sanitized_without_retry(monkeypatch):
     assert len(broker._session.calls) == 1
 
 
-def test_token_network_retry_does_not_leak_secret(monkeypatch, capsys):
-    """계좌 사전검증의 토큰 발급 경로도 원문 URL/토큰을 로그·예외에 남기지 않습니다."""
+def test_token_network_error_does_not_leak_secret_and_is_not_retried(monkeypatch, capsys):
+    """계좌 사전검증의 토큰 발급 경로도 원문 URL/토큰을 로그·예외에 남기지 않고, 재시도하지 않습니다."""
     from broker.nhplug import auth as nhplug_auth
 
     monkeypatch.setattr(nhplug_auth.time, "sleep", lambda *_a, **_k: None)
     secret = "SECRET_AUTH_TOKEN_VALUE"
 
     class _Session:
+        posts = 0
+
         def post(self, *_args, **_kwargs):
+            _Session.posts += 1
             raise requests.exceptions.ConnectionError(
                 f"failed https://api.nhplug.com:8443/oauth2/token?token={secret}"
             )
 
-    nhplug_auth._cached_token = None
-    nhplug_auth._token_expires_at = 0.0
+    lifecycle = nhplug_auth.NHPlugTokenLifecycle(
+        "https://api.nhplug.com:8443", "appkey", "appsecret", session=_Session()
+    )
     with pytest.raises(nhplug_auth.AuthError) as excinfo:
-        nhplug_auth.get_access_token(
-            "https://api.nhplug.com:8443", "appkey", "appsecret", session=_Session()
-        )
+        lifecycle.current()
 
     out = capsys.readouterr().out
     tb_text = "".join(traceback.format_exception(excinfo.value))
-    for leaked in (secret, "api.nhplug.com", "token="):
+    for leaked in (secret, "api.nhplug.com", "token=", "appkey", "appsecret"):
         assert leaked not in out
         assert leaked not in str(excinfo.value)
         assert leaked not in tb_text
-    assert "토큰 발급 타임아웃" in out
+    assert "ConnectionError" in str(excinfo.value)
+    assert _Session.posts == 1      # 네트워크 오류여도 토큰 발급 POST 는 재시도하지 않습니다
 
 
 # ── 4. 마스킹: 계좌/토큰/URL/원문 body 미노출 ─────────────────────────

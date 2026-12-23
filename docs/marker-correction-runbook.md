@@ -300,7 +300,7 @@ sha256sum .state.json     # §2-1 에서 기록한 원본 해시와 일치 확�
 - 1차와 2차 실행 **사이**에 거래가 돌아 새 캐시(`state-<broker>-demo-<run_id>`)가 생기면, 2차 실행의
   "최신 캐시 확인"에서 중단됩니다. 그러면 새 `restore_key`·`expect_file_sha256`·hash 로 **처음부터** 다시 해야 합니다.
   → 두 번의 실행은 **다음 거래 슬롯 전에** 끝냅니다.
-- 복구 잡은 거래와 같은 concurrency 그룹(`trade-<broker>-demo`)을 씁니다. 같은 그룹에서 **대기 중인 실행은
+- 복구 잡은 거래와 같은 concurrency 그룹(`trade-<broker>-demo`, NHPlug 는 Demo/Real 공통 `trade-nhplug-auth`)을 씁니다. 같은 그룹에서 **대기 중인 실행은
   새 실행이 들어오면 취소될 수 있으므로** (`cancel-in-progress: false` 여도 기존 대기 작업의 교체는 막지 못함)
   거래 슬롯(Demo 19:10~20:30Z 안팎) 시간대에는 복구를 돌리지 않습니다.
 

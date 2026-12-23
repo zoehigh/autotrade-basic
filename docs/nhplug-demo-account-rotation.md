@@ -146,7 +146,7 @@ uv run pytest tests/test_nhplug_expiry.py tests/test_nhplug_account_guard.py tes
         암호화 백업의 복호화 왕복·바이트·SHA 검증 후에만 `.state.json` 단일 경로를
         `state-v<epoch>-nhplug-demo-<run_id>` 키로 저장하고, 별도 fresh runner 에서 exact key hit,
         hash 및 guard 를 확인한다. expiry 북키핑 cache 는 읽기 전용 부재 조회만 하며 복원·저장·삭제하지 않는다.
-     4. install 전체는 `trade-nhplug-demo` concurrency 로 거래 및 다른 설치와 직렬화된다.
+     4. install 전체는 `trade-nhplug-auth` concurrency(NH Demo/Real 거래·복구 공통)로 거래 및 다른 설치와 직렬화된다.
         캐시 목록 조회는 페이지·`total_count` 완전성을 확인하지만 원자적 snapshot 은 아니므로,
         운영자는 설치 중 다른 cache writer/거래 dispatch 가 없도록 통제해야 한다. 어떤 단계든
         조회 불가·권한 오류·기존 cache·입력 불일치면 fail-closed 한다. 캐시 저장 후 fresh-runner

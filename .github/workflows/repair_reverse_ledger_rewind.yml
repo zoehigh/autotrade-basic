@@ -37,7 +37,7 @@ name: State 복구 - 리버스 원장 되돌리기 (수동 승인)
 #  - 실행 요약(Summary)에 복구 적용·독립 검증·캐시 저장·새 캐시 존재 확인 결과를 **따로** 남기고(실패해도 남김, 주문번호 원문 없음),
 #    마지막 `summary` 잡이 백업 실패로 apply 가 생략된 경우까지 포함한 전체 흐름의 최종 결과를 남깁니다
 #  - 감사용 해시(복구 전후 canonical hash·파일 SHA)는 별도 단계(`continue-on-error`)로 계산해, 계산 실패가 복구·검증 결과를 가리지 않습니다
-#  - 거래 워크플로와 같은 concurrency 그룹(trade-<broker>-demo) — 거래 실행과 동시에 돌지 않음
+#  - 거래 워크플로와 같은 concurrency 그룹(trade-<broker>-demo, NHPlug 는 trade-nhplug-auth) — 거래 실행과 동시에 돌지 않음
 #  - 모의(demo) 전용, main 브랜치에서만 실행
 #  - NHPlug Demo 의 캐시 키/최신 캐시 접두사는 설정된 epoch(NHPLUG_STATE_EPOCH)에서만 파생합니다
 #    (값 하드코딩 없음). 미설정/형식 오류면 캐시 조회·복원 전에 fail-closed 로 중단합니다.
@@ -131,7 +131,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ inputs.broker }}-demo
     concurrency:
-      group: trade-${{ inputs.broker }}-demo
+      group: ${{ inputs.broker == 'nhplug' && 'trade-nhplug-auth' || format('trade-{0}-demo', inputs.broker) }}
       cancel-in-progress: false
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
@@ -583,7 +583,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ inputs.broker }}-demo
     concurrency:
-      group: trade-${{ inputs.broker }}-demo
+      group: ${{ inputs.broker == 'nhplug' && 'trade-nhplug-auth' || format('trade-{0}-demo', inputs.broker) }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4

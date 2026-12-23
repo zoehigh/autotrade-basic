@@ -231,16 +231,17 @@ def test_install_lock_covers_whole_run_including_confirm_without_cancel():
     assert wf["concurrency"]["cancel-in-progress"] is False
     for name, job in wf["jobs"].items():
         assert "concurrency" not in job, name  # job 수준 락은 잡 종료 시 풀리므로 쓰지 않는다
-    assert _group_for("install") == "trade-nhplug-demo"
+    assert _group_for("install") == "trade-nhplug-auth"
     # generate_only 는 실행별 고유 그룹: 거래 그룹과 충돌하지 않고, 서로 다른 실행끼리도 충돌하지 않는다
     gen = _group_for("generate_only")
-    assert gen != "trade-nhplug-demo" and gen != _group_for("generate_only", "778")
-    assert _group_for("install", "778") == "trade-nhplug-demo"  # 설치 실행끼리는 같은 그룹 → 직렬화
+    assert gen != "trade-nhplug-auth" and gen != _group_for("generate_only", "778")
+    assert _group_for("install", "778") == "trade-nhplug-auth"  # 설치 실행끼리는 같은 그룹 → 직렬화
     # confirm 은 install 에 의존하는 같은 실행의 잡이다 (같은 workflow 락 아래)
     assert wf["jobs"]["confirm"]["needs"] == "install"
     assert "cancel-in-progress: true" not in WORKFLOW.read_text(encoding="utf-8")
     base = (ROOT / ".github" / "workflows" / "trade_base.yml").read_text(encoding="utf-8")
-    assert "group: trade-${{ inputs.broker }}-${{ inputs.broker_mode }}" in base  # nhplug/demo → trade-nhplug-demo
+    # nhplug(Demo/Real) → trade-nhplug-auth, 그 외 브로커 → trade-<broker>-<mode> (tests/test_nhplug_auth_concurrency_workflow.py)
+    assert "group: ${{ inputs.broker == 'nhplug' && 'trade-nhplug-auth' || format('trade-{0}-{1}', inputs.broker, inputs.broker_mode) }}" in base
     assert "cancel-in-progress: false" in base
 
 
