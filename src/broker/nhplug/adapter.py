@@ -507,9 +507,19 @@ class NHPlugBroker(Broker):
 
     def _token_and_ref(self):
         """(토큰, 캐시 세대 참조) — 참조가 없으면(None) 토큰 복구를 하지 않습니다."""
-        token = self._get_token()
+        # _auth 가 없으면(테스트가 _get_token 만 주입한 경우) 참조 없이 토큰만 돌려줍니다.
         auth = getattr(self, "_auth", None)
-        return token, (auth.ref_for(token) if auth is not None else None)
+        if auth is None:
+            return self._get_token(), None
+        # current() 는 token 과 generation 을 한 transaction/lock 에서 돌려줍니다 — ref_for 로
+        # 따로 다시 조회하면 그 사이 세대가 바뀌어 오래된 token + 다른 ref 가 섞일 수 있습니다.
+        try:
+            ref = auth.current()
+        except AuthError:
+            raise
+        except Exception as e:
+            raise BrokerError(f"NHPLUG 토큰 획득 실패 ({type(e).__name__})") from None
+        return ref.token, ref
 
     def _fail_auth_lifecycle(self, reason: str, rejected=None):
         auth = getattr(self, "_auth", None)

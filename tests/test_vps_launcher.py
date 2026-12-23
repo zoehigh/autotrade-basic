@@ -130,9 +130,27 @@ class Site:
         )
 
 
+_REAL_BOT_ENV = launcher.bot_env
+
+
 @pytest.fixture
-def site(tmp_path):
+def site(tmp_path, monkeypatch):
+    # 운영 launcher 는 RUNNER_TEMP 를 주지 않습니다(NH 파일 인증 저장소는 hosted 러너 전용).
+    # 이 하네스는 NH 단계 흐름을 검증하려고 테스트 안에서만 임시 RUNNER_TEMP 를 주입합니다.
+    def with_runner_temp(*args, **kwargs):
+        env = _REAL_BOT_ENV(*args, **kwargs)
+        env["RUNNER_TEMP"] = env["TMPDIR"]
+        return env
+    monkeypatch.setattr(launcher, "bot_env", with_runner_temp)
     return Site(tmp_path)
+
+
+def test_real_launcher_bot_env_never_provides_runner_temp(tmp_path):
+    """VPS 경로에서 NH 파일 토큰 저장소를 켜지 않는다 — 실제 bot_env 는 RUNNER_TEMP 를 넣지 않는다."""
+    run_dir = tmp_path / "run"
+    env = _REAL_BOT_ENV({}, {}, tmp_path / "release", run_dir, tmp_path / "acct", "rid", "rev")
+    assert "RUNNER_TEMP" not in env
+    assert "NHPLUG_AUTH_STORE_DIR" not in env
 
 
 @pytest.fixture

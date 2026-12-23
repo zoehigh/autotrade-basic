@@ -961,3 +961,28 @@ def test_close_refuses_symlink_and_foreign_names(base):
     with pytest.raises(store_mod.NHPlugAuthStoreError):
         store_mod.close_store(os.path.join(base, "victim"))
     assert os.path.isdir(target)
+
+
+# ── 리뷰 보완: _token_and_ref 는 current() 의 단일 snapshot 만 씁니다 ─────────
+
+@pytest.mark.parametrize("backend", ["file", "memory"])
+def test_token_and_ref_uses_single_current_snapshot(monkeypatch, store, backend):
+    """current() 직후 세대가 바뀌어도(ref_for 가 None/다른 ref) token 과 ref 가 같은 snapshot 이어야 한다."""
+    http = FakeHTTP(token=[_token_ok(1)])
+    if backend == "file":
+        broker = _make_broker(monkeypatch, http, env_dir=store)
+        assert isinstance(broker._auth, store_mod.NHPlugFileTokenLifecycle)
+    else:
+        auth_mod._TOKEN_CACHE.clear()
+        broker = _make_broker(monkeypatch, http)
+        assert isinstance(broker._auth, auth_mod.NHPlugTokenLifecycle)
+
+    def racing_ref_for(token):
+        raise AssertionError("ref_for 를 별도로 호출하면 snapshot 이 갈라진다")
+    monkeypatch.setattr(broker._auth, "ref_for", racing_ref_for)
+
+    token, ref = broker._token_and_ref()
+    assert token == _token(1)
+    assert ref is not None and ref.token == token
+    assert ref.generation == broker._auth.current().generation
+    assert len(http.token_posts) == 1
