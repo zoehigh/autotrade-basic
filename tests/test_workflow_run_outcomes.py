@@ -123,7 +123,14 @@ def run_bot_step(
     out.write_text("")
     log = tmp_path / "calls.log"
     log.write_text("")
+    # NH 는 run_lifecycle.sh 가 RUNNER_TEMP 아래에 인증 임시 저장소를 만듭니다 (Actions 가 주는 값 흉내).
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir(exist_ok=True)
     full_env = {
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": "4242",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_JOB": "run-trade",
         "PATH": f"{_fake_bin(tmp_path)}:/usr/bin:/bin",
         "GITHUB_OUTPUT": str(out),
         "STUB_CONFIG": json.dumps(config),

@@ -269,6 +269,57 @@ run_legacy_bot() {
 }
 # ══ 게이트 끝 ══════════════════════════════════════════════════════════════
 
+# ══ NH 인증 임시 저장소 (NH 전용 — 설명: docs/agents/brokers.md 'NH 인증 임시 파일 저장소') ══
+# 이 스크립트 실행 하나 = NH LIFECYCLE 하나입니다. SETTLE/PREVIEW/APPROVE/EXECUTE/VERIFY 는 서로 다른
+# 프로세스라서, 토큰 발급 POST 상한(LIFECYCLE 전체 2회)을 지키려면 예산·토큰·latch 를 파일로 공유해야 합니다.
+#  - 저장소는 `$RUNNER_TEMP/nhplug-auth-<run>-<attempt>-<job>/` (0700, 파일 0600) 이고 **여기서 한 번만** 만듭니다.
+#    같은 키로 다시 만들려 하면(재실행·중복 호출) 실패합니다 — 발급 횟수가 되돌려지지 않게 하기 위함입니다.
+#  - 봇 프로세스에는 **경로 하나(NHPLUG_AUTH_STORE_DIR)** 만 넘깁니다. 토큰은 env·로그·output 에 나오지 않습니다.
+#  - 정상/실패/INT·TERM·HUP 종료 때 지웁니다. SIGKILL·러너 강제 종료는 즉시 삭제를 보장하지 않습니다
+#    (러너 임시 디렉터리 정리 + 다음 init 의 stale 정리가 근거; 즉시 삭제로 간주하지 마세요).
+#  - NH 가 아니거나 TRADE_MODE=REPAIR 이면 만들지 않고 기존 동작 그대로입니다.
+nh_auth_dir=""
+nh_auth_lease_fd=""
+nh_auth_close() {
+  local dir="$nh_auth_dir"
+  [[ -n "$dir" ]] || return 0
+  nh_auth_dir=""
+  # 정상 경로: 안전 삭제 (claim 표식 `.init` 은 남아 재초기화를 막습니다). 실패하면 이름 규칙을 확인한 뒤 직접 지웁니다.
+  if ! uv run python ops/nhplug_auth_store.py close "$dir" 2>/dev/null; then
+    case "$dir" in
+      "${RUNNER_TEMP:-/nonexistent}"/nhplug-auth-*)
+        if [[ -d "$dir" && ! -L "$dir" ]]; then rm -rf --one-file-system -- "$dir" 2>/dev/null || true; fi ;;
+    esac
+  fi
+}
+broker_norm=$(printf '%s' "${BROKER:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+if [[ "$broker_norm" == "nhplug" && "$live_norm" != "REPAIR" ]]; then
+  trap 'rc=$?; nh_auth_close; exit $rc' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  nh_auth_fail() {
+    echo "::error::NH 인증 임시 저장소를 준비하지 못했습니다 ($1) — 직접 발급으로 우회하지 않고 봇 실행 전에 중단합니다 (브로커 호출·주문·state 변경 없음)."
+    set_outcome NOT_STARTED "NH 인증 저장소 준비 실패"
+    exit 1
+  }
+  [[ -z "${NHPLUG_AUTH_STORE_DIR:-}" ]] || nh_auth_fail "NHPLUG_AUTH_STORE_DIR 가 이미 설정됨(재초기화 금지)"
+  [[ -n "${RUNNER_TEMP:-}" ]] || nh_auth_fail "RUNNER_TEMP 없음"
+  command -v flock >/dev/null 2>&1 || nh_auth_fail "flock 없음"
+  if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
+    nh_auth_key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}"
+  else
+    nh_auth_key="${RUN_ID:-}-${RETRY_NUM:-0}"
+  fi
+  nh_auth_dir=$(uv run python ops/nhplug_auth_store.py init --base "$RUNNER_TEMP" --key "$nh_auth_key") \
+    || { nh_auth_dir=""; nh_auth_fail "init 실패"; }
+  # lease: 이 셸(과 자식)이 살아 있는 동안 flock 을 쥐어, 다른 실행의 stale 정리가 지우지 못하게 합니다.
+  exec {nh_auth_lease_fd}<"$nh_auth_dir/lease" || nh_auth_fail "lease 열기 실패"
+  flock -n "$nh_auth_lease_fd" || nh_auth_fail "lease 잠금 실패"
+  export NHPLUG_AUTH_STORE_DIR="$nh_auth_dir"
+  echo "[NH 인증] lifecycle 임시 저장소 준비 완료 (토큰 발급 POST 상한 2회, 경로 비공개)"
+fi
+
 # ── 단일 단계 / 레거시 실행 ───────────────────────────────────
 # RUN_PHASE 가 비어 있으면 레거시 통합 실행입니다 (DRY 미리보기 전용 — LIVE 는 봇이 차단).
 # 단일 단계(APPROVE/EXECUTE/VERIFY)는 대상이 여러 개면 쉼표로 구분해 순서대로 실행합니다.

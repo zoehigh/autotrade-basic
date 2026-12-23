@@ -56,6 +56,7 @@ from broker.market_utils import (
 from log_mask import mask_odno
 from broker.nhplug.session import NHPlugSession
 from broker.nhplug.auth import LIVE_DOMAIN, NHPlugAuthLifecycleError, NHPlugTokenLifecycle
+from broker.nhplug.auth_store import NHPlugFileTokenLifecycle, store_dir_from_env
 from broker.nhplug.exchange import convert_exchange_code, get_api_exchange_code
 from broker.nhplug.order_types import (
     get_ord_dvsn,
@@ -457,13 +458,26 @@ class NHPlugBroker(Broker):
         )
         # 인증 lifecycle — 이 인스턴스 전체에서 토큰 발급 POST 최대 2회(최초 1 + 조회 복구 1).
         # 토큰 발급은 항상 운영 도메인(self._live_domain)에서 수행합니다.
-        self._auth = NHPlugTokenLifecycle(
-            domain=self._live_domain,
-            app_key=self._app_key,
-            app_secret=self._app_secret,
-            timeout=self._session.timeout,
-            session=self._session,
-        )
+        # NH LIFECYCLE(run_lifecycle.sh)에서는 phase 프로세스들이 전용 임시 파일 저장소로 예산을
+        # 공유합니다 (NHPLUG_AUTH_STORE_DIR). 저장소 오류 시 직접 발급으로 우회하지 않습니다.
+        store_dir = store_dir_from_env()
+        if store_dir:
+            self._auth = NHPlugFileTokenLifecycle(
+                store_dir,
+                domain=self._live_domain,
+                app_key=self._app_key,
+                app_secret=self._app_secret,
+                timeout=self._session.timeout,
+                session=self._session,
+            )
+        else:
+            self._auth = NHPlugTokenLifecycle(
+                domain=self._live_domain,
+                app_key=self._app_key,
+                app_secret=self._app_secret,
+                timeout=self._session.timeout,
+                session=self._session,
+            )
 
         # rate-limit: 실전/모의 공통으로 보수적 대기 (모의 1회/초 기준)
         self._rate_limit_wait = 0.05 if self._mode == "real" else 1.0
@@ -500,7 +514,12 @@ class NHPlugBroker(Broker):
     def _fail_auth_lifecycle(self, reason: str, rejected=None):
         auth = getattr(self, "_auth", None)
         if auth is not None:
-            auth.fail(reason, rejected)
+            try:
+                auth.fail(reason, rejected)
+            except AuthError:
+                # 저장소 오류여도 호출자가 이어서 올리는 예외(주문 OrderError — fence 유지 등)를
+                # 덮어쓰지 않습니다. 저장소가 망가졌으면 이후 모든 호출이 어차피 fail-closed 입니다.
+                pass
 
     def _read_query(
         self,

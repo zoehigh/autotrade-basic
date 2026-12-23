@@ -281,6 +281,8 @@ def bot_env(config, secrets, release, run_dir, account_dir, run_id, revision):
         "GITHUB_OUTPUT": str(run_dir / "outputs"),
         # 6시간 제한이 있는 GitHub hosted 러너가 아닙니다. 시간 상한은 런처가 둡니다.
         "RUNNER_ENVIRONMENT": "self-hosted",
+        # NH LIFECYCLE 인증 임시 저장소(ops/run_lifecycle.sh)의 상위 디렉터리 — 실행별 tmp 입니다.
+        "RUNNER_TEMP": str(run_dir / "tmp"),
         # 읽기 전용 release 의 가상환경을 그대로 씁니다 (설치·동기화 금지).
         "UV_PROJECT": str(release),
         "UV_NO_SYNC": "1",

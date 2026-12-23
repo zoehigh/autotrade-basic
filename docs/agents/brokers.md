@@ -126,7 +126,27 @@ uv run pytest tests/test_broker_preflight.py -v
     두 슬롯 시간을 겹치지 않게 dispatch 하세요.
   - 테스트는 **정적 YAML 검사**만 합니다. 실제 hosted 러너의 대기/교체 동작은 workflow 를 실행해야 확인되며 이번 범위에서 실행하지 않았습니다.
   - concurrency 는 **같은 저장소 안에서만** 유효합니다. 다른 저장소/프로젝트·VPS(`ops/vps/launcher.py` 계좌 flock)·로컬 실행과는 직렬화되지 않습니다.
-  - LIFECYCLE job 은 단계(SETTLE/PREVIEW/APPROVE/EXECUTE/VERIFY)를 **별도 프로세스**로 실행하므로 각 단계가 별도 lifecycle(각 최대 2 POST)입니다.
+  - LIFECYCLE job 은 단계(SETTLE/PREVIEW/APPROVE/EXECUTE/VERIFY)를 **별도 프로세스**로 실행합니다. 메모리 lifecycle 만으로는 단계마다 2 POST 가
+    되므로, `ops/run_lifecycle.sh` 가 만드는 **임시 파일 저장소**(아래)로 한 실행(LIFECYCLE 전체)의 상한을 2회로 공유합니다.
+
+### NH 인증 임시 파일 저장소 (LIFECYCLE 전체 발급 POST ≤ 2)
+
+코드: `src/broker/nhplug/auth_store.py`, CLI `ops/nhplug_auth_store.py`, 부트스트랩 `ops/run_lifecycle.sh`(NH 블록), 테스트 `tests/test_nhplug_auth_store.py`.
+
+- **사용 조건**: `ops/run_lifecycle.sh` 가 `BROKER=nhplug` 이고 `TRADE_MODE!=REPAIR` 일 때만 만들고, 봇 프로세스에는 **경로 하나**
+  (`NHPLUG_AUTH_STORE_DIR`)만 export 합니다(토큰/소켓/키 없음, workflow YAML 에는 이 이름이 없음). 어댑터는 이 env 가 있을 때만
+  `NHPlugFileTokenLifecycle` 을 씁니다. env 가 없는 직접 CLI 실행·REPAIR·다른 브로커·`verify.yml`·NH 수동 state 설치·backup 은 기존 메모리 lifecycle/동작 그대로입니다.
+- **위치·권한**: `$RUNNER_TEMP/nhplug-auth-<run_id>-<attempt>-<job>/`(0700), `auth-state.json`·`init.done`·`lock`·`lease` 모두 0600·본인 소유·nlink 1·심볼릭 링크 금지.
+  VPS launcher 는 `RUNNER_TEMP=<run_dir>/tmp` 를 줍니다(키는 `RUN_ID-RETRY_NUM`). `RUNNER_TEMP`/`flock` 이 없으면 봇 실행 전에 `NOT_STARTED` 로 중단합니다(직접 발급으로 우회하지 않음).
+- **토큰 디스크 예외**: 토큰·만료·발급 횟수·generation·sticky latch 는 **이 전용 파일에만** 둡니다. 앱 키/시크릿은 저장하지 않고(자격증명 대조는 lifecycle 전용 salt 의 HMAC 지문) env·로그·Actions cache/artifact/output·state 에 토큰을 내보내지 않습니다.
+- **예산**: 실제 OAuth POST ≤ 2(최초 1 + 조회 복구 1). **POST 직전에 `fsync` 로 내구성 있게 먼저 차감**하고, 차감을 저장하지 못하면 POST 하지 않습니다. 실패·타임아웃·연결 끊김·프로세스 사망(POST 도중)도 횟수에 포함되고
+  이후 phase 는 발급하지 않습니다(`initial_used` 인데 유효 토큰 없음 → sticky). 복구는 조회 allowlist 에서만 1회 + 같은 조회 1회 재시도. 복구 발급/재시도 실패는 공유 latch 를 sticky fail 로 만듭니다.
+  주문/정정/취소는 자동 토큰 복구·재전송 0회이고 기존 `OrderError`(fence 유지) 동작을 그대로 올립니다(latch 저장이 실패해도 그 예외를 덮지 않음).
+- **init 은 lifecycle 당 1번**: `<이름>.init` claim 표식을 `O_EXCL` 로 먼저 만들고 `mkdir`(원자적) → 상태 파일 → `init.done` 표식 순입니다. 같은 키로 두 번째 init(중복 호출·재시작·디렉터리 삭제 후 재시도)은 실패합니다
+  (claim 표식은 정리 때도 남김). 표식 이후 상태/표식/lock 의 누락·손상·권한 위반은 재초기화 없이 `NHPlugAuthStoreError` 로 즉시 fail-closed — **읽는 쪽은 파일/디렉터리를 만들지 않습니다.**
+- **잠금**: 프로세스 내부 `_THREAD_LOCK` → `lock` 파일 `flock`(발급 POST 구간 포함, 120초 대기 상한). 상태는 임시 파일→fsync→rename→디렉터리 fsync 로만 바꿉니다. `lease` 는 잠금 순서에 참여하지 않고 stale 정리 판별에만 씁니다.
+- **정리**: 정상·실패·INT/TERM/HUP 종료는 셸 trap 이 디렉터리를 지웁니다. **SIGKILL·러너 강제 종료는 즉시 삭제를 보장하지 않습니다** — 러너 임시 디렉터리 정리(러너 동작이며 이 저장소에서 검증하지 않음)와 다음 init 의
+  `sweep_stale` 이 근거입니다. `sweep_stale` 은 이름 규칙 + 본인 uid + 일반 디렉터리 + mtime 1시간 경과 + `lease` 비차단 flock 성공을 모두 만족할 때만 지웁니다(살아 있는 lifecycle 의 셸/자식이 lease 를 쥠).
 
 ## 브로커·주문이력 관련 NOTES 항목 (원문: NOTES)
 
