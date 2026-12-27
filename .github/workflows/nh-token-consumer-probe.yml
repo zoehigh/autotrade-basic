@@ -1,0 +1,52 @@
+name: NH SFTP consumer synthetic probe
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: nh-sftp-consumer-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: nh-token-consumer
+    steps:
+      - name: Synthetic SFTP probe
+        shell: bash
+        env:
+          PRIVATE_KEY: ${{ secrets.NH_SFTP_PRIVATE_KEY }}
+          HOST: ${{ vars.NH_SFTP_HOST }}
+          PORT: ${{ vars.NH_SFTP_PORT }}
+          USER_NAME: ${{ vars.NH_SFTP_USER }}
+          HOST_KEY: ${{ vars.NH_SFTP_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          [[ "$USER_NAME" == "nh-token-reader-nhplug" ]]
+          [[ "$PORT" == 22 && "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ -n "$PRIVATE_KEY" && -n "$HOST_KEY" ]]
+          printf '%s\n' "$PRIVATE_KEY" > "$d/key"
+          unset PRIVATE_KEY
+          # Accept a single pinned Ed25519 public key or known_hosts entry.
+          [[ "$HOST_KEY" != *$'\n'* ]]
+          read -r a b c rest <<< "$HOST_KEY"
+          if [[ "$a" == ssh-ed25519 ]]; then
+            key="$b"
+          elif [[ "$a" == "$HOST" && "$b" == ssh-ed25519 ]]; then
+            key="$c"
+          else
+            echo "Unsupported pinned host key format"; exit 1
+          fi
+          [[ "$key" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+          printf '%s ssh-ed25519 %s\n' "$HOST" "$key" > "$d/known_hosts"
+          ssh-keygen -l -f "$d/known_hosts" >/dev/null
+          cd "$d"
+          sftp_cmd() {
+            sftp -q -F /dev/null -b - -P "$PORT" -i "$d/key" -oBatchMode=yes -oIdentitiesOnly=yes -oStrictHostKeyChecking=yes -oUserKnownHostsFile="$d/known_hosts" -oGlobalKnownHostsFile=/dev/null -oHostKeyAlgorithms=ssh-ed25519 -oConnectTimeout=10 -oConnectionAttempts=1 "$USER_NAME@$HOST"
+          }
+          printf 'get /data/sftp-read-probe.txt read.txt\n' | sftp_cmd
+          printf '%s\n' 'NH-P2-D synthetic SFTP read probe; not a token.' > expected.txt
+          cmp -s read.txt expected.txt
+          echo "PASS: pinned SFTP authentication and synthetic read"
