@@ -156,6 +156,13 @@ class TestContractAlignment:
                 scope=SCOPE, credential=CRED,
             )
 
+    def test_token_snapshot_hides_token_in_repr(self):
+        snapshot = TokenSnapshot("SECRET_TOKEN_VALUE", GEN1, 1000.0)
+        assert "SECRET_TOKEN_VALUE" not in repr(snapshot)
+        assert "SECRET_TOKEN_VALUE" not in str(snapshot)
+        assert snapshot.token == "SECRET_TOKEN_VALUE"
+        assert snapshot.generation == GEN1
+
     def test_session_post_is_blocked(self):
         session = NHPlugSession(LIVE_DOMAIN, APP_KEY, APP_SECRET)
         with pytest.raises(AuthError, match="독립 토큰 발급 금지"):

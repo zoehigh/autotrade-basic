@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from broker.base import AuthError
@@ -154,7 +154,7 @@ class ConsumerStateStore:
 
 @dataclass(frozen=True)
 class TokenSnapshot:
-    token: str
+    token: str = field(repr=False)
     generation: str
     issued_at: float = 0
 
