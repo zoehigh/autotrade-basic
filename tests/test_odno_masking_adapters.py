@@ -271,9 +271,11 @@ def _nhplug_broker(monkeypatch):
     )
     monkeypatch.setattr(config, "BROKER_MODE", "real", raising=False)
     monkeypatch.setattr(config, "HTTP_TIMEOUT", (10, 30), raising=False)
+    from broker.nhplug.shared_token import TokenSnapshot
     broker = NHPlugBroker()
     broker._mode = "real"
     monkeypatch.setattr(broker, "_get_token", lambda: "TEST_TOKEN")
+    monkeypatch.setattr(broker, "_get_token_snapshot", lambda: TokenSnapshot("TEST_TOKEN", "1" * 32, 1.0))
     return broker
 
 

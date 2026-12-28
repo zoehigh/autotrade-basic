@@ -102,7 +102,9 @@ def _broker(
     broker._domain = domain
     broker._live_domain = live_domain
     broker._rate_limit_wait = 0
+    from broker.nhplug.shared_token import TokenSnapshot
     broker._get_token = lambda: "SECRET_TOKEN"
+    broker._get_token_snapshot = lambda: TokenSnapshot("SECRET_TOKEN", "1" * 32, 1.0)
     broker._session = _FakeSession(responses)
     return broker
 
@@ -449,6 +451,7 @@ def test_auth_error_fails_closed_as_account_fault():
         raise adapter_mod.AuthError("auth failed")
 
     broker._get_token = _raise_auth
+    broker._get_token_snapshot = _raise_auth
     with pytest.raises(AccountFaultError) as excinfo:
         broker.validate_account()
     assert excinfo.value.reason == "auth"
@@ -516,24 +519,21 @@ def test_order_network_error_is_sanitized_without_retry(monkeypatch):
     assert len(broker._session.calls) == 1
 
 
-def test_token_network_retry_does_not_leak_secret(monkeypatch, capsys):
-    """계좌 사전검증의 토큰 발급 경로도 원문 URL/토큰을 로그·예외에 남기지 않습니다."""
+def test_shared_token_consumer_blocks_without_leaking_secret(monkeypatch, capsys):
+    """공유 토큰 Consumer 차단 시 원문 URL/토큰을 로그·예외에 남기지 않습니다."""
     from broker.nhplug import auth as nhplug_auth
+    from broker.nhplug.shared_token import SharedStateError
 
-    monkeypatch.setattr(nhplug_auth.time, "sleep", lambda *_a, **_k: None)
     secret = "SECRET_AUTH_TOKEN_VALUE"
 
-    class _Session:
-        def post(self, *_args, **_kwargs):
-            raise requests.exceptions.ConnectionError(
-                f"failed https://api.nhplug.com:8443/oauth2/token?token={secret}"
-            )
+    class _DenyStore:
+        def read(self):
+            raise SharedStateError(f"failed https://api.nhplug.com:8443/oauth2/token?token={secret}")
 
-    nhplug_auth._cached_token = None
-    nhplug_auth._token_expires_at = 0.0
+    consumer = nhplug_auth.SharedTokenConsumer("appkey", "appsecret", store=_DenyStore())
     with pytest.raises(nhplug_auth.AuthError) as excinfo:
         nhplug_auth.get_access_token(
-            "https://api.nhplug.com:8443", "appkey", "appsecret", session=_Session()
+            "https://api.nhplug.com:8443", "appkey", "appsecret", consumer=consumer
         )
 
     out = capsys.readouterr().out
@@ -542,7 +542,6 @@ def test_token_network_retry_does_not_leak_secret(monkeypatch, capsys):
         assert leaked not in out
         assert leaked not in str(excinfo.value)
         assert leaked not in tb_text
-    assert "토큰 발급 타임아웃" in out
 
 
 # ── 4. 마스킹: 계좌/토큰/URL/원문 body 미노출 ─────────────────────────

@@ -7,6 +7,8 @@ NHPLUG API는 OAuth2 Bearer 토큰 + x-client-id/x-client-secret 헤더를 사�
 import certifi
 import requests
 
+from broker.base import AuthError
+
 
 class NHPlugSession:
     """
@@ -96,13 +98,8 @@ class NHPlugSession:
         )
 
     def post(self, url: str, **kwargs) -> requests.Response:
-        """
-        토큰 발급 등 외부 URL용 POST 래퍼.
-
-        auth.py에서 form-data 토큰 발급 시 사용합니다.
-        """
-        kwargs.setdefault("timeout", self._timeout)
-        return self._session.post(url, **kwargs)
+        """독립 토큰 발급 경로 차단 — 공유 토큰 Consumer만 사용합니다."""
+        raise AuthError("NHPLUG 독립 토큰 발급 금지 — 공유 토큰 Consumer를 사용하세요")
 
     def close(self):
         """HTTP 세션을 종료합니다."""

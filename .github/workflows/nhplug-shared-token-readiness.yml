@@ -1,0 +1,55 @@
+name: NHPLUG shared token consumer readiness
+# NH-P3-E: nh-token-consumer Environment의 Reader 설정을 재사용하는 읽기 전용 준비 점검.
+# 계좌 APP KEY/SECRET은 포함하지 않으며, 거래 Workflow를 활성화하지 않습니다.
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: nhplug-shared-token-readiness
+  cancel-in-progress: false
+jobs:
+  readiness:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: nh-token-consumer
+    steps:
+      - name: Read-only v3 shared state readiness
+        shell: bash
+        env:
+          PRIVATE_KEY: ${{ secrets.NH_SFTP_PRIVATE_KEY }}
+          HOST: ${{ vars.NH_SFTP_HOST }}
+          PORT: ${{ vars.NH_SFTP_PORT }}
+          USER_NAME: ${{ vars.NH_SFTP_USER }}
+          HOST_KEY: ${{ vars.NH_SFTP_HOST_KEY }}
+          SCOPE_DIGEST: ${{ vars.NHPLUG_SCOPE_DIGEST }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf -- "$d"' EXIT
+          [[ "$USER_NAME" == "nh-token-reader-nhplug" ]]
+          [[ "$PORT" == 22 && "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          [[ -n "$PRIVATE_KEY" && -n "$HOST_KEY" && "$SCOPE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s\n' "$PRIVATE_KEY" > "$d/key"
+          unset PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null 2>&1
+          read -r a b c rest <<< "$HOST_KEY"
+          if [[ "$a" == ssh-ed25519 ]]; then
+            key="$b"
+          elif [[ "$a" == "$HOST" && "$b" == ssh-ed25519 ]]; then
+            key="$c"
+          else
+            echo "Unsupported pinned host key format"; exit 1
+          fi
+          [[ "$key" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+          printf '%s ssh-ed25519 %s\n' "$HOST" "$key" > "$d/known_hosts"
+          ssh-keygen -l -f "$d/known_hosts" >/dev/null
+          printf 'get /data/token-v3-%s.json state.json\n' "$SCOPE_DIGEST" | \
+            sftp -q -F /dev/null -b - -P "$PORT" -i "$d/key" \
+              -oBatchMode=yes -oPasswordAuthentication=no -oKbdInteractiveAuthentication=no \
+              -oClearAllForwardings=yes -oIdentitiesOnly=yes -oStrictHostKeyChecking=yes \
+              -oUserKnownHostsFile="$d/known_hosts" -oGlobalKnownHostsFile=/dev/null \
+              -oHostKeyAlgorithms=ssh-ed25519 -oConnectTimeout=10 -oConnectionAttempts=1 \
+              "$USER_NAME@$HOST"
+          python3 -c 'import json,sys,time; s=json.load(open(sys.argv[1],encoding="utf-8")); assert s.get("version")==3 and s.get("issuance_status") in ("ready","pending"); now=time.time(); print("NHPLUG shared token readiness:", "READY" if (s["issuance_status"]=="ready" and not s["invalid"] and s["exp"]>now+60 and s["blocked_until"]<=now) else "HOLD")' "$d/state.json"

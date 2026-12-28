@@ -2284,12 +2284,12 @@ class TestNHPlugBrokerContract(BrokerContractTest):
     # ── 토큰 발급 도메인 (항상 운영 도메인) ────────────────────────────
 
     def test_get_token_uses_live_domain_in_demo(self):
-        """데모 모드에서도 토큰 발급은 운영 도메인으로 요청되어야 합니다."""
+        """데모 모드에서도 공유 토큰 범위는 운영 도메인 기준이어야 합니다."""
         captured = {}
 
-        def _fake_get_access_token(domain, app_key, app_secret, timeout, session):
+        def _fake_get_token_snapshot(domain, app_key, app_secret, *, consumer=None):
             captured["domain"] = domain
-            return "mock_token"
+            return MagicMock(token="mock_token", generation="1" * 32, issued_at=1.0)
 
         from broker.nhplug.adapter import NHPlugBroker
         with patch("config.BROKER_MODE", "demo"), patch("config.BROKER_CONFIG", {
@@ -2300,52 +2300,53 @@ class TestNHPlugBrokerContract(BrokerContractTest):
             "domain": "https://moapi.nhplug.com:8443",
             "live_domain": "https://api.nhplug.com:8443",
         }), patch(
-            "broker.nhplug.adapter.get_access_token",
-            side_effect=_fake_get_access_token,
+            "broker.nhplug.adapter.get_token_snapshot",
+            side_effect=_fake_get_token_snapshot,
         ):
             broker = NHPlugBroker()
             broker._rate_limit_wait = 0
             broker.get_stock_price("TQQQ", "NAS")
 
-        # 모의투자 도메인(moapi)이 아닌 운영 도메인으로 토큰을 요청해야 합니다.
         assert captured["domain"] == "https://api.nhplug.com:8443"
 
-    def test_get_access_token_uses_live_domain_url(self):
-        """get_access_token은 모의 도메인을 전달받아도 운영 도메인 URL로 토큰을 요청해야 합니다."""
+    def test_get_access_token_reads_shared_state_without_issuance(self):
+        """get_access_token은 독립 발급 없이 운영 도메인 기준 scope의 공유 상태를 읽습니다."""
+        import tempfile
+        import time
         from broker.nhplug import auth as nhplug_auth
+        from broker.nhplug.shared_token import credential_digest, scope_digest
 
-        # 전역 토큰 캐시 초기화 (이전 테스트의 캐시 영향 방지)
-        nhplug_auth._cached_token = None
-        nhplug_auth._token_expires_at = 0.0
+        app_key, app_secret = "test", "test"
+        scope = scope_digest(app_key)
+        cred = credential_digest(app_key, app_secret)
+        state = {
+            "version": 3, "credential": cred, "token": "mock_token",
+            "generation": "1" * 32, "exp": time.time() + 3600, "invalid": False,
+            "issue_not_before": 0, "blocked_until": 0, "issuance_status": "ready",
+            "issuance_attempted_at": 1.0,
+        }
 
-        captured = {}
+        class _Store:
+            def read(self):
+                return dict(state)
 
-        def _fake_post(url, **kwargs):
-            captured["url"] = url
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.ok = True
-            resp.raise_for_status = MagicMock()
-            resp.json.return_value = {
-                "access_token": "mock_token",
-                "expires_in": 86400,
-            }
-            return resp
-
-        mock_session = MagicMock()
-        mock_session.post.side_effect = _fake_post
-
-        token = nhplug_auth.get_access_token(
-            domain="https://moapi.nhplug.com:8443",
-            app_key="test",
-            app_secret="test",
-            timeout=(10, 30),
-            session=mock_session,
+        consumer = nhplug_auth.SharedTokenConsumer(
+            app_key, app_secret, store=_Store(), config_root="/nonexistent"
         )
-
+        with tempfile.TemporaryDirectory() as d:
+            consumer._config_root = d
+            mock_session = MagicMock()
+            token = nhplug_auth.get_access_token(
+                domain="https://moapi.nhplug.com:8443",
+                app_key=app_key,
+                app_secret=app_secret,
+                timeout=(10, 30),
+                session=mock_session,
+                consumer=consumer,
+            )
         assert token == "mock_token"
-        # 모의투자 도메인을 전달해도 운영 도메인 URL로 발급 요청이 가야 합니다.
-        assert captured["url"] == "https://api.nhplug.com:8443/oauth2/token"
+        assert scope == scope_digest(app_key, "https://api.nhplug.com:8443")
+        mock_session.post.assert_not_called()
 
     # ── 시세 API 운영 서버 라우팅 (모의 서버는 시세 미지원) ────────────
 

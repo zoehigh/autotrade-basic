@@ -81,7 +81,9 @@ def _broker(responses):
     broker._mode = "demo"
     broker._acct_type = "03"
     broker._account_no = "12345678901"
+    from broker.nhplug.shared_token import TokenSnapshot
     broker._get_token = lambda: "token"
+    broker._get_token_snapshot = lambda: TokenSnapshot("token", "1" * 32, 1.0)
     broker._session = _FakeSession(responses)
     return broker
 
@@ -135,13 +137,13 @@ def test_http_400_rsp_envelope_preserves_status_code_and_message():
 def test_http_400_error_envelope_preserves_status_code_and_message():
     error = _request_error(_HTTPResp({
         "error": {"code": "E-AUTH", "message": "토큰이 만료되었습니다"},
-    }, status=401))
+    }, status=400))
 
     text = str(error)
-    assert error.status == 401
+    assert error.status == 400
     assert error.code == "E-AUTH"
     assert error.source == "error"
-    assert "status=401" in text and "E-AUTH" in text and "토큰이 만료되었습니다" in text
+    assert "status=400" in text and "E-AUTH" in text and "토큰이 만료되었습니다" in text
 
 
 def test_malformed_json_does_not_leak_raw_body_or_url():
@@ -229,7 +231,7 @@ def test_account_and_token_inside_user_message_are_masked():
     )
     error = _request_error(_HTTPResp({
         "message": {"msg_code": "AUTH", "usr_msg": usr_msg},
-    }, status=401))
+    }, status=400))
 
     text = str(error)
     for secret in (
@@ -314,7 +316,7 @@ def test_escaped_quote_secret_in_error_code_is_sanitized():
     # 코드 속성도 같은 정제 헬퍼를 공유해 잔존물이 없어야 합니다.
     error = _request_error(_HTTPResp({
         "error": {"code": '{"access_token":"FIRST\\"LEAK"}', "message": "권한 없음"},
-    }, status=401))
+    }, status=400))
 
     assert "LEAK" not in error.code
     assert "FIRST" not in error.code
@@ -324,7 +326,7 @@ def test_escaped_quote_secret_in_error_code_is_sanitized():
 def test_http_error_code_attribute_is_sanitized_and_bounded():
     error = _request_error(_HTTPResp({
         "error": {"code": "appkey=CODESECRET" + "x" * 200, "message": "권한 없음"},
-    }, status=401))
+    }, status=400))
 
     assert "CODESECRET" not in error.code
     assert len(error.code) <= 64
@@ -376,7 +378,7 @@ def test_history_wrapped_traceback_does_not_leak_secret(monkeypatch):
             "msg_code": "appkey=CODESECRET",
             "usr_msg": "acct 12345678901 https://api.example/x?token=TRACESECRET",
         },
-    }, status=401)])
+    }, status=400)])
 
     with pytest.raises(NHPlugPagingError) as excinfo:
         broker.get_order_history("SOXL", "AMS", days=0)
@@ -474,7 +476,7 @@ def test_http_error_code_secret_not_leaked_in_str_attr_or_traceback():
     # str / NHPlugHTTPError.code / formatted traceback 3곳 모두 원문이 남지 않아야 합니다.
     error = _request_error(_HTTPResp({
         "error": {"code": "appkey=SECRET", "message": "권한 없음"},
-    }, status=401))
+    }, status=400))
 
     assert isinstance(error, NHPlugHTTPError)
     assert "SECRET" not in str(error)
@@ -508,10 +510,10 @@ def test_history_error_wrap_includes_day_symbol_status_and_code(monkeypatch):
     monkeypatch.setattr(adapter_mod, "get_kst_now", lambda: fixed)
     broker = _broker([_HTTPResp({
         "message": {
-            "msg_code": "AUTH401",
+            "msg_code": "AUTH400",
             "usr_msg": "인증 실패 acct=12345678-01 odno=123456789012",
         },
-    }, status=401)])
+    }, status=400)])
 
     with pytest.raises(NHPlugPagingError) as excinfo:
         broker.get_order_history("SOXL", "AMS", days=0)
@@ -519,8 +521,8 @@ def test_history_error_wrap_includes_day_symbol_status_and_code(monkeypatch):
     text = str(excinfo.value)
     assert "SOXL" in text
     assert "20261118" in text
-    assert "status=401" in text
-    assert "AUTH401" in text
+    assert "status=400" in text
+    assert "AUTH400" in text
     assert "12345678-01" not in text
     assert "123456789012" not in text
     assert "일부 이력만으로 진행하지 않습니다" in text
@@ -613,8 +615,8 @@ def test_history_unavailable_from_nhplug_http_error_yields_zero_orders(
 
     # 실제 NHPlug 어댑터가 HTTP 401 오류를 만나 NHPlugPagingError(Fail-Closed)를 냅니다.
     nhplug = _broker([_HTTPResp({
-        "message": {"msg_code": "AUTH401", "usr_msg": "인증 실패"},
-    }, status=401)])
+        "message": {"msg_code": "AUTH400", "usr_msg": "인증 실패"},
+    }, status=400)])
 
     broker = MagicMock()
     broker.name = "nhplug"
@@ -639,7 +641,7 @@ def test_history_unavailable_from_nhplug_http_error_yields_zero_orders(
     assert pipeline_io["notifications"], "보류는 운영자 알림으로 남아야 합니다"
     assert broker.place_order.call_count == 0
     assert "[보류]" in out
-    assert "status=401" in out and "AUTH401" in out
+    assert "status=400" in out and "AUTH400" in out
 
 
 def test_history_unavailable_hold_propagates_to_execution_entrypoint(
@@ -656,8 +658,8 @@ def test_history_unavailable_hold_propagates_to_execution_entrypoint(
     )
 
     nhplug = _broker([_HTTPResp({
-        "message": {"msg_code": "AUTH401", "usr_msg": "인증 실패"},
-    }, status=401)])
+        "message": {"msg_code": "AUTH400", "usr_msg": "인증 실패"},
+    }, status=400)])
 
     broker = MagicMock()
     broker.name = "nhplug"
