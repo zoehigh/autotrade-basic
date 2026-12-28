@@ -177,11 +177,15 @@ _READ_ONLY_PATHS = frozenset({
 })
 _AUTH_REJECT_CODES = frozenset({"IGW40043", "IGW40044"})
 _AUTH_REJECT_MARKERS = ("IGW40043", "IGW40044", "유효하지 않은 token")
-# IGW42903 = 호출 한도 초과 (call quota), IGW402903 = 토큰 발급 한도 초과 (issuance limit)
+# 실제 관측된 발급/호출 제한 코드만 명시 처리 (미확인 코드는 fail-closed 유지)
 _QUOTA_CODE = "IGW42903"
-_ISSUANCE_LIMIT_CODE = "IGW402903"
-# NH 공식 안내(2026-12-28): 발급 한도 도달 시 다음 날 발급 권장 → 헤더 없을 때 24시간 cooldown
-_ISSUANCE_LIMIT_COOLDOWN = 86400
+_KST = ZoneInfo("Asia/Seoul")
+
+
+def _kst_next_day_at(ts: float, hour: int = 7, minute: int = 30) -> float:
+    """TBK H1과 동일한 KST 익일 07:30 epoch (IGW42903 로컬 APP fence 기준)."""
+    day = datetime.fromtimestamp(ts, _KST).date() + timedelta(days=1)
+    return datetime.combine(day, datetime.min.time().replace(hour=hour, minute=minute), tzinfo=_KST).timestamp()
 
 
 class NHPlugAuthRejectedError(AuthError):
@@ -194,22 +198,10 @@ class NHPlugAuthRejectedError(AuthError):
 
 
 class NHPlugQuotaError(AuthError):
-    """IGW42903 — 공유 발급 및 후속 요청 차단."""
+    """IGW42903 — 후속 요청 차단 (로컬 APP fence, 공유 상태 자동 게시 없음)."""
 
     def __init__(self, retry_after=None, status=None):
         super().__init__("NHPLUG 호출 한도 초과 (IGW42903) — 후속 요청 차단")
-        self.retry_after = retry_after
-        self.status = status
-
-
-class NHPlugIssuanceLimitError(AuthError):
-    """IGW402903 — 토큰 발급 한도 초과 (다음 날 발급 권장), 후속 요청 차단."""
-
-    def __init__(self, retry_after=None, status=None):
-        super().__init__(
-            "NHPLUG 토큰 발급 한도 초과 (IGW402903) — 다음 날 발급 권장, 후속 요청 차단"
-        )
-        self.code = _ISSUANCE_LIMIT_CODE
         self.retry_after = retry_after
         self.status = status
 
@@ -716,14 +708,14 @@ class NHPlugBroker(Broker):
     def _is_rate_limit_error(code: str, message: str) -> bool:
         """rate-limit 오류 여부를 판단합니다 (HTTP 429 또는 error envelope).
 
-        IGW42903(호출 한도)·IGW402903(발급 한도)은 일반 rate-limit 재시도 대상이
-        아니므로(quota fence 차단 신호) 방어적으로 항상 False 를 돌려줍니다.
+        IGW42903(발급/호출 제한)은 일반 rate-limit 재시도 대상이 아니므로
+        (quota fence 차단 신호) 방어적으로 항상 False 를 돌려줍니다.
         """
         code_l = (code or "").strip().lower()
-        if code_l in {_QUOTA_CODE.lower(), _ISSUANCE_LIMIT_CODE.lower()}:
+        if code_l == _QUOTA_CODE.lower():
             return False
         msg = message or ""
-        if _QUOTA_CODE in msg or _ISSUANCE_LIMIT_CODE in msg:
+        if _QUOTA_CODE in msg:
             return False
         return (
             "rate" in code_l
@@ -790,20 +782,12 @@ class NHPlugBroker(Broker):
             return None
 
     def _raise_quota_signal(self, code: str, message: str, resp) -> None:
-        """IGW42903(호출 한도)·IGW402903(발급 한도) 신호면 해당 예외를 발생시킵니다."""
+        """관측된 IGW42903 신호면 quota 차단 예외를 발생시킵니다."""
         normalized = str(code or "").strip().upper()
         text = str(message or "")
         if normalized == _QUOTA_CODE or _QUOTA_CODE in text:
             raise NHPlugQuotaError(
                 self._retry_after_seconds(resp),
-                getattr(resp, "status_code", None),
-            ) from None
-        if normalized == _ISSUANCE_LIMIT_CODE or _ISSUANCE_LIMIT_CODE in text:
-            retry_after = self._retry_after_seconds(resp)
-            if retry_after is None:
-                retry_after = _ISSUANCE_LIMIT_COOLDOWN
-            raise NHPlugIssuanceLimitError(
-                retry_after,
                 getattr(resp, "status_code", None),
             ) from None
 
@@ -830,14 +814,16 @@ class NHPlugBroker(Broker):
                     path, body, token,
                     retry_network=retry_network, domain=domain, meta=meta,
                 )
-            except (NHPlugQuotaError, NHPlugIssuanceLimitError) as exc:
+            except NHPlugQuotaError as exc:
                 consumer = getattr(self, "_token_consumer", None)
                 if consumer is None:
                     raise AuthError("NHPLUG 공유 토큰 Consumer 미설정 — 후속 요청 차단") from None
-                retry_after = exc.retry_after
-                if isinstance(exc, NHPlugIssuanceLimitError) and retry_after is None:
-                    retry_after = _ISSUANCE_LIMIT_COOLDOWN
-                consumer.block_quota(retry_after)
+                # TBK H1 정합: IGW42903 로컬 APP fence는 익일 07:30 KST까지
+                # (Retry-After가 더 길면 그 값까지). 이 로컬 fence는 공유 상태에
+                # 게시되지 않으며 다른 분산 Consumer/Issuer로 자동 전달되지 않는다.
+                now = time.time()
+                until = _kst_next_day_at(now)
+                consumer.block_quota(max(until - now, exc.retry_after or 0))
                 raise AuthError(str(exc)) from None
             except NHPlugAuthRejectedError as exc:
                 consumer = getattr(self, "_token_consumer", None)
@@ -910,7 +896,7 @@ class NHPlugBroker(Broker):
                         "POST", path, token, json_body=body, domain=domain
                     )
 
-                    # 인증 거부(401/IGW40043·44)와 quota 신호(IGW42903/IGW402903)는
+                    # 인증 거부(401/IGW40043·44)와 관측된 quota 신호(IGW42903)는
                     # 일반 429 재시도보다 우선 차단
                     if resp.status_code in (401, 429):
                         try:
@@ -1894,8 +1880,11 @@ class NHPlugBroker(Broker):
             # 전송 후 인증 거부는 주문 접수 여부가 불확실 → 기존 unknown 계약(fence 유지) 유지.
             raise OrderError(f"주문 실행 실패: {str(e)}") from None
         except AuthError as e:
-            # 전송 전 공유 토큰 차단/IGW42903/IGW402903 → 주문 미접수 확정.
-            raise OrderNotAcceptedError(str(e)) from None
+            # 전송 후 AuthError(IGW42903·인증 복구 실패·로컬 fence 오류 등)는
+            # 미접수 근거가 없으므로 UNKNOWN(OrderError, fence 유지)으로 처리한다.
+            # 미접수 확정(OrderNotAcceptedError)은 위 _get_token_snapshot()의
+            # 전송 전 차단과 명시적 브로커 거부 응답에만 제한한다.
+            raise OrderError(f"주문 실행 실패: {str(e)}") from None
         except NHPlugHTTPError as e:
             # HTTP 오류 응답은 주문 접수 여부가 불확실할 수 있으므로 기존처럼 OrderError(fence 유지)로 래핑합니다.
             raise OrderError(f"주문 실행 실패: {str(e)}") from e

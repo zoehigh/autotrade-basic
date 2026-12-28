@@ -1,32 +1,30 @@
-"""NH-P3-H2 item 4: NHPlug quota 신호(IGW42903 / IGW402903) 오프라인 계약 검증.
+"""NH-P3-H3-ATB: NHPlug IGW42903 로컬 fence 및 주문 UNKNOWN 계약 검증.
 
-NH 공식 지원 안내(2026-12-28):
-- 토큰 유효 24시간, 만료 전 1회 재발급, 신규 발급 시 이전 토큰 무효화
-- IGW402903 = 발급 한도 (다음 날 발급 권장)
-- IGW42903 = 호출 한도 (call quota)
-
-검증 범위:
-- IGW402903 이 HTTP 200 message / rsp_cd / HTTP 429·4xx 봉투에서 모두 차단되는지
-- IGW42903 기존 동작 유지, 일반 HTTP 429 재시도 계약 유지
-- 두 신호 모두 로컬 blocked_until fence 설정 + 읽기 전용 재시도 없음
-- 주문 자동 재전송 0회 (OrderNotAcceptedError), 독립 토큰 발급 0회
+- 실제 관측 코드 IGW42903만 명시 처리 (미확인 코드는 fail-closed 유지)
+- IGW42903 로컬 APP fence = TBK H1 익일 07:30 KST, 일반 HTTP429와 구분
+- 로컬 fence는 공유 상태에 게시되지 않으며 분산 Consumer/Issuer로 자동 전달되지 않음
+- 주문 전송 전 차단(OrderNotAcceptedError) vs 전송 후 불확실 응답(OrderError/UNKNOWN)
 """
 import copy
 import json
 import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 import requests
 
 import broker.nhplug.adapter as adapter_mod
-from broker.base import AuthError, BrokerError, OrderNotAcceptedError
+from broker.base import AuthError, BrokerError, OrderError, OrderNotAcceptedError
 from broker.nhplug.adapter import (
     NHPlugBroker,
-    NHPlugIssuanceLimitError,
     NHPlugQuotaError,
+    _kst_next_day_at,
 )
 from broker.nhplug.shared_token import (
     LIVE_DOMAIN,
+    READER_USER,
+    ConsumerStateStore,
     SharedTokenConsumer,
     credential_digest,
     decode,
@@ -36,6 +34,7 @@ APP_KEY = "a" * 32
 APP_SECRET = "b" * 32
 CRED = credential_digest(APP_KEY, APP_SECRET)
 GEN1 = "1" * 32
+KST = ZoneInfo("Asia/Seoul")
 
 
 class FakeResponse:
@@ -64,6 +63,9 @@ class MemoryStore:
     def read(self):
         self.reads += 1
         return decode(json.dumps(self.state).encode(), self.credential)
+
+    def external_publish(self, state):
+        self.state = decode(json.dumps(state).encode(), self.credential)
 
 
 class FakeSession:
@@ -130,70 +132,77 @@ def local_fence(consumer_obj):
 
 
 def _assert_no_issuance(broker, store):
-    """Consumer 독립 발급 0회: 공유 상태 읽기만 하고 /oauth2/token 요청 없음."""
     assert store.reads >= 1
     assert all(call["path"] != "/oauth2/token" for call in broker._session.calls)
 
 
+def _expected_next_day_0730():
+    now = time.time()
+    day = datetime.fromtimestamp(now, KST).date() + timedelta(days=1)
+    return datetime.combine(day, datetime.min.time().replace(hour=7, minute=30), tzinfo=KST).timestamp()
+
+
 # ------------------------------------------------------------------
-# 1. IGW402903 봉투별 차단 (HTTP 200 message / rsp_cd, HTTP 429/4xx)
+# 1. IGW42903 명시 차단 + 익일 07:30 KST 로컬 fence
 # ------------------------------------------------------------------
 
-class TestIssuanceLimitEnvelopes:
+class TestObservedQuotaSignal:
     @pytest.mark.parametrize("response", [
         pytest.param(
-            FakeResponse(200, {"message": {"msg_code": "IGW402903", "usr_msg": "토큰 발급 한도 초과"}}),
+            FakeResponse(200, {"message": {"msg_code": "IGW42903", "usr_msg": "호출 한도 초과"}}),
             id="http200-message-code",
         ),
         pytest.param(
-            FakeResponse(200, {"message": {"msg_code": "E-LIMIT", "usr_msg": "IGW402903 토큰 발급 한도"}}),
+            FakeResponse(200, {"message": {"msg_code": "E-LIMIT", "usr_msg": "IGW42903 호출 한도"}}),
             id="http200-message-text",
         ),
         pytest.param(
-            FakeResponse(200, {"rsp_cd": "IGW402903", "rsp_msg": "발급 한도 초과"}),
+            FakeResponse(200, {"rsp_cd": "IGW42903", "rsp_msg": "호출 한도 초과"}),
             id="http200-rsp-cd-code",
         ),
         pytest.param(
-            FakeResponse(200, {"rsp_cd": "14580", "rsp_msg": "IGW402903 발급 한도"}),
+            FakeResponse(200, {"rsp_cd": "14580", "rsp_msg": "IGW42903 호출 한도"}),
             id="http200-rsp-cd-text",
         ),
         pytest.param(
-            FakeResponse(429, {"rsp_cd": "IGW402903", "rsp_msg": "발급 한도 초과"}),
+            FakeResponse(429, {"rsp_cd": "IGW42903", "rsp_msg": "호출 한도 초과"}),
             id="http429-rsp-envelope",
         ),
         pytest.param(
-            FakeResponse(429, {"message": {"msg_code": "IGW402903", "usr_msg": "발급 한도 초과"}}),
+            FakeResponse(429, {"message": {"msg_code": "IGW42903", "usr_msg": "호출 한도 초과"}}),
             id="http429-message-envelope",
         ),
         pytest.param(
-            FakeResponse(400, {"message": {"msg_code": "IGW402903", "usr_msg": "발급 한도 초과"}}),
+            FakeResponse(400, {"message": {"msg_code": "IGW42903", "usr_msg": "호출 한도 초과"}}),
             id="http400-message-envelope",
         ),
         pytest.param(
-            FakeResponse(400, {"error": {"code": "IGW402903", "message": "발급 한도 초과"}}),
+            FakeResponse(400, {"error": {"code": "IGW42903", "message": "호출 한도 초과"}}),
             id="http400-error-envelope",
         ),
         pytest.param(
-            FakeResponse(500, {"rsp_cd": "IGW402903", "rsp_msg": "발급 한도 초과"}),
+            FakeResponse(500, {"rsp_cd": "IGW42903", "rsp_msg": "호출 한도 초과"}),
             id="http500-rsp-envelope",
         ),
     ])
-    def test_issuance_limit_blocks_once_with_local_fence(self, consumer, response):
+    def test_igw42903_sets_next_day_0730_local_fence(self, consumer, response):
         c, store = consumer
         broker = make_broker(lambda n, t: response, c)
-        before = time.time()
+        shared_before = copy.deepcopy(store.state)
 
-        with pytest.raises(AuthError, match="IGW402903"):
+        with pytest.raises(AuthError, match="IGW42903"):
             broker.get_stock_price("TQQQ", "NAS")
 
         # 읽기 전용 경로지만 재시도/재요청 없음
         assert len(broker._session.calls) == 1
         _assert_no_issuance(broker, store)
 
-        # 로컬 APP/credential fence: 헤더 없으면 다음 날 발급 권장(24h) cooldown
-        local = local_fence(c)
-        assert local["blocked_until"] >= before + 86400 - 5
-        assert local["blocked_until"] <= time.time() + 86400 + 60
+        # TBK H1 정합: 익일 07:30 KST까지 로컬 fence
+        expected = _expected_next_day_0730()
+        assert abs(local_fence(c)["blocked_until"] - expected) < 5
+
+        # 로컬 fence는 공유 상태에 게시되지 않음 (분산 전달 없음)
+        assert store.state == shared_before
 
         # 후속 요청은 세션 호출 전 차단
         broker._session.responder = lambda n, t: FakeResponse()
@@ -201,85 +210,45 @@ class TestIssuanceLimitEnvelopes:
             broker.get_stock_price("TQQQ", "NAS")
         assert len(broker._session.calls) == 1
 
-    def test_issuance_limit_honors_retry_after_header(self, consumer):
+    def test_retry_after_longer_than_next_day_0730_is_honored(self, consumer):
         c, store = consumer
         broker = make_broker(
             lambda n, t: FakeResponse(
-                429,
-                {"message": {"msg_code": "IGW402903", "usr_msg": "발급 한도 초과"}},
-                {"Retry-After": "1200"},
+                429, {"rsp_cd": "IGW42903"}, {"Retry-After": str(86400 * 3)}
             ),
             c,
         )
         before = time.time()
-        with pytest.raises(AuthError, match="IGW402903"):
-            broker.get_stock_price("TQQQ", "NAS")
-        local = local_fence(c)
-        assert local["blocked_until"] >= before + 1200 - 5
-        assert local["blocked_until"] <= time.time() + 1200 + 60
-
-    def test_issuance_limit_raises_distinct_exception_class(self, consumer):
-        c, store = consumer
-        broker = make_broker(
-            lambda n, t: FakeResponse(
-                200, {"message": {"msg_code": "IGW402903", "usr_msg": "발급 한도 초과"}}
-            ),
-            c,
-        )
-        with pytest.raises(NHPlugIssuanceLimitError) as excinfo:
-            broker._request_once("/gbstock/quote/v1/current", {}, "tok")
-        assert not isinstance(excinfo.value, NHPlugQuotaError)
-        assert excinfo.value.retry_after == 86400
-        assert len(broker._session.calls) == 1
-
-
-# ------------------------------------------------------------------
-# 2. IGW42903 기존 동작 유지
-# ------------------------------------------------------------------
-
-class TestCallQuotaSignalStillBlocks:
-    @pytest.mark.parametrize("response", [
-        pytest.param(
-            FakeResponse(200, {"message": {"msg_code": "IGW42903", "usr_msg": "호출 한도 초과"}}),
-            id="http200-message",
-        ),
-        pytest.param(
-            FakeResponse(200, {"rsp_cd": "IGW42903", "rsp_msg": "호출 한도 초과"}),
-            id="http200-rsp",
-        ),
-        pytest.param(
-            FakeResponse(429, {"rsp_cd": "IGW42903"}, {"Retry-After": "1200"}),
-            id="http429-rsp",
-        ),
-        pytest.param(
-            FakeResponse(400, {"message": {"msg_code": "IGW42903", "usr_msg": "호출 한도"}}),
-            id="http400-message",
-        ),
-    ])
-    def test_call_quota_blocks_without_retry(self, consumer, response):
-        c, store = consumer
-        broker = make_broker(lambda n, t: response, c)
         with pytest.raises(AuthError, match="IGW42903"):
             broker.get_stock_price("TQQQ", "NAS")
-        assert len(broker._session.calls) == 1
-        _assert_no_issuance(broker, store)
-        assert local_fence(c)["blocked_until"] > time.time()
+        assert local_fence(c)["blocked_until"] >= before + 86400 * 3 - 5
 
-    def test_call_quota_exception_class_preserved(self, consumer):
+    def test_quota_exception_class_preserved(self, consumer):
         c, store = consumer
         broker = make_broker(
-            lambda n, t: FakeResponse(200, {"rsp_cd": "IGW42903", "rsp_msg": "호출 한도"}),
-            c,
+            lambda n, t: FakeResponse(200, {"rsp_cd": "IGW42903", "rsp_msg": "호출 한도"}), c
         )
         with pytest.raises(NHPlugQuotaError):
             broker._request_once("/gbstock/quote/v1/current", {}, "tok")
+        assert not hasattr(adapter_mod, "NHPlugIssuanceLimitError")
+
+    def test_local_fence_is_not_distributed_to_shared_state(self, tmp_path):
+        """Reader는 읽기 전용: 로컬 fence를 SFTP 공유 상태에 쓸 수 없다."""
+        store = ConsumerStateStore(
+            host="sftp.invalid", port=22, user=READER_USER,
+            key=str(tmp_path / "key"), known_hosts=str(tmp_path / "known_hosts"),
+            scope="a" * 64, credential=CRED,
+        )
+        assert not hasattr(store, "publish")
+        assert not hasattr(store, "write")
+        assert not hasattr(store, "delete")
 
 
 # ------------------------------------------------------------------
-# 3. 일반 HTTP 429 / rate-limit 재시도 계약 유지
+# 2. 일반 HTTP429 / 미확인 오류 구분 (Fail-closed 유지)
 # ------------------------------------------------------------------
 
-class TestGenericRateLimitContractUnchanged:
+class TestGenericAndUnconfirmedErrors:
     def test_plain_http_429_retries_then_succeeds(self, consumer):
         c, store = consumer
         responses = [
@@ -290,7 +259,7 @@ class TestGenericRateLimitContractUnchanged:
         price = broker.get_stock_price("TQQQ", "NAS")
         assert price.last == 50.0
         assert len(broker._session.calls) == 2
-        # 일반 429 는 quota fence 대상이 아님
+        # 일반 429 는 IGW42903 quota fence 대상이 아님
         assert local_fence(c)["blocked_until"] == 0
 
     def test_plain_http_429_exhausts_four_calls_then_broker_error(self, consumer):
@@ -304,11 +273,9 @@ class TestGenericRateLimitContractUnchanged:
 
     @pytest.mark.parametrize("code,message", [
         ("IGW42903", "호출 한도 초과"),
-        ("IGW402903", "발급 한도 초과"),
         ("X", "IGW42903 호출 한도"),
-        ("X", "IGW402903 발급 한도"),
     ])
-    def test_quota_signals_never_treated_as_generic_rate_limit(self, code, message):
+    def test_quota_signal_never_treated_as_generic_rate_limit(self, code, message):
         assert NHPlugBroker._is_rate_limit_error(code, message) is False
 
     @pytest.mark.parametrize("code,message", [
@@ -318,9 +285,21 @@ class TestGenericRateLimitContractUnchanged:
     def test_generic_rate_limit_still_detected(self, code, message):
         assert NHPlugBroker._is_rate_limit_error(code, message) is True
 
+    def test_unconfirmed_error_code_stays_fail_closed(self, consumer):
+        """미확인 코드는 임의 재시도·자체 발급 없이 fail-closed 거부."""
+        c, store = consumer
+        broker = make_broker(
+            lambda n, t: FakeResponse(200, {"message": {"msg_code": "IGW99999", "usr_msg": "미확인 오류"}}),
+            c,
+        )
+        with pytest.raises(BrokerError, match="IGW99999"):
+            broker.get_stock_price("TQQQ", "NAS")
+        assert len(broker._session.calls) == 1
+        _assert_no_issuance(broker, store)
+
 
 # ------------------------------------------------------------------
-# 4. 주문 재전송 0회 / 독립 발급 0회 / 읽기 전용 재시도 0회
+# 3. 주문: 전송 전 차단(미접수 확정) vs 전송 후 불확실(UNKNOWN, 재전송 금지)
 # ------------------------------------------------------------------
 
 @pytest.mark.parametrize("failure", [
@@ -333,19 +312,12 @@ class TestGenericRateLimitContractUnchanged:
         id="call-quota-rsp",
     ),
     pytest.param(
-        lambda: FakeResponse(200, {"message": {"msg_code": "IGW402903", "usr_msg": "발급 한도"}}),
-        id="issuance-limit-message",
-    ),
-    pytest.param(
-        lambda: FakeResponse(200, {"rsp_cd": "IGW402903", "rsp_msg": "발급 한도"}),
-        id="issuance-limit-rsp",
-    ),
-    pytest.param(
-        lambda: FakeResponse(429, {"rsp_cd": "IGW402903"}, {"Retry-After": "1200"}),
-        id="issuance-limit-http429",
+        lambda: FakeResponse(429, {"rsp_cd": "IGW42903"}, {"Retry-After": "1200"}),
+        id="call-quota-http429",
     ),
 ])
-def test_order_no_resend_no_issuance_and_pre_send_not_accepted(consumer, monkeypatch, failure):
+def test_post_send_igw42903_stays_unknown_and_never_resends(consumer, monkeypatch, failure):
+    """전송 후 IGW42903은 미접수 근거가 없으므로 UNKNOWN(OrderError) 유지."""
     c, store = consumer
     monkeypatch.setattr(
         requests, "post",
@@ -353,14 +325,47 @@ def test_order_no_resend_no_issuance_and_pre_send_not_accepted(consumer, monkeyp
     )
     broker = make_broker(lambda n, t: failure(), c)
 
-    with pytest.raises(OrderNotAcceptedError):
+    with pytest.raises(OrderError) as excinfo:
         broker.place_order("TQQQ", "200", "BUY", 1, 50.0, "LIMIT")
 
-    # 주문은 정확히 1회만 전송, 재전송 없음
+    assert not isinstance(excinfo.value, OrderNotAcceptedError)
     assert len(broker._session.calls) == 1
     assert broker._session.calls[0]["path"] == "/gbstock/order/v1/buy"
     _assert_no_issuance(broker, store)
-    assert local_fence(c)["blocked_until"] > time.time()
+    assert abs(local_fence(c)["blocked_until"] - _expected_next_day_0730()) < 5
+
+
+def test_post_send_auth_recovery_failure_stays_unknown(consumer):
+    """전송 후 인증 복구 실패(AuthError)도 UNKNOWN 유지, 재전송 금지."""
+    c, store = consumer
+    broker = make_broker(
+        lambda n, t: FakeResponse(401, {"message": {"msg_code": "IGW40043"}}), c
+    )
+    with pytest.raises(OrderError) as excinfo:
+        broker.place_order("TQQQ", "200", "BUY", 1, 50.0, "LIMIT")
+    assert not isinstance(excinfo.value, OrderNotAcceptedError)
+    assert len(broker._session.calls) == 1
+
+
+def test_pre_send_shared_block_is_order_not_accepted(consumer):
+    """전송 전 공유 상태 차단만 미접수 확정(OrderNotAcceptedError)."""
+    c, store = consumer
+    store.external_publish(valid_state(blocked_until=time.time() + 600))
+    broker = make_broker(lambda n, t: FakeResponse(), c)
+    with pytest.raises(OrderNotAcceptedError):
+        broker.place_order("TQQQ", "200", "BUY", 1, 50.0, "LIMIT")
+    assert len(broker._session.calls) == 0
+
+
+def test_explicit_broker_rejection_remains_order_not_accepted(consumer):
+    """명시적 브로커 거부 응답은 기존대로 미접수 확정."""
+    c, store = consumer
+    broker = make_broker(
+        lambda n, t: FakeResponse(200, {"rsp_cd": "14580", "rsp_msg": "모의투자 장종료"}), c
+    )
+    with pytest.raises(OrderNotAcceptedError):
+        broker.place_order("TQQQ", "200", "BUY", 1, 50.0, "LIMIT")
+    assert len(broker._session.calls) == 1
 
 
 @pytest.mark.parametrize("failure", [
@@ -369,11 +374,11 @@ def test_order_no_resend_no_issuance_and_pre_send_not_accepted(consumer, monkeyp
         id="call-quota",
     ),
     pytest.param(
-        lambda: FakeResponse(200, {"message": {"msg_code": "IGW402903", "usr_msg": "발급 한도"}}),
-        id="issuance-limit",
+        lambda: FakeResponse(200, {"message": {"msg_code": "IGW99999", "usr_msg": "미확인 오류"}}),
+        id="unconfirmed-error",
     ),
 ])
-def test_read_only_path_never_retries_on_quota_signals(consumer, monkeypatch, failure):
+def test_read_only_path_never_retries_on_quota_or_unconfirmed(consumer, monkeypatch, failure):
     c, store = consumer
     monkeypatch.setattr(
         requests, "post",
@@ -382,9 +387,8 @@ def test_read_only_path_never_retries_on_quota_signals(consumer, monkeypatch, fa
     responses = [failure(), FakeResponse(200, {"Output_0": {"trdprc": "50.0"}})]
     broker = make_broker(lambda n, t: responses[min(n - 1, 1)], c)
 
-    with pytest.raises(AuthError):
+    with pytest.raises((AuthError, BrokerError)):
         broker.get_stock_price("TQQQ", "NAS")
 
     assert len(broker._session.calls) == 1
     _assert_no_issuance(broker, store)
-    assert local_fence(c)["blocked_until"] > time.time()

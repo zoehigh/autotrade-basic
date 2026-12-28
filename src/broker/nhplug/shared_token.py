@@ -341,6 +341,12 @@ class SharedTokenConsumer:
                 self._write_local(dfd, local)
 
     def block_quota(self, retry_after=None) -> None:
+        """로컬 APP/자격증명 단위 cooldown fence (공유 상태 게시·분산 전달 없음).
+
+        Reader는 읽기 전용이므로 이 fence를 SFTP에 쓸 수 없다. 다른 분산 Consumer와
+        Issuer에게 전달되는 APP 단위 차단은 Issuer가 게시한 shared `blocked_until`만
+        사용한다.
+        """
         if retry_after is not None and not _number(retry_after):
             raise AuthError("NHPLUG quota 재시도 간격 오류")
         with self._locked() as dfd:
