@@ -8,6 +8,10 @@ name: 무한매수법 실행 (NHPlug Demo)
 #    캐시 복원·API 호출 전에 fail-closed 로 중단합니다. 활성화는 사용자가 Environment
 #    변수 NHPLUG_STATE_EPOCH 를 설정하고 새 자격증명을 승인하는 별도 절차입니다.
 # Runner: ubuntu-latest (NHPLUG는 접근 IP 제약이 확인되지 않아 self-hosted 불필요)
+# NH-P3-E 공유 토큰 Consumer 준비: 계좌별 Environment(nhplug-demo)의 APP KEY/SECRET은 유지하고,
+# Reader 설정(nh-token-reader-nhplug)은 동일 Environment에 별도 프로비저닝 후
+# vars.NHPLUG_SHARED_TOKEN_ENABLED='1' 로 명시 opt-in 해야 활성화됩니다 (기본 비활성).
+# GitHub Actions 단일 Environment 제약상 nh-token-consumer를 이 job에 동시 지정할 수 없습니다.
 
 on:
   repository_dispatch:

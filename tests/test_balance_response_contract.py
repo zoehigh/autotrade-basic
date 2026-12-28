@@ -183,8 +183,10 @@ class NHCase(_Case):
     def build(self):
         from broker.nhplug.adapter import NHPlugBroker
         b = _bare(NHPlugBroker)
+        from broker.nhplug.shared_token import TokenSnapshot
         b._acct_type = "1"
         b._get_token = lambda: "t"
+        b._get_token_snapshot = lambda: TokenSnapshot("t", "1" * 32, 1.0)
         b._get_account_no = lambda: "12345678901"
 
         def req(path, body, token, **kw):
