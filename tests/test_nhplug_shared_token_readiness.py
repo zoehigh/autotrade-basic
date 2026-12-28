@@ -6,6 +6,7 @@
 """
 import copy
 import json
+import os
 import subprocess
 import sys
 import time
@@ -114,6 +115,24 @@ class TestInfraReadiness:
         assert hold.returncode != 0
         assert "INFRA_READINESS=HOLD" in hold.stdout
 
+    def test_minimal_python_without_site_packages(self, tmp_path):
+        """site-packages 없이 표준 라이브러리만으로 실행 가능한지 오프라인 검증."""
+        script = ROOT / "ops" / "nhplug_shared_token_readiness.py"
+        env = {"PYTHONPATH": str(ROOT / "src"), "PATH": os.environ.get("PATH", "")}
+        ready = subprocess.run(
+            [sys.executable, "-S", str(script), write_state(tmp_path, valid_state())],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert ready.returncode == 0, ready.stderr
+        assert "INFRA_READINESS=READY" in ready.stdout
+
+        hold = subprocess.run(
+            [sys.executable, "-S", str(script), write_state(tmp_path, valid_state(invalid=True))],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert hold.returncode != 0
+        assert "INFRA_READINESS=HOLD" in hold.stdout
+
 
 class TestWorkflowInvariants:
     @pytest.fixture
@@ -131,3 +150,11 @@ class TestWorkflowInvariants:
         raw, _ = workflow
         assert "set -euo pipefail" in raw
         assert "PYTHONPATH=src python3 ops/nhplug_shared_token_readiness.py" in raw
+
+    def test_protected_temp_dir_and_download_path_alignment(self, workflow):
+        raw, _ = workflow
+        assert "umask 077" in raw
+        assert "chmod 700 \"$d\"" in raw
+        assert "trap 'rm -rf -- \"$d\"' EXIT" in raw
+        assert "get /data/token-v3-%s.json %s/state.json" in raw
+        assert "ops/nhplug_shared_token_readiness.py \"$d/state.json\"" in raw

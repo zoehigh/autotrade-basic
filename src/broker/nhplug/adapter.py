@@ -177,7 +177,11 @@ _READ_ONLY_PATHS = frozenset({
 })
 _AUTH_REJECT_CODES = frozenset({"IGW40043", "IGW40044"})
 _AUTH_REJECT_MARKERS = ("IGW40043", "IGW40044", "유효하지 않은 token")
+# IGW42903 = 호출 한도 초과 (call quota), IGW402903 = 토큰 발급 한도 초과 (issuance limit)
 _QUOTA_CODE = "IGW42903"
+_ISSUANCE_LIMIT_CODE = "IGW402903"
+# NH 공식 안내(2026-12-28): 발급 한도 도달 시 다음 날 발급 권장 → 헤더 없을 때 24시간 cooldown
+_ISSUANCE_LIMIT_COOLDOWN = 86400
 
 
 class NHPlugAuthRejectedError(AuthError):
@@ -194,6 +198,18 @@ class NHPlugQuotaError(AuthError):
 
     def __init__(self, retry_after=None, status=None):
         super().__init__("NHPLUG 호출 한도 초과 (IGW42903) — 후속 요청 차단")
+        self.retry_after = retry_after
+        self.status = status
+
+
+class NHPlugIssuanceLimitError(AuthError):
+    """IGW402903 — 토큰 발급 한도 초과 (다음 날 발급 권장), 후속 요청 차단."""
+
+    def __init__(self, retry_after=None, status=None):
+        super().__init__(
+            "NHPLUG 토큰 발급 한도 초과 (IGW402903) — 다음 날 발급 권장, 후속 요청 차단"
+        )
+        self.code = _ISSUANCE_LIMIT_CODE
         self.retry_after = retry_after
         self.status = status
 
@@ -698,9 +714,17 @@ class NHPlugBroker(Broker):
 
     @staticmethod
     def _is_rate_limit_error(code: str, message: str) -> bool:
-        """rate-limit 오류 여부를 판단합니다 (HTTP 429 또는 error envelope)."""
-        code_l = (code or "").lower()
+        """rate-limit 오류 여부를 판단합니다 (HTTP 429 또는 error envelope).
+
+        IGW42903(호출 한도)·IGW402903(발급 한도)은 일반 rate-limit 재시도 대상이
+        아니므로(quota fence 차단 신호) 방어적으로 항상 False 를 돌려줍니다.
+        """
+        code_l = (code or "").strip().lower()
+        if code_l in {_QUOTA_CODE.lower(), _ISSUANCE_LIMIT_CODE.lower()}:
+            return False
         msg = message or ""
+        if _QUOTA_CODE in msg or _ISSUANCE_LIMIT_CODE in msg:
+            return False
         return (
             "rate" in code_l
             or "limit" in code_l
@@ -765,6 +789,24 @@ class NHPlugBroker(Broker):
         except (TypeError, ValueError, OverflowError):
             return None
 
+    def _raise_quota_signal(self, code: str, message: str, resp) -> None:
+        """IGW42903(호출 한도)·IGW402903(발급 한도) 신호면 해당 예외를 발생시킵니다."""
+        normalized = str(code or "").strip().upper()
+        text = str(message or "")
+        if normalized == _QUOTA_CODE or _QUOTA_CODE in text:
+            raise NHPlugQuotaError(
+                self._retry_after_seconds(resp),
+                getattr(resp, "status_code", None),
+            ) from None
+        if normalized == _ISSUANCE_LIMIT_CODE or _ISSUANCE_LIMIT_CODE in text:
+            retry_after = self._retry_after_seconds(resp)
+            if retry_after is None:
+                retry_after = _ISSUANCE_LIMIT_COOLDOWN
+            raise NHPlugIssuanceLimitError(
+                retry_after,
+                getattr(resp, "status_code", None),
+            ) from None
+
     def _request_with_rate_retry(
         self,
         path: str,
@@ -788,12 +830,15 @@ class NHPlugBroker(Broker):
                     path, body, token,
                     retry_network=retry_network, domain=domain, meta=meta,
                 )
-            except NHPlugQuotaError as exc:
+            except (NHPlugQuotaError, NHPlugIssuanceLimitError) as exc:
                 consumer = getattr(self, "_token_consumer", None)
                 if consumer is None:
                     raise AuthError("NHPLUG 공유 토큰 Consumer 미설정 — 후속 요청 차단") from None
-                consumer.block_quota(exc.retry_after)
-                raise AuthError("NHPLUG 호출 한도 초과 (IGW42903) — 후속 요청 차단") from None
+                retry_after = exc.retry_after
+                if isinstance(exc, NHPlugIssuanceLimitError) and retry_after is None:
+                    retry_after = _ISSUANCE_LIMIT_COOLDOWN
+                consumer.block_quota(retry_after)
+                raise AuthError(str(exc)) from None
             except NHPlugAuthRejectedError as exc:
                 consumer = getattr(self, "_token_consumer", None)
                 if consumer is None:
@@ -865,7 +910,8 @@ class NHPlugBroker(Broker):
                         "POST", path, token, json_body=body, domain=domain
                     )
 
-                    # 인증 거부(401/IGW40043·44)와 IGW42903은 일반 429 재시도보다 우선 차단
+                    # 인증 거부(401/IGW40043·44)와 quota 신호(IGW42903/IGW402903)는
+                    # 일반 429 재시도보다 우선 차단
                     if resp.status_code in (401, 429):
                         try:
                             pre_code, pre_message = self._error_code_message(resp.json())
@@ -876,11 +922,7 @@ class NHPlugBroker(Broker):
                             raise NHPlugAuthRejectedError(
                                 pre_code, getattr(resp, "status_code", None)
                             ) from None
-                        if pre_code == _QUOTA_CODE or _QUOTA_CODE in pre_message:
-                            raise NHPlugQuotaError(
-                                self._retry_after_seconds(resp),
-                                getattr(resp, "status_code", None),
-                            ) from None
+                        self._raise_quota_signal(pre_code, pre_message, resp)
 
                     # rate-limit (HTTP 429) 처리
                     if resp.status_code == 429:
@@ -915,11 +957,7 @@ class NHPlugBroker(Broker):
                             raise NHPlugAuthRejectedError(
                                 code, getattr(resp, "status_code", None)
                             ) from None
-                        if code == _QUOTA_CODE or _QUOTA_CODE in message:
-                            raise NHPlugQuotaError(
-                                self._retry_after_seconds(resp),
-                                getattr(resp, "status_code", None),
-                            ) from None
+                        self._raise_quota_signal(code, message, resp)
                         if self._is_rate_limit_error(code, message):
                             time.sleep(self._rate_limit_wait)
                             continue
@@ -967,11 +1005,7 @@ class NHPlugBroker(Broker):
                             raise NHPlugAuthRejectedError(
                                 msg_code, getattr(resp, "status_code", None)
                             ) from None
-                        if msg_code == _QUOTA_CODE or _QUOTA_CODE in usr_msg:
-                            raise NHPlugQuotaError(
-                                self._retry_after_seconds(resp),
-                                getattr(resp, "status_code", None),
-                            ) from None
+                        self._raise_quota_signal(msg_code, f"{usr_msg} {dvlp_msg}", resp)
                         if self._is_rate_limit_error(msg_code, usr_msg):
                             print("⏳ NHPLUG rate-limit 감지, 재시도...")
                             time.sleep(self._rate_limit_wait)
@@ -1003,11 +1037,7 @@ class NHPlugBroker(Broker):
                             raise NHPlugAuthRejectedError(
                                 rsp_cd, getattr(resp, "status_code", None)
                             ) from None
-                        if rsp_cd == _QUOTA_CODE or _QUOTA_CODE in rsp_msg:
-                            raise NHPlugQuotaError(
-                                self._retry_after_seconds(resp),
-                                getattr(resp, "status_code", None),
-                            ) from None
+                        self._raise_quota_signal(rsp_cd, rsp_msg, resp)
                         if self._is_rate_limit_error(rsp_cd, rsp_msg):
                             print("⏳ NHPLUG rate-limit 감지, 재시도...")
                             time.sleep(self._rate_limit_wait)
@@ -1864,7 +1894,7 @@ class NHPlugBroker(Broker):
             # 전송 후 인증 거부는 주문 접수 여부가 불확실 → 기존 unknown 계약(fence 유지) 유지.
             raise OrderError(f"주문 실행 실패: {str(e)}") from None
         except AuthError as e:
-            # 전송 전 공유 토큰 차단/IGW42903 → 주문 미접수 확정.
+            # 전송 전 공유 토큰 차단/IGW42903/IGW402903 → 주문 미접수 확정.
             raise OrderNotAcceptedError(str(e)) from None
         except NHPlugHTTPError as e:
             # HTTP 오류 응답은 주문 접수 여부가 불확실할 수 있으므로 기존처럼 OrderError(fence 유지)로 래핑합니다.

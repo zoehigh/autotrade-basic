@@ -232,6 +232,34 @@ class TestConsumerRecovery:
             broker.get_stock_price("TQQQ", "NAS")
         assert len(broker._session.calls) == 1
 
+    def test_issuer_proactive_renewal_invalidates_old_token_and_recovers_once(self, consumer):
+        """24h 만료 전 선제 재발급으로 기존 토큰 무효화 → 신규 generation 채택 후 읽기 전용 1회 복구."""
+        c, store = consumer
+
+        def responder(n, token):
+            if n == 1:
+                assert token == "tok-1"
+                return FakeResponse(401, {"message": {"msg_code": "IGW40043", "usr_msg": "유효하지 않은 token"}})
+            assert token == "tok-2"
+            return FakeResponse(200, {"Output_0": {"trdprc": "51.0", "open_prc": "50.0"}})
+
+        broker = make_broker(responder, c)
+        original_request = broker._session.request
+
+        def publish_before_first(*args, **kwargs):
+            if len(broker._session.calls) == 0:
+                store.external_publish(valid_state(token="tok-2", generation=GEN2, attempted_at=2000.0))
+            return original_request(*args, **kwargs)
+
+        broker._session.request = publish_before_first
+        price = broker.get_stock_price("TQQQ", "NAS")
+        assert price.last == 51.0
+        assert [call["token"] for call in broker._session.calls] == ["tok-1", "tok-2"]
+        with c._locked() as dfd:
+            local = c._read_local(dfd)
+        assert local["generation"] == GEN2
+        assert local["rejected"] is False
+
 
 # ------------------------------------------------------------------
 # 3. 주문 재전송 0회 / unknown 계약 유지
@@ -270,6 +298,25 @@ class TestOrderNoResend:
         with pytest.raises(OrderNotAcceptedError):
             broker.place_order("TQQQ", "200", "BUY", 1, 50.0, "LIMIT")
         assert len(broker._session.calls) == 0
+
+    def test_order_not_resent_when_issuer_renews_before_expiry(self, consumer):
+        """Issuer 선제 갱신으로 기존 토큰이 무효화돼도 주문은 재전송하지 않는다."""
+        c, store = consumer
+        broker = make_broker(
+            lambda n, t: FakeResponse(401, {"message": {"msg_code": "IGW40043"}}), c
+        )
+        original_request = broker._session.request
+
+        def publish_before_first(*args, **kwargs):
+            if len(broker._session.calls) == 0:
+                store.external_publish(valid_state(token="tok-2", generation=GEN2, attempted_at=2000.0))
+            return original_request(*args, **kwargs)
+
+        broker._session.request = publish_before_first
+        with pytest.raises(OrderError) as exc:
+            broker.place_order("TQQQ", "200", "BUY", 1, 50.0, "LIMIT")
+        assert not isinstance(exc.value, OrderNotAcceptedError)
+        assert len(broker._session.calls) == 1
 
 
 # ------------------------------------------------------------------
@@ -348,3 +395,12 @@ class TestFailClosedBlocks:
         assert local["blocked_until"] > time.time()
         with pytest.raises(AuthError, match="cooldown"):
             c.get_snapshot()
+
+    def test_issuer_app_level_blocked_until_blocks_order_before_send(self, consumer):
+        """Issuer가 공유 상태로 전달한 APP 단위 제한(blocked_until)은 주문 전송 전 차단."""
+        c, store = consumer
+        store.external_publish(valid_state(blocked_until=time.time() + 600))
+        broker = make_broker(lambda n, t: FakeResponse(), c)
+        with pytest.raises(OrderNotAcceptedError):
+            broker.place_order("TQQQ", "200", "BUY", 1, 50.0, "LIMIT")
+        assert len(broker._session.calls) == 0

@@ -33,12 +33,14 @@ jobs:
           set -euo pipefail
           umask 077
           d=$(mktemp -d)
+          chmod 700 "$d"
           trap 'rm -rf -- "$d"' EXIT
           [[ "$USER_NAME" == "nh-token-reader-nhplug" ]]
           [[ "$PORT" == 22 && "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
           [[ -n "$PRIVATE_KEY" && -n "$HOST_KEY" && "$SCOPE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           [[ "$HOST_KEY" != *$'\n'* && "$HOST_KEY" != *$'\r'* ]]
           printf '%s\n' "$PRIVATE_KEY" > "$d/key"
+          chmod 600 "$d/key"
           unset PRIVATE_KEY
           ssh-keygen -y -P '' -f "$d/key" >/dev/null 2>&1
           read -r a b c rest <<< "$HOST_KEY"
@@ -52,7 +54,8 @@ jobs:
           [[ "$key" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
           printf '%s ssh-ed25519 %s\n' "$HOST" "$key" > "$d/known_hosts"
           ssh-keygen -l -f "$d/known_hosts" >/dev/null
-          printf 'get /data/token-v3-%s.json state.json\n' "$SCOPE_DIGEST" | \
+          # 토큰 파일은 0700 임시 디렉터리에만 저장하고 EXIT trap에서 성공·실패 모두 정리한다.
+          printf 'get /data/token-v3-%s.json %s/state.json\n' "$SCOPE_DIGEST" "$d" | \
             sftp -q -F /dev/null -b - -P "$PORT" -i "$d/key" \
               -oBatchMode=yes -oPasswordAuthentication=no -oKbdInteractiveAuthentication=no \
               -oClearAllForwardings=yes -oIdentitiesOnly=yes -oStrictHostKeyChecking=yes \

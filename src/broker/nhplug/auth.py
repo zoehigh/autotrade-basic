@@ -80,6 +80,6 @@ def block_quota(
     *,
     consumer: SharedTokenConsumer | None = None,
 ) -> None:
-    """IGW42903 발생 시 후속 요청을 차단합니다."""
+    """IGW42903(호출 한도)·IGW402903(발급 한도) 발생 시 후속 요청을 차단합니다."""
     target = consumer or get_consumer(app_key, app_secret)
     target.block_quota(retry_after)
