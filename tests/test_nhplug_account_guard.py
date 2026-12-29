@@ -14,6 +14,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import sys
 import traceback
 
@@ -55,7 +56,10 @@ class _HTTPResp:
         self.text = ""
         self.headers = headers or {}
 
-    def json(self):
+    def json(self, **kwargs):
+        # 실제 requests.Response.json(**kwargs) 처럼 parse_float 등을 받습니다 (JSON 원문으로 되돌려 다시 디코드).
+        if kwargs:
+            return json.loads(json.dumps(self._data), **kwargs)
         return self._data
 
     def raise_for_status(self):

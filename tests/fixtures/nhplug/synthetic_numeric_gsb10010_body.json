@@ -1,0 +1,11 @@
+{
+  "_provenance": {
+    "grade": "synthetic",
+    "actual_nh_response": false,
+    "observed_nh_serialization": false,
+    "note": "Raw GSB10010 response body with JSON numeric tokens (not strings). Field names from the official spec; the numeric serialization and all values are synthetic - NH was never observed to send numbers like this. See SOURCES.md."
+  },
+  "Output_1": [
+    {"iem_cd": "TQQQ", "cns_bse_bnc_qty": 12.000000, "fc_phs_uit_pr": 51.234567890123456789}
+  ]
+}

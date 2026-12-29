@@ -1,0 +1,12 @@
+{
+  "_provenance": {
+    "grade": "synthetic",
+    "actual_nh_response": false,
+    "observed_nh_serialization": false,
+    "note": "Raw GSB10030 response body with JSON numeric tokens (not strings). Field names from the official spec; the numeric serialization and all values are synthetic - NH was never observed to send numbers like this. cns_pr has 21 significant digits, more than a float keeps. See SOURCES.md."
+  },
+  "Output_0": [
+    {"orr_no": "0000072001", "orr_dt": "20261221", "orr_tm": "041012", "iem_cd": "TQQQ", "sby_dit_cd": "2", "sby_dit_nm": "매수",
+     "orr_qty": 3.000000, "cns_qty": 3.000000, "cns_pr": 123456789012345.123457, "ny_cns_orr_qty": 0.000000, "orr_sts_nm": "체결"}
+  ]
+}

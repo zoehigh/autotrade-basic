@@ -1,0 +1,9 @@
+{
+  "_provenance": {
+    "grade": "synthetic",
+    "actual_nh_response": false,
+    "note": "Test-only quantity representations. Not from official documents and not from any NH response. See SOURCES.md."
+  },
+  "exact_integral": [["12", "12"], ["12.0", "12"], ["12.000000", "12"], ["+12", "12"], ["0012.000000", "12"], ["0.000000", "0"]],
+  "rejected_text": ["12.5", "12.000001", "0.5", "-1", "-0.000000", "abc", "1e3", "NaN", "Infinity", "1,000", "1 2", "1.", ".5"]
+}
