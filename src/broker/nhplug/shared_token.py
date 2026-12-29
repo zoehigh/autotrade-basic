@@ -133,7 +133,8 @@ class ConsumerStateStore:
         ]
         self._runner = runner
 
-    def read(self) -> dict:
+    def read_raw(self) -> bytes:
+        """SFTP에서 공유 상태 원문을 읽기 전용으로 가져옵니다 (검증/파싱 없음)."""
         with tempfile.TemporaryDirectory() as d:
             try:
                 result = self._runner(
@@ -147,9 +148,12 @@ class ConsumerStateStore:
                 raise SharedStateError("NH SFTP failed")
             try:
                 with open(Path(d) / "state.json", "rb") as f:
-                    return decode(f.read(MAX_BYTES + 1), self.credential)
+                    return f.read(MAX_BYTES + 1)
             except OSError:
                 raise SharedStateError("NH shared state unavailable") from None
+
+    def read(self) -> dict:
+        return decode(self.read_raw(), self.credential)
 
 
 @dataclass(frozen=True)

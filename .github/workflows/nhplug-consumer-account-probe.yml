@@ -1,0 +1,92 @@
+name: NHPlug Demo consumer account probe
+
+# AT-B NHPlug Demo Consumer 최소 검증 경로.
+# 운영 설정(NHPLUG_SHARED_TOKEN_ENABLED=0)은 그대로 유지하고, 이 전용 Probe에서만
+# 공유 토큰 Consumer를 사용합니다. 독립 인증 fallback·자동 재시도·redirect·토큰
+# 재발급·전략·SETTLE·상태 저장·주문·취소·Telegram은 모두 금지합니다.
+# 실제 API·SFTP 접속은 수동 dispatch 로만 수행되며, 이 워크플로 정의만으로 활성화되지 않습니다.
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: nhplug-consumer-account-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: nhplug-demo
+    env:
+      NHPLUG_SHARED_TOKEN_ENABLED: '0'
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v4
+
+      - name: uv 설치
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: 격리 Reader 키·설정 준비
+        shell: bash
+        env:
+          NH_SFTP_PRIVATE_KEY: ${{ secrets.NH_SFTP_PRIVATE_KEY }}
+          NH_SFTP_HOST: ${{ vars.NH_SFTP_HOST }}
+          NH_SFTP_PORT: ${{ vars.NH_SFTP_PORT }}
+          NH_SFTP_USER: ${{ vars.NH_SFTP_USER }}
+          NH_SFTP_HOST_KEY: ${{ vars.NH_SFTP_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$NH_SFTP_USER" == "nh-token-reader-nhplug" ]]
+          [[ "$NH_SFTP_PORT" == 22 && "$NH_SFTP_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          [[ -n "$NH_SFTP_PRIVATE_KEY" && -n "$NH_SFTP_HOST_KEY" ]]
+          d=$(mktemp -d "$RUNNER_TEMP/nhplug-account-probe.XXXXXXXX")
+          printf '%s\n' "$NH_SFTP_PRIVATE_KEY" > "$d/key"
+          unset NH_SFTP_PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null 2>&1
+          # 기존 운영 워크플로와 동일한 단일 Ed25519 pinned host key 규칙
+          [[ "$NH_SFTP_HOST_KEY" != *$'\n'* ]]
+          read -r a b c rest <<< "$NH_SFTP_HOST_KEY"
+          if [[ "$a" == ssh-ed25519 ]]; then
+            key="$b"
+          elif [[ "$a" == "$NH_SFTP_HOST" && "$b" == ssh-ed25519 ]]; then
+            key="$c"
+          else
+            echo "Unsupported pinned host key format"; exit 1
+          fi
+          [[ "$key" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+          printf '%s ssh-ed25519 %s\n' "$NH_SFTP_HOST" "$key" > "$d/known_hosts"
+          ssh-keygen -l -f "$d/known_hosts" >/dev/null
+          {
+            echo "NH_SFTP_KEY_PATH=$d/key"
+            echo "NH_SFTP_KNOWN_HOSTS_PATH=$d/known_hosts"
+            echo "NH_SFTP_HOST=$NH_SFTP_HOST"
+            echo "NH_SFTP_PORT=$NH_SFTP_PORT"
+            echo "NH_SFTP_USER=$NH_SFTP_USER"
+            echo "NH_CONFIG_PATH=$d/config"
+            echo "UV_CACHE_DIR=$d/uv-cache"
+            echo "UV_PROJECT_ENVIRONMENT=$d/venv"
+            echo "NHPLUG_PROBE_ROOT=$d"
+          } >> "$GITHUB_ENV"
+          echo "PROBE_READY=isolated_reader_config"
+
+      - name: NHPlug Demo 계좌 Probe 실행
+        shell: bash
+        env:
+          NHPLUG_APP_KEY: ${{ secrets.NHPLUG_APP_KEY }}
+          NHPLUG_APP_SECRET: ${{ secrets.NHPLUG_APP_SECRET }}
+          NHPLUG_ACCT_NO: ${{ secrets.NHPLUG_ACCT_NO }}
+          NHPLUG_ACCT_TYPE: ${{ vars.NHPLUG_ACCT_TYPE }}
+        run: uv run --no-dev python ops/nhplug_account_probe.py
+
+      - name: 격리 키·설정·캐시 정리
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="${NHPLUG_PROBE_ROOT:-}"
+          if [[ -n "$root" && "$root" == "$RUNNER_TEMP"/nhplug-account-probe.* ]]; then
+            rm -rf -- "$root"
+          fi
