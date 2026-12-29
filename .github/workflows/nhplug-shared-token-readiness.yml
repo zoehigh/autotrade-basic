@@ -1,0 +1,66 @@
+name: NHPLUG shared token consumer readiness
+# NH-P3-E-R: nh-token-consumer Environment의 Reader 설정을 재사용하는 읽기 전용 준비 점검.
+# 계좌 APP KEY/SECRET은 복제하지 않으며, 거래 Workflow를 활성화하지 않습니다.
+# 인프라 Readiness(Reader·v3 스키마·토큰 존재/만료/차단)만 판정하고
+# credential 일치 검증이 필요한 실제 Consumer Readiness는 미평가로 명시합니다.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nhplug-shared-token-readiness
+  cancel-in-progress: false
+jobs:
+  readiness:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: nh-token-consumer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read-only v3 shared state infrastructure readiness
+        shell: bash
+        env:
+          PRIVATE_KEY: ${{ secrets.NH_SFTP_PRIVATE_KEY }}
+          HOST: ${{ vars.NH_SFTP_HOST }}
+          PORT: ${{ vars.NH_SFTP_PORT }}
+          USER_NAME: ${{ vars.NH_SFTP_USER }}
+          HOST_KEY: ${{ vars.NH_SFTP_HOST_KEY }}
+          SCOPE_DIGEST: ${{ vars.NHPLUG_SCOPE_DIGEST }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          chmod 700 "$d"
+          trap 'rm -rf -- "$d"' EXIT
+          [[ "$USER_NAME" == "nh-token-reader-nhplug" ]]
+          [[ "$PORT" == 22 && "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          [[ -n "$PRIVATE_KEY" && -n "$HOST_KEY" && "$SCOPE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$HOST_KEY" != *$'\n'* && "$HOST_KEY" != *$'\r'* ]]
+          printf '%s\n' "$PRIVATE_KEY" > "$d/key"
+          chmod 600 "$d/key"
+          unset PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null 2>&1
+          read -r a b c rest <<< "$HOST_KEY"
+          if [[ "$a" == ssh-ed25519 ]]; then
+            key="$b"
+          elif [[ "$a" == "$HOST" && "$b" == ssh-ed25519 ]]; then
+            key="$c"
+          else
+            echo "Unsupported pinned host key format"; exit 1
+          fi
+          [[ "$key" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+          printf '%s ssh-ed25519 %s\n' "$HOST" "$key" > "$d/known_hosts"
+          ssh-keygen -l -f "$d/known_hosts" >/dev/null
+          # 토큰 파일은 0700 임시 디렉터리에만 저장하고 EXIT trap에서 성공·실패 모두 정리한다.
+          printf 'get /data/token-v3-%s.json %s/state.json\n' "$SCOPE_DIGEST" "$d" | \
+            sftp -q -F /dev/null -b - -P "$PORT" -i "$d/key" \
+              -oBatchMode=yes -oPasswordAuthentication=no -oKbdInteractiveAuthentication=no \
+              -oClearAllForwardings=yes -oIdentitiesOnly=yes -oStrictHostKeyChecking=yes \
+              -oUserKnownHostsFile="$d/known_hosts" -oGlobalKnownHostsFile=/dev/null \
+              -oHostKeyAlgorithms=ssh-ed25519 -oConnectTimeout=10 -oConnectionAttempts=1 \
+              "$USER_NAME@$HOST"
+          # HOLD/스키마 위반 시 0이 아닌 종료 코드로 실패한다 (set -e).
+          PYTHONPATH=src python3 ops/nhplug_shared_token_readiness.py "$d/state.json"

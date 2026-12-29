@@ -51,7 +51,9 @@ def _broker(responses):
     broker._rate_limit_wait = 0
     broker._acct_type = "03"
     broker._account_no = "12345678901"
+    from broker.nhplug.shared_token import TokenSnapshot
     broker._get_token = lambda: "token"
+    broker._get_token_snapshot = lambda: TokenSnapshot("token", "1" * 32, 1.0)
     broker._session = _FakeSession(responses)
     return broker
 

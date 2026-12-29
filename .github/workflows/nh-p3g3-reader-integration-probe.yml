@@ -1,0 +1,80 @@
+name: NH SFTP AT-B integration probe
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: nh-p3g3-reader-integration-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: nh-token-consumer
+    steps:
+      - name: Synthetic SFTP probe
+        shell: bash
+        env:
+          PRIVATE_KEY: ${{ secrets.NH_SFTP_PRIVATE_KEY }}
+          HOST: ${{ vars.NH_SFTP_HOST }}
+          PORT: ${{ vars.NH_SFTP_PORT }}
+          USER_NAME: ${{ vars.NH_SFTP_USER }}
+          HOST_KEY: ${{ vars.NH_SFTP_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          [[ "$USER_NAME" == "nh-token-reader-nhplug" ]]
+          [[ "$PORT" == 22 && "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ -n "$PRIVATE_KEY" && -n "$HOST_KEY" ]]
+          printf '%s\n' "$PRIVATE_KEY" > "$d/key"
+          unset PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$d/key" > "$d/public" 2>/dev/null
+          ssh-keygen -lf "$d/public" | awk '{print "Client public key fingerprint: " $2}'
+          # Accept a single pinned Ed25519 public key or known_hosts entry.
+          [[ "$HOST_KEY" != *$'\n'* ]]
+          read -r a b c rest <<< "$HOST_KEY"
+          if [[ "$a" == ssh-ed25519 ]]; then
+            key="$b"
+          elif [[ "$a" == "$HOST" && "$b" == ssh-ed25519 ]]; then
+            key="$c"
+          else
+            echo "Unsupported pinned host key format"; exit 1
+          fi
+          [[ "$key" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+          printf '%s ssh-ed25519 %s\n' "$HOST" "$key" > "$d/known_hosts"
+          [[ "$(ssh-keygen -l -f "$d/known_hosts")" == *"ED25519"* ]]
+          cd "$d"
+          sftp_cmd() {
+            sftp -q -F /dev/null -b - -P "$PORT" -i "$d/key" -oBatchMode=yes -oPasswordAuthentication=no -oKbdInteractiveAuthentication=no -oClearAllForwardings=yes -oIdentitiesOnly=yes -oStrictHostKeyChecking=yes -oUserKnownHostsFile="$d/known_hosts" -oGlobalKnownHostsFile=/dev/null -oHostKeyAlgorithms=ssh-ed25519 -oConnectTimeout=10 -oConnectionAttempts=1 "$USER_NAME@$HOST"
+          }
+          printf 'get /data/sftp-read-probe.txt read.txt\n' | sftp_cmd
+          printf '%s\n' 'NH-P2-D synthetic SFTP read probe; not a token.' > expected.txt
+          cmp -s read.txt expected.txt
+          echo "PASS: pinned SFTP authentication and synthetic read"
+          printf 'synthetic version 2\n' > expected-v2.txt
+          fixture=/data/gh-integration-probe-52064593545-1.final
+          printf 'get %s before.txt\n' "$fixture" | sftp_cmd
+          cmp -s before.txt expected-v2.txt
+          echo "PASS: integration fixture exact match"
+          target="/data/gh-reader-denial-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          deny() {
+            local label="$1" command="$2"
+            if printf '%s\n' "$command" | sftp_cmd > "$d/denial" 2>&1; then
+              echo "FAIL: $label unexpectedly succeeded"; exit 1
+            fi
+            grep -Eiq 'permission denied|read.only|operation not permitted' "$d/denial" || { echo "FAIL: $label denial not established"; exit 1; }
+            echo "PASS: $label denied"
+          }
+          deny write "put expected-v2.txt $target"
+          deny rename "rename $target $target-renamed"
+          deny delete "rm $target"
+          if ssh -T -F /dev/null -p "$PORT" -i "$d/key" -oBatchMode=yes -oPasswordAuthentication=no -oKbdInteractiveAuthentication=no -oClearAllForwardings=yes -oIdentitiesOnly=yes -oStrictHostKeyChecking=yes -oUserKnownHostsFile="$d/known_hosts" -oGlobalKnownHostsFile=/dev/null -oHostKeyAlgorithms=ssh-ed25519 -oConnectTimeout=10 -oConnectionAttempts=1 "$USER_NAME@$HOST" 'echo NH_SHELL_UNEXPECTED' > "$d/shell" 2>&1; then
+            echo "FAIL: shell unexpectedly succeeded"; exit 1
+          fi
+          grep -Fiq 'This service allows sftp connections only' "$d/shell"
+          echo "PASS: shell denied"
+          printf 'get %s after.txt\n' "$fixture" | sftp_cmd
+          cmp -s after.txt expected-v2.txt
+          echo "PASS: integration fixture unchanged"

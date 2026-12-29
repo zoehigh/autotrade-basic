@@ -87,6 +87,8 @@ def _broker(session=None):
     broker._acct_type = "03"
     broker._account_no = "12345678901"
     broker._get_token = lambda: "token"
+    from broker.nhplug.shared_token import TokenSnapshot
+    broker._get_token_snapshot = lambda: TokenSnapshot("token", "1" * 32, 1.0)
     broker._session = session
     return broker
 
