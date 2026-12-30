@@ -456,6 +456,18 @@ def test_non_required_brokers_keep_existing_bootstrap_rule(monkeypatch):
 
 # ── 6. 전략/안전 임계값 불변 ────────────────────────────────────────
 _BASE_SHA = "7cedc1a9d4f148ca1532454588d2e1f182e62150"
+# 1단계(main 병합분): 이미 main 에 승인·병합된 Kiwoom 변경. 이 커밋 대비 변경은 PR 이 아니라 main 이력이다.
+_MAIN_SHA = "0053a57c4ad075fe420e629ab4cc2ee8011ad3df"
+# main 병합분이 바꿀 수 있는 파일(그 외 보호 파일은 _BASE_SHA 와 같아야 한다)
+_MAIN_APPROVED_FILES = {"src/broker/kiwoom/adapter.py", "src/broker/kiwoom/tr_registry.py"}
+# main 병합분 어댑터 메서드: 잔고(FC-2a/b)·이력 fail-closed 변경
+_MAIN_APPROVED_ADAPTER_METHODS = {
+    "get_balance", "get_order_history", "_require_history_rows", "_order_history_error_kind",
+    "_is_confirmed_no_history_error", "_normalize_ust21150_item",
+}
+# 2단계(PR #69 승인분): fence 근거 조회만. main 병합분과 섞지 않는다.
+_PR69_APPROVED_ADAPTER_METHODS = {"get_fence_evidence", "_fetch_unfilled_rows"}
+_PR69_APPROVED_MARKET_UTILS_FUNCS = {"us_session_on_or_after"}
 _REGISTRY_PATH = "src/broker/kiwoom/tr_registry.py"
 # 사용자 승인된 읽기 전용 조회 매핑 (감사/프로브 전용). 이 둘 외의 추가·변경은 허용하지 않는다.
 _APPROVED_READONLY_TRS = {"ka00001": ("POST", "/api/dostk/acnt"), "ust21050": ("POST", "/api/us/acnt")}
@@ -495,15 +507,15 @@ def _assert_registry_only_approved_additions(base_source: str, current_source: s
 _ADAPTER_PATH = "src/broker/kiwoom/adapter.py"
 
 
-def _adapter_ast_without_get_balance(source: str) -> str:
-    """import 와 KiwoomBroker.get_balance 를 제외한 어댑터 AST 지문 (그 외 코드 변경 탐지)."""
+def _adapter_ast_without_get_balance(source: str, excluded=frozenset({"get_balance"})) -> str:
+    """import 와 excluded 메서드를 제외한 어댑터 AST 지문 (그 외 코드 변경 탐지)."""
     import ast
     tree = ast.parse(source)
     tree.body = [n for n in tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))]
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == "KiwoomBroker":
             node.body = [n for n in node.body
-                         if not (isinstance(n, ast.FunctionDef) and n.name == "get_balance")]
+                         if not (isinstance(n, ast.FunctionDef) and n.name in excluded)]
     return ast.dump(tree)
 
 
@@ -513,6 +525,43 @@ def test_adapter_guard_detects_changes_outside_get_balance():
     bad = base.replace("return 2", "return 3")
     assert _adapter_ast_without_get_balance(base) == _adapter_ast_without_get_balance(ok)
     assert _adapter_ast_without_get_balance(base) != _adapter_ast_without_get_balance(bad)
+
+
+_MARKET_UTILS_PATH = "src/broker/market_utils.py"
+
+
+def _market_utils_ast_without_approved(source: str) -> str:
+    """승인된 함수와 import 를 제외한 시각 유틸 AST 지문 (그 외 변경 탐지)."""
+    import ast
+    tree = ast.parse(source)
+    tree.body = [n for n in tree.body
+                 if not isinstance(n, (ast.Import, ast.ImportFrom))
+                 and not (isinstance(n, ast.FunctionDef) and n.name in _PR69_APPROVED_MARKET_UTILS_FUNCS)]
+    return ast.dump(tree)
+
+
+def test_market_utils_guard_detects_changes_outside_approved_functions():
+    base = "def a():\n    return 1\n"
+    ok = base + "def us_session_on_or_after(d):\n    return d\n"
+    bad = base.replace("return 1", "return 2")
+    assert _market_utils_ast_without_approved(base) == _market_utils_ast_without_approved(ok)
+    assert _market_utils_ast_without_approved(base) != _market_utils_ast_without_approved(bad)
+
+
+def test_adapter_guard_separates_main_and_pr69_approvals():
+    """main 병합분 메서드와 PR #69 승인 메서드는 서로의 허용 목록으로 통과하지 않는다."""
+    src = ("class KiwoomBroker:\n    def get_balance(self):\n        return 1\n"
+           "    def get_fence_evidence(self):\n        return 1\n    def place_order(self):\n        return 1\n")
+    pr_only = src.replace("def get_fence_evidence(self):\n        return 1", "def get_fence_evidence(self):\n        return 2")
+    main_only = src.replace("def get_balance(self):\n        return 1", "def get_balance(self):\n        return 2")
+    order = src.replace("def place_order(self):\n        return 1", "def place_order(self):\n        return 2")
+    main_ex, pr_ex = _MAIN_APPROVED_ADAPTER_METHODS, _PR69_APPROVED_ADAPTER_METHODS
+    f = _adapter_ast_without_get_balance
+    assert f(src, main_ex) == f(main_only, main_ex)                 # main 병합분 변경은 main 목록으로 허용
+    assert f(src, main_ex) != f(pr_only, main_ex)                   # PR 메서드 변경은 main 목록으로 허용 안 됨
+    assert f(src, pr_ex) == f(pr_only, pr_ex)
+    assert f(src, pr_ex) != f(main_only, pr_ex)                     # main 메서드 변경은 PR 목록으로 허용 안 됨
+    assert f(src, main_ex | pr_ex) != f(order, main_ex | pr_ex)     # 주문 코드 변경은 둘 다 불허
 
 
 def test_strategy_calendar_and_price_safety_files_unchanged_vs_base():
@@ -530,18 +579,37 @@ def test_strategy_calendar_and_price_safety_files_unchanged_vs_base():
         pytest.skip("base commit 을 읽을 수 없습니다")
         return
     changed = set(out.split()) if out else set()
-    # FC-2a/b(잔고 응답 fail-closed, 사용자 승인): kiwoom/adapter.py 는 KiwoomBroker.get_balance 와 import 만 바뀔 수 있다.
-    # (주문·가격·이력 코드는 AST 로 base 와 동일해야 한다.) 전략/캘린더/시세/그 외 키움 파일은 base 와 동일.
-    assert changed <= {_REGISTRY_PATH, _ADAPTER_PATH}, changed
+    # 보호 대상 전체(전략·캘린더·시세·Kiwoom·시각 유틸)는 _BASE_SHA 대비 아래 승인된 파일 외에는 같아야 한다.
+    assert changed <= {_REGISTRY_PATH, _ADAPTER_PATH, _MARKET_UTILS_PATH}, changed
+
+    def _git_show(sha, path):
+        return subprocess.run(["git", "show", f"{sha}:{path}"], cwd=ROOT, capture_output=True,
+                              text=True, timeout=30, check=True).stdout
+
+    # 1단계: main 병합분(_BASE_SHA → _MAIN_SHA)은 승인된 두 파일·승인된 어댑터 메서드만 바꿀 수 있다.
+    main_changed = set(subprocess.run(
+        ["git", "diff", "--name-only", _BASE_SHA, _MAIN_SHA, "--", "src/strategy.py",
+         "src/broker/market_utils.py", "src/broker/kiwoom", "src/market_data.py"],
+        cwd=ROOT, capture_output=True, text=True, timeout=30, check=True).stdout.split())
+    assert main_changed <= _MAIN_APPROVED_FILES, main_changed
+    assert _adapter_ast_without_get_balance(_git_show(_BASE_SHA, _ADAPTER_PATH), _MAIN_APPROVED_ADAPTER_METHODS) == \
+        _adapter_ast_without_get_balance(_git_show(_MAIN_SHA, _ADAPTER_PATH), _MAIN_APPROVED_ADAPTER_METHODS), \
+        "main 병합분이 승인된 메서드 외 어댑터 코드를 바꿨습니다"
+    # 2단계: PR #69 승인분(_MAIN_SHA → 현재). 어댑터는 fence 근거 조회 두 메서드, 시각 유틸은 한 함수만.
     if _ADAPTER_PATH in changed:
-        base_adapter = subprocess.run(
-            ["git", "show", f"{_BASE_SHA}:{_ADAPTER_PATH}"],
-            cwd=ROOT, capture_output=True, text=True, timeout=30, check=True,
-        ).stdout
-        assert _adapter_ast_without_get_balance(base_adapter) == \
-            _adapter_ast_without_get_balance((ROOT / _ADAPTER_PATH).read_text()), \
-            "kiwoom/adapter.py 가 get_balance/import 외 코드까지 변경되었습니다"
-    if changed:                                          # 레지스트리는 승인된 읽기 전용 두 항목 추가만 허용
+        pr_excluded = _MAIN_APPROVED_ADAPTER_METHODS | _PR69_APPROVED_ADAPTER_METHODS
+        assert _adapter_ast_without_get_balance(_git_show(_MAIN_SHA, _ADAPTER_PATH), pr_excluded) == \
+            _adapter_ast_without_get_balance((ROOT / _ADAPTER_PATH).read_text(), pr_excluded), \
+            "kiwoom/adapter.py 가 승인된 메서드 외 코드까지 변경되었습니다"
+        # main 병합분 메서드는 PR 에서 main 과 같아야 한다 (PR 이 main 승인분을 다시 바꾸지 않음)
+        assert _adapter_ast_without_get_balance(_git_show(_MAIN_SHA, _ADAPTER_PATH), _PR69_APPROVED_ADAPTER_METHODS) == \
+            _adapter_ast_without_get_balance((ROOT / _ADAPTER_PATH).read_text(), _PR69_APPROVED_ADAPTER_METHODS), \
+            "PR 이 main 병합분 어댑터 메서드를 변경했습니다"
+    if _MARKET_UTILS_PATH in changed:
+        assert _market_utils_ast_without_approved(_git_show(_MAIN_SHA, _MARKET_UTILS_PATH)) == \
+            _market_utils_ast_without_approved((ROOT / _MARKET_UTILS_PATH).read_text()), \
+            "market_utils.py 가 승인된 함수 외 코드까지 변경되었습니다"
+    if _REGISTRY_PATH in changed:                        # 레지스트리는 승인된 읽기 전용 두 항목 추가만 허용
         _assert_registry_only_approved_additions(base_registry, (ROOT / _REGISTRY_PATH).read_text())
 
 
