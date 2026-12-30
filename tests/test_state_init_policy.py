@@ -76,6 +76,8 @@ def test_policy_defaults_and_special_cases():
     table = state_policy.STATE_INIT_POLICY
     assert set(table.values()) <= set(state_policy.VALID_POLICIES)
     assert state_policy.init_policy("kis", "demo") == state_policy.REQUIRED
+    assert state_policy.init_policy("nhplug", "demo") == state_policy.REQUIRED
+    assert state_policy.init_policy("nhplug", "real") == state_policy.EXEMPT
     assert state_policy.init_policy("kiwoom", "demo") == state_policy.MANUAL_ONLY
     assert state_policy.init_policy("meritz", "real") == state_policy.EXEMPT_LEGACY
     assert state_policy.init_policy(" KIS ", "Real") == state_policy.EXEMPT
@@ -429,3 +431,31 @@ def test_required_save_produces_identical_bytes_as_exempt(monkeypatch, broker, m
     monkeypatch.setitem(state_policy.STATE_INIT_POLICY, (broker, mode), state_policy.REQUIRED)
     state_module.save_state("TQQQ", _sample())
     assert Path(state_module._STATE_FILE).read_bytes() == exempt_bytes
+
+
+# ── NHPlug Demo: 코드 상수 정책이 required (monkeypatch 없이) ───────────────────
+
+@pytest.mark.parametrize("kind", ["missing", "symbol_missing", "corrupt"])
+@pytest.mark.parametrize("balance_qty,history", [(0, []), (10, [])], ids=["empty-account", "holding"])
+@pytest.mark.usefixtures("pinned_market_clock")
+@pytest.mark.market_clock("2026-10-26T09:30:00+00:00")
+def test_nhplug_demo_live_settle_refuses_unavailable_state_before_broker(
+    io, monkeypatch, kind, balance_qty, history
+):
+    """NHPlug Demo LIVE: state 없음/종목 누락/손상이면 보유·이력 0 이어도 브로커 조회 전에 거부합니다."""
+    _set_namespace(monkeypatch, "nhplug", "demo")
+    monkeypatch.setattr(trading_bot, "TRADE_MODE", "LIVE")
+    monkeypatch.setattr(config, "NHPLUG_STATE_EPOCH", "1", raising=False)  # 합성 epoch
+    broker = _make_broker(balance_qty=balance_qty, history=history)
+    io["load"]("TQQQ", _unavailable(kind))
+    with pytest.raises(state_module.StateInitRefused):
+        pipeline.settle_positions(ReadOnlyBroker(broker), _symbol_config())
+    assert broker.get_balance.call_count == 0
+    assert broker.get_order_history.call_count == 0
+    assert io["saved"] == []
+
+
+def test_nhplug_real_and_other_brokers_policy_unchanged():
+    for key in [("nhplug", "real"), ("kis", "real"), ("ls", "demo"), ("toss", "demo")]:
+        assert state_policy.init_policy(*key) == state_policy.EXEMPT
+    assert state_policy.init_policy("kis", "demo") == state_policy.REQUIRED
