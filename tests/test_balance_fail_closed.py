@@ -293,3 +293,21 @@ class TestPreflightFirstRun:
         import trading_bot
         assert trading_bot._is_confirmed_first_run(5, 0) is False
         assert trading_bot._is_confirmed_first_run(0, 1) is False
+
+
+def test_reconcile_only_는_fence_가_남은_종목을_저장하지_않는다(repair, monkeypatch):
+    real_load = trading_bot.load_state
+
+    def load(symbol):
+        state = real_load(symbol)
+        if symbol == "TQQQ":
+            state["pending_order_intent"] = {"submitted_session": "2026-10-23"}
+        return state
+
+    monkeypatch.setattr(trading_bot, "load_state", load)
+    repair["impl"]({"SOXL": _ok(6.0)})
+    repair["broker"].get_balance.side_effect = [None]
+    with pytest.raises(SystemExit):
+        trading_bot._reverse_reconcile_only()
+    assert state_mod.load_state("TQQQ")["T"] == repair["original"]["TQQQ"]["T"]
+    assert state_mod.load_state("SOXL")["T"] == 6.0

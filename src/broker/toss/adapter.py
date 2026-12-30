@@ -23,6 +23,9 @@ from typing import Optional
 import requests
 
 from broker.base import (
+    is_qty_text,
+    QTY_UNVERIFIED,
+    FenceEvidence,
     Broker,
     StockPrice,
     StockQuotation,
@@ -387,6 +390,8 @@ class TossBroker(Broker):
             # orderedAt 기반 ord_dt는 KST 날짜 (미국영업일 아님)
             "_ord_dt_is_kst_date": True,
         }
+        if not is_qty_text(execution.get("filledQuantity")):
+            row[QTY_UNVERIFIED] = True
         # 원주문 수량 필드가 없으면 "0"을 합성하지 않고 키를 생략합니다.
         if "quantity" in raw:
             row["ft_ord_qty"] = str(quantity)
@@ -615,6 +620,7 @@ class TossBroker(Broker):
         days: int = 30,
         limit: int = 100,
         verbose: bool = False,
+        gaps: list | None = None,
     ) -> list[dict]:
         """지정한 status(CLOSED/OPEN)의 주문을 페이지네이션으로 조회합니다.
 
@@ -659,6 +665,8 @@ class TossBroker(Broker):
                 result = data.get("result", {})
                 orders = result.get("orders", [])
                 next_cursor = result.get("nextCursor")
+                if gaps is not None and not isinstance(result.get("orders"), list):
+                    gaps.append("응답에 orders 목록이 없음")
 
                 print(f"[주문이력] {symbol} {label} 페이지 {page_no}: {len(orders)}건")
 
@@ -685,6 +693,9 @@ class TossBroker(Broker):
                 cursor = next_cursor
                 page_no += 1
                 time.sleep(self._rate_limit_wait)
+            else:
+                if gaps is not None:
+                    gaps.append(f"{status} 페이지 상한 도달")
 
         except BrokerError:
             raise
@@ -709,6 +720,31 @@ class TossBroker(Broker):
         """
         return self._fetch_orders(
             symbol, exchange, "OPEN", days=days, limit=limit, verbose=False
+        )
+
+    def get_fence_evidence(self, symbol, exchange, days=30, since="", verbose=False):
+        """CLOSED 를 cursor 끝까지, OPEN 을 별도 조회합니다. OPEN 실패는 삼키지 않고 "확인 불가"입니다."""
+        # OPEN 을 **먼저** 읽습니다. 조회 사이에 종결된 주문이 OPEN·CLOSED 어느 쪽에도 안 잡히는 것을 막습니다.
+        open_gaps: list = []
+        try:
+            open_rows = self._fetch_orders(
+                symbol, exchange, "OPEN", days=days, gaps=open_gaps
+            )
+        except BrokerError:
+            open_rows, open_gaps = [], ["OPEN 조회 실패"]
+        gaps: list = []
+        closed = self._fetch_orders(
+            symbol, exchange, "CLOSED", days=days, verbose=verbose, gaps=gaps
+        )
+        seen = {str(row.get("odno", "")) for row in closed}
+        rows = closed + [
+            row for row in open_rows
+            if not (str(row.get("odno", "")) and str(row.get("odno", "")) in seen)
+        ]
+        return FenceEvidence(
+            rows=rows, open_rows=open_rows,
+            history_complete=not gaps, open_verified=not open_gaps,
+            reason=", ".join(gaps + open_gaps),
         )
 
     def get_order_history(

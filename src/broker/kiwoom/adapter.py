@@ -25,6 +25,7 @@ from typing import Optional
 import requests
 
 from broker.base import (
+    FenceEvidence,
     Broker,
     StockPrice,
     StockQuotation,
@@ -672,6 +673,73 @@ class KiwoomBroker(Broker):
         if any(not isinstance(row, dict) for row in rows):
             raise BrokerError("키움 주문이력 응답 구조 오류: result_row_not_object")
         return rows
+
+    def get_fence_evidence(self, symbol, exchange, days=30, since="", verbose=False):
+        """원장 미체결(ust21050) → 이력(ust21150, 불완전하면 예외). 모의에서만 확인한 경로입니다.
+
+        미체결을 **먼저** 읽습니다. 조회 사이에 체결된 주문이 양쪽 모두에서 빠지지 않게 합니다.
+        """
+        if self._mode != "demo" or not since:
+            rows = self.get_order_history(symbol, exchange, days=days, verbose=verbose)
+            return FenceEvidence(rows=rows, reason="키움 fence 근거는 모의투자만 확인됨")
+        open_rows, open_error = [], ""
+        try:
+            open_rows = self._fetch_unfilled_rows(since)
+        except (BrokerError, requests.exceptions.RequestException) as error:
+            open_error = f"미체결 조회 실패: {self._order_history_error_kind(error)}"
+        rows = self.get_order_history(symbol, exchange, days=days, verbose=verbose)
+        return FenceEvidence(
+            rows=rows, open_rows=open_rows, history_complete=True,
+            open_verified=not open_error, reason=open_error,
+        )
+
+    def _fetch_unfilled_rows(self, since: str) -> list[dict]:
+        """`since`(YYYY-MM-DD)부터 오늘까지 ust21050 의 잔량 있는 주문. 하나라도 불완전하면 예외.
+
+        종목 필터를 서버에 맡기지 않습니다 (형식이 다르면 빈 결과가 되어 미체결을 놓칩니다).
+        다른 종목의 미체결도 보류 사유가 됩니다.
+        """
+        token = self._get_token()
+        day = datetime.strptime(since, "%Y-%m-%d").date()
+        end = get_kst_now().date()
+        open_rows = []
+        while day <= end:
+            ymd = day.strftime("%Y%m%d")
+            body = {"ord_dt": ymd, "slby_tp": "0", "stex_tp": "", "stk_cd": ""}
+            cont_yn, next_key, seen = "N", "", set()
+            for _ in range(50):
+                # "행 없음"은 return_code=0 + 빈 result_list 로만 인정합니다. 이력 TR 의
+                # 501724 예외는 ust21050 에서 확인한 적이 없어 오류로 둡니다.
+                data, headers = self._request_with_rate_retry(
+                    "ust21050", body, token,
+                    extra_headers={"cont-yn": cont_yn, "next-key": next_key},
+                    return_headers=True,
+                )
+                for row in self._require_history_rows(data, list_keys=("result_list",)):
+                    remaining = str(row.get("ord_remnq", "")).strip()
+                    if not re.fullmatch(r"\d+(?:\.0+)?", remaining):
+                        raise BrokerError("키움 미체결 응답 구조 오류: ord_remnq")
+                    if float(remaining) > 0:
+                        open_rows.append({
+                            "ord_dt": ymd,
+                            "ord_tmd": "",
+                            "nccs_qty": remaining,
+                            "odno": row.get("ord_no", ""),
+                        })
+                cont_yn = str(headers.get("cont-yn") or "").strip().upper()
+                next_key = str(headers.get("next-key") or "").strip()
+                if cont_yn == "N":
+                    break
+                if cont_yn != "Y" or not next_key or next_key in seen:
+                    raise BrokerError("키움 미체결 연속조회 실패")
+                seen.add(next_key)
+                time.sleep(self._rate_limit_wait)
+            else:
+                raise BrokerError("키움 미체결 연속조회 실패: 페이지 상한 초과")
+            # 날짜 사이와 뒤따르는 이력 조회 사이에도 간격을 둡니다.
+            time.sleep(self._rate_limit_wait)
+            day += timedelta(days=1)
+        return open_rows
 
     def get_order_history(
         self,

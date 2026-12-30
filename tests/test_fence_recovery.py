@@ -231,3 +231,33 @@ class TestClearFenceOnly:
         out = capsys.readouterr().out
         assert "남아 있는 fence가 없습니다" in out
         mock_save.assert_not_called()
+
+
+# ─────────────────────────────────────────────────────────
+# fence 가 남은 state 를 저장하는 다른 경로
+# ─────────────────────────────────────────────────────────
+
+def test_첫_정산_전_빈_last_updated_도_수동_해제_가능(monkeypatch):
+    state = _make_state(last_updated="", pending_order_intent=_intent())
+    TestClearFenceOnly()._set_env(monkeypatch, updated="", intent=_intent_json())
+    with patch("trading_bot.load_state", return_value=state), \
+         patch("trading_bot.save_state") as mock_save:
+        _clear_fence_only()
+    assert state["pending_order_intent"] is None
+    mock_save.assert_called_once()
+
+
+def test_빈_last_updated_기대값은_값이_있는_state_와_불일치(monkeypatch):
+    state = _make_state(pending_order_intent=_intent())
+    TestClearFenceOnly()._set_env(monkeypatch, updated="", intent=_intent_json())
+    with patch("trading_bot.load_state", return_value=state), \
+         patch("trading_bot.save_state") as mock_save:
+        with pytest.raises(RuntimeError, match="fingerprint 불일치"):
+            _clear_fence_only()
+    mock_save.assert_not_called()
+
+
+@pytest.mark.parametrize("key, value", [("pending_order_intent", _intent()), ("pending_order_batch", _batch())])
+def test_REPAIR_재추정은_fence_가_있으면_보류(key, value):
+    reasons = trading_bot._reinference_hold_reasons("SOXL", _make_state(**{key: value}))
+    assert reasons == ["SOXL 미해결 주문 fence"]

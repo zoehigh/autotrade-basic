@@ -33,6 +33,13 @@ except ImportError:  # pragma: no cover - POSIX 운영 환경 전제
 import config
 import account_namespace
 from broker.base import AccountFaultError
+from order_fence import (
+    collect_fence_evidence,
+    evaluate_fence,
+    fence_sessions,
+    has_fence,
+    history_days_for_fence,
+)
 from state import (
     _fill_amount,
     _has_unconfirmed_amount_fills,
@@ -3192,13 +3199,30 @@ def _settle_positions(
         history_days = 30
 
     # DRY 모드 또는 ORDER_HISTORY_VERBOSE=true 시 주문 이력 요약을 로그에 출력합니다.
+    # 주문 fence 가 남아 있으면 완전성·미체결 확인까지 함께 돌려주는 경로로 조회하고,
+    # 판정과 정산이 **같은 조회 결과**를 쓰게 합니다.
+    fence_present = has_fence(state)
+    fence_evidence = None
+    verbose = tb.TRADE_MODE == "DRY" or tb.ORDER_HISTORY_VERBOSE
     try:
-        order_history = broker.get_order_history(
-            symbol,
-            exchange,
-            days=history_days,
-            verbose=(tb.TRADE_MODE == "DRY" or tb.ORDER_HISTORY_VERBOSE),
-        )
+        if fence_present:
+            current = now or tb.datetime.now(ZoneInfo("UTC"))
+            history_days = history_days_for_fence(
+                state, history_days, current.astimezone(ZoneInfo("Asia/Seoul")).date()
+            )
+            sessions = fence_sessions(state)
+            fence_evidence = collect_fence_evidence(
+                broker, symbol, exchange, history_days,
+                since=sessions[0] if sessions else "", verbose=verbose,
+            )
+            order_history = fence_evidence.rows
+        else:
+            order_history = broker.get_order_history(
+                symbol,
+                exchange,
+                days=history_days,
+                verbose=verbose,
+            )
     except AccountFaultError as e:
         # 계좌 바인딩/만료 오류는 이력 지연(history_unavailable)과 구분합니다.
         # 저장·주문 없이 보류하고, 계좌 오류 urgent 알림은 프로세스당 1회만 보냅니다.
@@ -3330,6 +3354,28 @@ def _settle_positions(
             urgent=True,
         )
         return _settled("balance_unavailable")
+
+    # ── 주문 fence 판정 (T/순투입 계산과 저장 **전**) ──
+    # 해제 근거가 부족하면 LIVE 는 저장/주문 없이 보류합니다. 실행 세션 체결을 잘라내기
+    # 전의 이력과 실잔고를 씁니다.
+    if fence_present:
+        hold_code = evaluate_fence(
+            state, fence_evidence, live_qty, settled_session,
+            now or tb.datetime.now(ZoneInfo("UTC")),
+        )
+        if hold_code:
+            detail = f" ({fence_evidence.reason})" if fence_evidence.reason else ""
+            message = f"{symbol} 주문 fence 를 자동 해제할 수 없습니다: {hold_code}{detail}"
+            if tb.TRADE_MODE == "DRY":
+                print(f"[경고] {message} — DRY 모드라 프리뷰를 계속합니다 (LIVE 는 보류).")
+            else:
+                print(f"[보류] {message} — 저장/주문 없이 보류합니다.")
+                tb.notify(
+                    f"[보류] {message}. 브로커 주문이력·미체결을 확인하세요 "
+                    "(docs/order-fence-manual-correction.md).",
+                    urgent=True,
+                )
+                return _settled("order_fence_unverified")
 
     # ── 실행 세션 체결은 **다음 정산으로 미룹니다** (워터마크 규율) ──
     # 계약: SETTLE 은 `settled_session` 까지만 확정합니다. 세션 날짜가 그 이후인

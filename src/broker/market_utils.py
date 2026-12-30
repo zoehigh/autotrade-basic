@@ -131,6 +131,15 @@ def _get_xnys_calendar():
     return _XNYS_CALENDAR
 
 
+def us_session_on_or_after(date_str: str) -> str | None:
+    """지정 날짜 당일 또는 그 뒤의 첫 XNYS 세션 "YYYY-MM-DD" (캘린더 범위 밖이면 None)."""
+    try:
+        session = _get_xnys_calendar().date_to_session(date_str, direction="next")
+    except Exception:
+        return None
+    return session.strftime("%Y-%m-%d")
+
+
 def us_session_date_now(now_utc: datetime | None = None) -> str | None:
     """
     현재(또는 지정 시각) 기준 미국(XNYS) 세션 날짜를 반환합니다.
