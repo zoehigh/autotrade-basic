@@ -68,6 +68,18 @@ def _write_state_file(path, records):
     path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
 
 
+def _install_state(symbol="SOXL", **fields):
+    """현재 활성 계좌/epoch 의 정상 state 를 파일로 직접 설치합니다 (수동 설치 모사).
+
+    NHPlug Demo 는 required 정책이라 save_state 로 최초 파일/종목을 만들 수 없습니다.
+    """
+    record = state._state_record(fields)
+    path = Path(state._STATE_FILE)
+    records = json.loads(path.read_text()) if path.exists() else {}
+    records[symbol] = record
+    _write_state_file(path, records)
+
+
 # ── 1. 캐시 키 네임스페이스 (config 기반 epoch) ─────────────────────
 def test_cache_key_puts_namespace_before_broker_and_drops_old_restore_prefix(
     monkeypatch,
@@ -295,7 +307,7 @@ def test_legacy_state_without_account_guard_is_rejected(monkeypatch, tmp_path):
 
 def test_state_with_matching_guard_loads_normally(monkeypatch):
     fp = _activate(monkeypatch)
-    state.save_state("SOXL", {"T": 3.0})
+    _install_state(T=3.0)
     saved = json.loads(Path(state._STATE_FILE).read_text())
     assert saved["SOXL"]["account_guard"]["account_id"] == fp
     loaded = state.load_state("SOXL")
@@ -306,7 +318,7 @@ def test_state_with_matching_guard_loads_normally(monkeypatch):
 # ── 3. 다른 계좌 state 파일에는 저장 거부 ───────────────────────────
 def test_save_refuses_cross_account_state_file(monkeypatch, tmp_path):
     _activate(monkeypatch, "acct-A")
-    state.save_state("SOXL", {"T": 5.0})
+    _install_state(T=5.0)
     before = Path(state._STATE_FILE).read_bytes()
 
     _activate(monkeypatch, "acct-B")
@@ -339,7 +351,7 @@ def test_save_refuses_input_state_with_other_account_guard(monkeypatch, saver):
     assert not state_file.exists()
 
     # (2) 정상 B 파일 — 현재 계좌와 같은 레코드가 있어도 A 가드 입력은 거부
-    _save_with(saver, "SOXL", {"T": 2.0, "account_guard": _guard("acct-B")})
+    _install_state(T=2.0)
     before = state_file.read_bytes()
     with pytest.raises(RuntimeError, match="입력 state 의 계좌 가드"):
         _save_with(saver, "SOXL", {"T": 3.0, "account_guard": _guard("acct-A")})
@@ -350,7 +362,7 @@ def test_save_refuses_input_state_with_other_account_guard(monkeypatch, saver):
 def test_save_refuses_guardless_overwrite_of_existing_record(monkeypatch, saver):
     """가드 없는 입력은 신규 초기화(레코드 없음)에서만 허용한다."""
     _activate(monkeypatch, "acct-A")
-    _save_with(saver, "SOXL", {"T": 1.0})
+    _install_state(T=1.0)
     before = Path(state._STATE_FILE).read_bytes()
     with pytest.raises(RuntimeError, match="account_guard 가 없습니다"):
         _save_with(saver, "SOXL", {"T": 2.0})
@@ -492,7 +504,7 @@ def test_approval_from_other_account_is_rejected(monkeypatch):
 # ── 4c. epoch 변경: 같은 계좌라도 이전 epoch state/Evidence/plan/approval 거부 ──
 def test_cross_epoch_state_is_rejected_even_with_same_account(monkeypatch):
     _activate(monkeypatch, "acct-A", epoch="2")
-    state.save_state("SOXL", {"T": 5.0})
+    _install_state(T=5.0)
     before = Path(state._STATE_FILE).read_bytes()
 
     _activate(monkeypatch, "acct-A", epoch="3")

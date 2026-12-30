@@ -448,7 +448,7 @@ def test_kiwoom_demo_has_no_automatic_bootstrap_hook(monkeypatch):
 
 
 def test_non_required_brokers_keep_existing_bootstrap_rule(monkeypatch):
-    for broker, mode in (("kis", "real"), ("kiwoom", "real"), ("meritz", "real"), ("nhplug", "real"), ("nhplug", "demo")):
+    for broker, mode in (("kis", "real"), ("kiwoom", "real"), ("meritz", "real"), ("nhplug", "real")):
         monkeypatch.setattr(config, "BROKER", broker)
         monkeypatch.setattr(config, "BROKER_MODE", mode)
         assert pipeline._authorize_namespaced_bootstrap("TQQQ", "missing") is None

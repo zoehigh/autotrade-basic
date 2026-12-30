@@ -24,7 +24,7 @@ STATE_INIT_POLICY = {
     ("ls", "real"): EXEMPT,
     ("toss", "demo"): EXEMPT,
     ("toss", "real"): EXEMPT,
-    ("nhplug", "demo"): EXEMPT,
+    ("nhplug", "demo"): REQUIRED,
     ("nhplug", "real"): EXEMPT,
     ("meritz", "real"): EXEMPT_LEGACY,
 }
